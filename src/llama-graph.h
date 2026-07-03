@@ -789,6 +789,8 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+struct llama_moe_stream;
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -809,6 +811,8 @@ struct llm_graph_params {
     const llama_moe_cache        * moe_cache;
 
     const llama_prec_policy * prec_policy = nullptr;
+    // MoE expert SSD streaming state of the model, null when not enabled
+    llama_moe_stream * mstream = nullptr;
 
     const llama_hadamard * hdmd = nullptr;
 
@@ -1073,6 +1077,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
 
     const llama_prec_policy * prec_policy;
+    llama_moe_stream * mstream;
 
     const llama_hadamard * hdmd;
 
@@ -1123,7 +1128,8 @@ struct llm_graph_context {
               ggml_tensor * w_s = nullptr) const;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
-    // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
+    // if slots is set, the experts are read at these slots: from the MoE cache (see build_moe_cache_slots)
+    //   or from the expert cache of a streamed layer, whose expert tensor already is that cache
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b

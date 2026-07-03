@@ -6,6 +6,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-moe-stream.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1602,6 +1603,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
+    mstream          (params.mstream),
     hdmd             (params.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1744,10 +1746,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
+    // the experts in the MoE cache are selected by their slots; the expert tensor of a streamed layer
+    //   already is its cache, so it is read at the slots as is
+    ggml_tensor * w_cached = slots != nullptr && moe_cache != nullptr ? moe_cache->get_experts(w) : nullptr;
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+        ggml_mul_mat_id(ctx0, w_cached != nullptr ? w_cached : w, cur_mm, slots);
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2395,8 +2399,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    // MoE expert streaming: make the selected experts cache-resident and remap the ids fed to the
+    //   expert GEMMs to cache slots; the routing itself (weights, scales, biases) keeps the original ids
+    llama_moe_stream_layer * msl = mstream ? mstream->layer(il) : nullptr;
+    if (msl && !msl->matches(gate_exps, up_exps, down_exps, gate_up_exps)) {
+        msl = nullptr; // a different expert group of the same layer (e.g. grovemoe chexps), not streamed
+    }
+
+    ggml_tensor * ids_gemm = selected_experts;
+    if (msl) {
+        ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts); // top_k output is a view
+        ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
+        cb(ids_gemm, "ffn_moe_topk_stream", il);
+    }
     // the experts of host-resident layers may be read from the MoE cache
-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    ggml_tensor * slots = msl != nullptr ? ids_gemm : build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
