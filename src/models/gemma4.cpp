@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-moe-stream.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -55,7 +56,18 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids, rows of token_embd: the
+    //   head is tied), as in qwen35moe: with expert streaming only those rows go to the GPU and token_embd stays on the CPU
+    //   for the input; without streaming the tied head is used as usual
+    const auto * w_kept = ml->get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    }
     // if output is NULL, init from the input tok embed
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
@@ -257,15 +269,19 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         if (model.layers[il].wqkv) {
             qkv_fused = build_lora_mm(model.layers[il].wqkv, cur, model.layers[il].wqkv_s);
             cb(qkv_fused, "wqkv", il);
-            const int64_t q_dim = n_embd_head * n_head;
-            Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0));
+            // the heads straight from the fused result as a 3-D view (rows contiguous): the RMS norm that follows
+            //   reads strided rows, so the copy (cont) is not needed; same values and order of sums
+            Qcur = ggml_view_3d(ctx0, qkv_fused, n_embd_head, n_head, n_rows,
+                    n_embd_head * ggml_element_size(qkv_fused), qkv_fused->nb[1], 0);
         } else {
             Qcur = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s);
         }
         {
             cb(Qcur, "Qcur", il);
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
+            if (!qkv_fused) {
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
+            }
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
@@ -284,8 +300,9 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                 const int64_t k_dim = n_embd_head * n_head_kv;
                 const int64_t v_dim = n_embd_head * n_head_kv;
                 const size_t  esize = ggml_element_size(qkv_fused);
-                Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, k_dim, n_tokens, qkv_fused->nb[1], q_dim * esize));
-                Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, v_dim, n_tokens, qkv_fused->nb[1], (q_dim + k_dim) * esize));
+                GGML_UNUSED(v_dim);
+                Kcur = ggml_view_3d(ctx0, qkv_fused, n_embd_head, n_head_kv, n_tokens, n_embd_head * esize, qkv_fused->nb[1], q_dim * esize);
+                Vcur = ggml_view_3d(ctx0, qkv_fused, n_embd_head, n_head_kv, n_tokens, n_embd_head * esize, qkv_fused->nb[1], (q_dim + k_dim) * esize);
             } else {
                 Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
                 Vcur = model.layers[il].wv
@@ -295,8 +312,10 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
-            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+            if (!qkv_fused) {
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+            }
 
             Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
@@ -332,6 +351,117 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL);
         cb(attn_out, "attn_out", il);
 
+        // MoE streaming prefetch: this layer's residual through the NEXT layer's router input (rms norm without weight,
+        //   1/sqrt(n_embd) and its per-channel scale) and its prediction router (a copy of the router, or the learned one from
+        //   LLAMA_MOE_PRED_ROUTER_FILE, fitted on this same input) to guess its experts one layer ahead
+        mstream_pred = nullptr;
+        mstream_pred_p = nullptr;
+        mstream_pred2 = nullptr;
+        mstream_pred2_p = nullptr;
+        mstream_pred_logits = nullptr;
+        mstream_xtok_logits = nullptr;
+        mstream_reuse_logits = nullptr;
+        // reuse prediction of layer il+1 for its eviction (LLAMA_MOE_PRED_REUSE_FILE): the experts that layer
+        //   will use in the NEXT token, from this layer's residual (rms norm without weight); the host op keeps its log-softmax
+        if (mstream && n_tokens == 1 && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
+            mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps));
+            cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);
+        }
+        // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED, as in qwen35moe): the n-1, n-2 and n-3 rows stacked in one matrix
+        //   with each target's channel scale and 1/sqrt(n_embd) folded in, so one norm without weight and one matmul; softmax
+        //   and top-k of every row in the host op. The next-token rows at l0_from read the same norm
+        ggml_tensor * fused = mstream && mstream->n_prefetch > 0 && mstream->prob_policy && n_tokens == 1 &&
+                              il + 1 < n_layer && mstream->layer(il + 1) ? mstream->pred_fused_for(il) : nullptr;
+        if (fused != nullptr) {
+            ggml_tensor * x0 = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+            mstream_pred_logits = build_lora_mm(fused, x0);
+            cb(mstream_pred_logits, "ffn_moe_pred_fused", il);
+            if (il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+                mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, x0);
+                cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+            }
+        } else if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
+                model.layers[il + 1].ffn_gate_inp && model.layers[il + 1].ffn_gate_inp_s) {
+            ggml_tensor * x = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+            x = ggml_scale(ctx0, x, 1.0f / sqrtf((float) n_embd));
+            x = ggml_mul(ctx0, x, model.layers[il + 1].ffn_gate_inp_s);
+            ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
+            ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, x); // [n_expert, n_tokens]
+            cb(logits, "ffn_moe_pred_logits", il);
+            if (mstream->prob_policy && n_tokens == 1 && mstream->cpu_topk) {
+                mstream_pred = logits;   // softmax and top-k in the host op
+            } else if (mstream->prob_policy && n_tokens == 1) {
+                // probabilistic prefetch: top candidates and their router probabilities (the router is a softmax, as in qwen35moe)
+                const int64_t n_cand = std::min<int64_t>(llama_moe_stream::prob_candidates, logits->ne[0]);
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, n_cand);
+                ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+                mstream_pred_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, probs->ne[0], probs->ne[1]), mstream_pred);
+                mstream_pred_p = ggml_reshape_2d(ctx0, mstream_pred_p, n_cand, n_tokens);
+            } else {
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+            }
+            cb(mstream_pred, "ffn_moe_pred_next", il);
+
+            const bool prob_decode = mstream->prob_policy && n_tokens == 1 && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
+                                     true;
+            // the target layer's router input from this same state: rms norm, 1/sqrt(n_embd) and that layer's channel scale
+            auto router_input = [&](int t) {
+                ggml_tensor * xt = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                xt = ggml_scale(ctx0, xt, 1.0f / sqrtf((float) n_embd));
+                return ggml_mul(ctx0, xt, model.layers[t].ffn_gate_inp_s);
+            };
+            // layer il+2 (two-ahead router, LLAMA_MOE_PRED_ROUTER2_FILE) and, stacked as a second row, il+3 (three-ahead,
+            //   LLAMA_MOE_PRED_ROUTER3_FILE), as in qwen35moe; targets 0-2 come from layer l0_from of the previous token instead
+            // (only targets named in LLAMA_MOE_STREAM_AHEAD2_LAYERS: an unlisted layer would inherit the global threshold and
+            //   every layer would get the two-ahead row, e.g. when only the next-token targets 0-2 are listed)
+            if (prob_decode && il + 2 >= 3 && il + 2 < n_layer && mstream->ahead2_on(il + 2) && mstream->ahead2_listed[il + 2] &&
+                    mstream->layer(il + 2) &&
+                    model.layers[il + 2].ffn_gate_inp && model.layers[il + 2].ffn_gate_inp_s) {
+                ggml_tensor * w2 = mstream->pred_router2_for(il + 2);
+                ggml_tensor * logits2 = build_lora_mm(w2 ? w2 : model.layers[il + 2].ffn_gate_inp, router_input(il + 2));
+                cb(logits2, "ffn_moe_pred2_logits", il);
+                if (il + 3 < n_layer && mstream->ahead3_graph(il + 3) && mstream->pred_router3_for(il + 3) != nullptr &&
+                        mstream->layer(il + 3) && model.layers[il + 3].ffn_gate_inp_s) {
+                    ggml_tensor * logits3 = build_lora_mm(mstream->pred_router3_for(il + 3), router_input(il + 3));
+                    cb(logits3, "ffn_moe_pred3_logits", il);
+                    logits2 = ggml_concat(ctx0, logits2, logits3, 1);
+                }
+                const int64_t k2 = std::min<int64_t>((int64_t) llama_moe_stream::prob_candidates, logits2->ne[0]);
+                if (mstream->cpu_topk) {
+                    mstream_pred2 = logits2;   // top-k in the host op
+                } else {
+                    mstream_pred2 = ggml_argsort_top_k(ctx0, logits2, k2);
+                    ggml_tensor * probs2 = ggml_soft_max(ctx0, logits2);
+                    mstream_pred2_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs2, 1, probs2->ne[0], probs2->ne[1]), mstream_pred2);
+                    mstream_pred2_p = ggml_reshape_2d(ctx0, mstream_pred2_p, k2, logits2->ne[1]);
+                }
+                cb(mstream_pred2, "ffn_moe_pred2_next", il);
+            }
+            // early layers of the next token from layer l0_from: the sampled-token refinement rows (pred_xtok, top-k in the
+            //   host op) and the layer-0 router (LLAMA_MOE_PRED_ROUTER0_FILE), both on rms_norm without weight, as in qwen35moe
+            if (prob_decode && il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+                ggml_tensor * x0 = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, x0);
+                cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+            }
+            if (prob_decode && mstream_pred2 == nullptr && il == mstream->l0_from && mstream->pred_router0 != nullptr &&
+                    mstream->ahead2_on(0) && mstream->layer(0)) {
+                ggml_tensor * x0 = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                ggml_tensor * logits0 = build_lora_mm(mstream->pred_router0, x0);
+                cb(logits0, "ffn_moe_pred0_logits", il);
+                const int64_t k0 = std::min<int64_t>(llama_moe_stream::prob_candidates, logits0->ne[0]);
+                if (mstream->cpu_topk) {
+                    mstream_pred2 = logits0;
+                } else {
+                    mstream_pred2 = ggml_argsort_top_k(ctx0, logits0, k0);
+                    ggml_tensor * probs0 = ggml_soft_max(ctx0, logits0);
+                    mstream_pred2_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs0, 1, probs0->ne[0], probs0->ne[1]), mstream_pred2);
+                    mstream_pred2_p = ggml_reshape_2d(ctx0, mstream_pred2_p, k0, n_tokens);
+                }
+                cb(mstream_pred2, "ffn_moe_pred0_next", il);
+            }
+        }
+
         // feed-forward network
         const bool is_moe_layer = model.layers[il].ffn_gate_inp != nullptr;
         if (is_moe_layer) {
@@ -362,8 +492,17 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
             tmp = ggml_scale(ctx0, tmp, 1.0f / sqrtf((float) n_embd));
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
-            ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_rows]
+            // in decode, the bf16 copy of the router (LLAMA_MOE_ROUTER_F16=bf16): these weights are exact in bf16 and the
+            //   bf16 mat-vec kernel sums as the f32 one, so the logits are the same reading half the bytes (prefill keeps f32)
+            ggml_tensor * r16 = mstream && n_tokens == 1 ? mstream->router_f16_for(il) : nullptr;
+            ggml_tensor * gate_inp = r16 != nullptr && r16->ne[1] == n_expert ? r16 : model.layers[il].ffn_gate_inp;
+            ggml_tensor * logits = build_lora_mm(gate_inp, tmp); // [n_expert, n_rows]
             cb(logits, "ffn_moe_logits", il);
+
+            // the dense MLP does not depend on the router; with expert streaming it goes right after the host op,
+            //   so the GPU computes it while the CPU places the selected experts (same ops, same order of sums)
+            const char * overlap_env = std::getenv("LLAMA_MOE_STREAM_OVERLAP");
+            mstream_overlap = mstream && (overlap_env == nullptr || atoi(overlap_env) != 0) ? cur_mlp : nullptr;
 
             cur_moe = build_moe_ffn(cur_moe,
                     nullptr, // gate_inp
@@ -380,6 +519,14 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                     model.layers[il].ffn_up_exps_s,
                     model.layers[il].ffn_gate_exps_s,
                     model.layers[il].ffn_down_exps_s);
+            mstream_overlap = nullptr;
+            mstream_pred = nullptr;
+            mstream_pred_p = nullptr;
+            mstream_pred2 = nullptr;
+            mstream_pred2_p = nullptr;
+            mstream_pred_logits = nullptr;
+            mstream_xtok_logits = nullptr;
+            mstream_reuse_logits = nullptr;
             cur_moe = build_norm(cur_moe,
                     model.layers[il].ffn_post_norm_2, nullptr,
                     LLM_NORM_RMS, il);
@@ -465,12 +612,23 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
     res->t_embd = cur;
 
     // lm_head
+    // with the pruned head from the GGUF (output.kept) the logits of the kept tokens (softcapped, element-wise as
+    //   before) are scattered over a -inf vector of the full vocabulary; one output per ubatch (n_outputs_max = 1)
+    const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
+    if (kept_only && cur->ne[1] > 1) {
+        GGML_ABORT("pruned LM head (output.kept): at most one output per ubatch");
+    }
     cur = build_lora_mm(model.output, cur, model.output_s);
 
     if (hparams.f_final_logit_softcapping) {
         cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+    }
+    if (kept_only) {
+        const int64_t n_keep = mstream->vocab_head->ne[1];
+        ggml_tensor * full = ggml_set_rows(ctx0, mstream->vocab_full, ggml_reshape_2d(ctx0, cur, 1, n_keep), mstream->vocab_ids);
+        cur = ggml_reshape_2d(ctx0, full, mstream->vocab_full->ne[1], 1);
     }
 
     cb(cur, "result_output", -1);
