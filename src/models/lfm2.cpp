@@ -1,6 +1,7 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 #include "../llama-memory-hybrid.h"
+#include "../llama-moe-stream.h"
 
 #include <algorithm>
 
@@ -221,6 +222,92 @@ llama_model_lfm2::graph<iswa>::graph(const llama_model & model, const llm_graph_
         }
 
         cur = ggml_add(ctx0, prev_cur, cur);
+
+        // MoE streaming prefetch (lfm2moe): this layer's residual through the NEXT layer's FFN norm and router
+        //   (or the learned prediction router, LLAMA_MOE_PRED_ROUTER_FILE) to guess its experts one layer ahead. The
+        //   experts are chosen by sigmoid(logit) + per-expert bias, so the candidates are ranked the same way
+        mstream_pred = nullptr;
+        mstream_pred_p = nullptr;
+        mstream_pred2 = nullptr;
+        mstream_pred2_p = nullptr;
+        mstream_pred_logits = nullptr;
+        mstream_xtok_logits = nullptr;
+        if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
+                model.layers[il + 1].ffn_gate_inp && model.layers[il + 1].ffn_exp_probs_b) {
+            // selection scores of layer t predicted from this state: rms(h) · ffn_norm[t] through its prediction router
+            auto scores_for = [&](int t, ggml_tensor * w) {
+                ggml_tensor * x = build_norm(cur, model.layers[t].ffn_norm, NULL, LLM_NORM_RMS, il);
+                ggml_tensor * logits = build_lora_mm(w ? w : model.layers[t].ffn_gate_inp, x);
+                return ggml_add(ctx0, ggml_sigmoid(ctx0, logits), model.layers[t].ffn_exp_probs_b);
+            };
+            // rows of the staircase in decode: il+1, and il+2 / il+3 when their routers are loaded
+            const bool row2 = !mstream->prob_policy && n_tokens == 1 && mstream->ahead2_k > 0 && il + 2 < n_layer &&
+                              mstream->layer(il + 2) && mstream->pred_router2_for(il + 2);
+            const bool row3 = row2 && il + 3 < n_layer && mstream->layer(il + 3) && mstream->pred_router3_for(il + 3);
+            ggml_tensor * fused = !mstream->prob_policy && n_tokens == 1 ? mstream->pred_fused_for(il) : nullptr;
+            ggml_tensor * fbias = mstream->pred_fused_bias_for(il);
+            if (fused != nullptr && fbias != nullptr && fused->ne[1] == model.layers[il + 1].ffn_exp_probs_b->ne[0] * (1 + row2 + row3)) {
+                // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED): the same rows from one norm without
+                //   weight (folded into the matrix), one matmul, one sigmoid and one add of the stacked biases
+                ggml_tensor * x0 = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps);
+                mstream_pred_logits = ggml_add(ctx0, ggml_sigmoid(ctx0, build_lora_mm(fused, x0)), fbias);
+                cb(mstream_pred_logits, "ffn_moe_pred_fused", il);
+                static bool logged = false;
+                if (!logged) { logged = true; LLAMA_LOG_INFO("%s: fused MoE prediction in the decode graph\n", __func__); }
+            } else {
+            ggml_tensor * scores = scores_for(il + 1, mstream->pred_router_for(il + 1));
+            cb(scores, "ffn_moe_pred_scores", il);
+            if (!mstream->prob_policy && n_tokens == 1) {
+                // staircase (decode): rows for il+2 and il+3 with the two/three-ahead routers (LLAMA_MOE_STREAM_AHEAD2 = K,
+                //   LLAMA_MOE_PRED_ROUTER2_FILE / ROUTER3_FILE); the host op picks the best of each row on the CPU (no argsort)
+                if (mstream->ahead2_k > 0 && il + 2 < n_layer && mstream->layer(il + 2) && mstream->pred_router2_for(il + 2)) {
+                    scores = ggml_concat(ctx0, scores, scores_for(il + 2, mstream->pred_router2_for(il + 2)), 0);
+                    if (il + 3 < n_layer && mstream->layer(il + 3) && mstream->pred_router3_for(il + 3)) {
+                        scores = ggml_concat(ctx0, scores, scores_for(il + 3, mstream->pred_router3_for(il + 3)), 0);
+                    }
+                }
+                mstream_pred_logits = scores;
+            } else {
+                mstream_pred = ggml_argsort_top_k(ctx0, scores, std::min<int64_t>(mstream->n_prefetch, scores->ne[0]));
+                cb(mstream_pred, "ffn_moe_pred_next", il);
+            }
+            }
+        }
+
+        // a dense layer followed by another dense layer (lfm2moe layer 0) predicts nothing above (its next
+        //   layer is not streamed), but it is slow and the disk is idle: rows for il+2 .. il+4 from the two/three/four-ahead
+        //   routers of those targets (trained from this layer's state), behind a placeholder row for the dense il+1 (the
+        //   staircase skips layers that are not streamed), consumed by the prefetch-only stop below
+        if (!is_moe_layer && mstream && mstream_pred_logits == nullptr && mstream->n_prefetch > 0 && n_tokens == 1 &&
+                !mstream->prob_policy && mstream->ahead2_k > 0 && il + 2 < n_layer && mstream->layer(il + 1) == nullptr &&
+                mstream->layer(il + 2) && mstream->pred_router2_for(il + 2) && model.layers[il + 2].ffn_exp_probs_b) {
+            auto row = [&](int t, ggml_tensor * w) {
+                ggml_tensor * x = build_norm(cur, model.layers[t].ffn_norm, NULL, LLM_NORM_RMS, il);
+                return ggml_add(ctx0, ggml_sigmoid(ctx0, build_lora_mm(w, x)), model.layers[t].ffn_exp_probs_b);
+            };
+            ggml_tensor * r2 = row(il + 2, mstream->pred_router2_for(il + 2));
+            ggml_tensor * scores = ggml_concat(ctx0, ggml_scale(ctx0, r2, 0.0f), r2, 0);
+            if (il + 3 < n_layer && mstream->layer(il + 3) && mstream->pred_router3_for(il + 3)) {
+                scores = ggml_concat(ctx0, scores, row(il + 3, mstream->pred_router3_for(il + 3)), 0);
+            }
+            cb(scores, "ffn_moe_pred_dense_far", il);
+            static bool logged = false;
+            if (!logged) { logged = true; LLAMA_LOG_INFO("%s: layer %d predicts layers %d+ for its prefetch-only stop (%lld rows)\n", __func__, il, il + 2, (long long) (scores->ne[0] / r2->ne[0])); }
+            mstream_pred_logits = scores;
+        }
+
+        // a dense layer (0-1) has no MoE stop to consume its prediction: a prefetch-only host op does,
+        //   so layer 2 (and 3-4 through the staircase rows) gets its experts asked before the GPU reaches it
+        static const bool dense_stop = !getenv("LLAMA_MOE_STREAM_DENSE_STOP") || atoi(getenv("LLAMA_MOE_STREAM_DENSE_STOP")) != 0;
+        if (!is_moe_layer && mstream && mstream_pred_logits && !dense_stop) {
+            mstream_pred_logits = nullptr;
+        }
+        if (!is_moe_layer && mstream && mstream_pred_logits) {
+            ggml_tensor * pf = ggml_map_custom1(ctx0, mstream_pred_logits, llama_moe_stream_prefetch_only, 1, mstream->dense_stop_for(il));
+            cb(pf, "ffn_moe_prefetch_dense", il);
+            ggml_build_forward_expand(gf, pf);
+            mstream_pred_logits = nullptr;
+        }
 
         auto * ffn_norm_out = build_norm(cur, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(ffn_norm_out, "model.layers.{}.ffn_norm", il);
