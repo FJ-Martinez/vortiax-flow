@@ -9,6 +9,9 @@
 #include "llama-model-loader.h"
 #include "llama-moe-stream.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
@@ -27,6 +30,9 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -1742,6 +1748,74 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
     return n_slots;
 }
 
+// per-layer cache sizes from relative weights ("w0,w1,..." by layer index). Spends the same bytes as
+//   n_slots in every streamed layer (expert size can differ per layer), at least 3*n_expert_used slots per layer
+//   (multi-pass prefill needs them) and at most n_expert. Returns [il] = slots, 0 = layer not streamed
+static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uint32_t n_slots, uint32_t n_layer,
+        const llama_hparams & hparams, const llama_model_loader & ml) {
+    std::vector<size_t> nb(n_layer, 0); // bytes of one expert of layer il, all its streamed weights
+    for (const auto & [name, w] : ml.weights_map) {
+        int il = -1;
+        if (llama_moe_stream_is_exps_name(name) && w.tensor->ne[2] == hparams.n_expert &&
+                sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= 0 && (uint32_t) il < n_layer) {
+            nb[il] += ggml_nbytes(w.tensor)/w.tensor->ne[2];
+        }
+    }
+    std::vector<double> wt(n_layer, 0.0);
+    {
+        const char * p = spec;
+        for (uint32_t il = 0; il < n_layer && *p; il++) {
+            char * end = nullptr;
+            wt[il] = std::max(0.0, strtod(p, &end));
+            if (end == p) { break; }
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+    double total = 0.0, wsum = 0.0;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        if (nb[il] == 0) { wt[il] = 0.0; continue; }
+        total += (double) n_slots * nb[il];
+        if (wt[il] <= 0.0) { wt[il] = 1.0; } // unlisted layer: weight of an average one
+        wsum += wt[il];
+    }
+    std::vector<uint32_t> out(n_layer, 0);
+    if (wsum <= 0.0) { return out; }
+    const uint32_t lo = std::min<uint32_t>(3*hparams.n_expert_used_max(), hparams.n_expert);
+    const uint32_t hi = hparams.n_expert;
+    auto fill = [&](double scale) {
+        double bytes = 0.0;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (nb[il] == 0) { continue; }
+            out[il] = std::clamp<uint32_t>((uint32_t) (scale*wt[il]), lo, hi);
+            bytes += (double) out[il] * nb[il];
+        }
+        return bytes;
+    };
+    double a = 0.0, b = 4.0*hparams.n_expert*n_layer/wsum; // largest scale whose sizes fit the uniform bytes
+    for (int it = 0; it < 60; it++) {
+        const double m = 0.5*(a + b);
+        (fill(m) <= total ? a : b) = m;
+    }
+    double used = fill(a);
+    // spend the rounding remainder one slot at a time, on the layers with the largest weight per slot
+    for (bool grew = true; grew; ) {
+        grew = false;
+        int32_t best = -1;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (nb[il] == 0 || out[il] >= hi || used + nb[il] > total) { continue; }
+            if (best < 0 || wt[il]/(out[il] + 1) > wt[best]/(out[best] + 1)) { best = il; }
+        }
+        if (best >= 0) { out[best]++; used += nb[best]; grew = true; }
+    }
+    std::string desc;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        if (nb[il] > 0) { desc += (desc.empty() ? "" : ",") + std::to_string(out[il]); }
+    }
+    LLAMA_LOG_INFO("%s: MoE expert cache per layer (%.0f of %.0f MiB): %s\n", __func__,
+            used/1048576.0, total/1048576.0, desc.c_str());
+    return out;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1865,6 +1939,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 LLAMA_LOG_WARN("%s: tensor buffer overrides (-ot/--cpu-moe) do not apply to SSD-streamed expert tensors\n", __func__);
             }
             pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream_io_threads, params.moe_stream_direct);
+            if (const char * lw = getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS")) {
+                pimpl->moe_stream->layer_slots = llama_moe_stream_layer_slots(lw, n_slots, n_layer_all, hparams, ml);
+            }
+            int32_t n_prefetch_req = params.moe_stream_prefetch;
+            if (const char * env = getenv("LLAMA_MOE_STREAM_PREFETCH")) {
+                n_prefetch_req = atoi(env); // tuning override
+            }
+            pimpl->moe_stream->n_prefetch = n_prefetch_req < 0
+                ? (int32_t) hparams.n_expert_used_max()
+                : std::min<int32_t>(n_prefetch_req, (int32_t) n_slots/2);
             LLAMA_LOG_INFO("%s: MoE expert SSD streaming enabled, %u of %u experts cached per layer, %d I/O threads\n",
                     __func__, n_slots, hparams.n_expert, pimpl->moe_stream->n_io_threads);
         }
@@ -2067,6 +2151,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
+    if (pimpl->moe_stream && ml.use_mmap && !ml.no_alloc) {
+        // MoE expert streaming + mmap: map only the resident prefix of each file. That needs the streamed
+        //   experts to sit after every resident tensor (a repacked GGUF); with the stock interleaved layout
+        //   the resident range spans the experts too, so the whole file would be mapped and wrapped in a
+        //   GPU buffer - fall back to reading the resident weights into memory instead
+        std::vector<size_t> res_end(ml.files.size(), 0);
+        std::vector<size_t> str_beg(ml.files.size(), SIZE_MAX);
+        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                const auto * w = ml.get_weight(ggml_get_name(t));
+                if (w) {
+                    res_end[w->idx] = std::max(res_end[w->idx], w->offs + ggml_nbytes(t));
+                }
+            }
+        }
+        for (const auto & sl : pimpl->moe_stream->layers) {
+            if (!sl) {
+                continue;
+            }
+            for (const auto & wt : sl->weights) {
+                str_beg[wt.file_idx] = std::min(str_beg[wt.file_idx], wt.offs);
+            }
+        }
+        bool interleaved = false;
+        size_t mapped = 0;
+        size_t total  = 0;
+        for (size_t i = 0; i < ml.files.size(); i++) {
+            interleaved = interleaved || str_beg[i] < res_end[i];
+            mapped += res_end[i];
+            total  += ml.files[i]->size();
+        }
+        if (interleaved) {
+            LLAMA_LOG_WARN("%s: MoE expert streaming: experts are interleaved with resident tensors -- disabling mmap "
+                           "(repack the GGUF with the experts at the end to keep the resident weights mmapped)\n", __func__);
+            ml.use_mmap = false;
+        } else {
+            // a file holding only streamed experts still gets a one-page mapping, so indices stay valid
+            ml.mmap_limits = res_end;
+            for (auto & lim : ml.mmap_limits) {
+                lim = std::max<size_t>(lim, 1);
+            }
+            LLAMA_LOG_INFO("%s: MoE expert streaming: mapping %.2f MiB of %.2f MiB (resident prefix only)\n",
+                    __func__, mapped/1024.0/1024.0, total/1024.0/1024.0);
+        }
+    }
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2227,6 +2357,706 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    // router copies for the next-layer expert prediction (see llama_moe_stream::pred_router)
+    if (pimpl->moe_stream && !ml.no_alloc) {
+        const char * env = getenv("LLAMA_MOE_PRED_ROUTER");
+        const std::string fmt = env ? env : "f16";
+        const ggml_type type = fmt == "q8_0" ? GGML_TYPE_Q8_0 : fmt == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+        if (type != GGML_TYPE_COUNT) {
+            ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
+            ggml_context * pctx = ggml_init(ip);
+            auto & routers = pimpl->moe_stream->pred_router;
+            routers.assign(layers.size(), nullptr);
+            ggml_backend_dev_t dev = nullptr;
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                const ggml_tensor * w = layers[il].ffn_gate_inp;
+                if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0) {
+                    continue;
+                }
+                routers[il] = ggml_new_tensor_2d(pctx, type, w->ne[0], w->ne[1]);
+                ggml_format_name(routers[il], "pred_router-%d", il);
+                dev = dev ? dev : dev_layer(il);
+            }
+            ggml_backend_buffer_t pbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+            if (pbuf == nullptr) {
+                routers.clear();
+                ggml_free(pctx);
+            } else {
+                // LLAMA_MOE_PRED_ROUTER_FILE = learned prediction routers (router + linear correction fitted
+                //   offline on hidden states, same input as the graph: rms(h_l)*post_attention_norm_{l+1}). Format:
+                //   "VPR1" (f16) or "VPR2" (q8_0 blocks), n_layer, n_in, n_out (int32), then per layer an int32 flag and,
+                //   if set, n_out rows of n_in weights. Layers without data keep the plain router copy
+                std::vector<std::vector<uint8_t>> learned(layers.size());
+                ggml_type learned_type = GGML_TYPE_F16;
+                if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER_FILE")) {
+                    FILE * f = fopen(path, "rb");
+                    int32_t hdr[4] = {0, 0, 0, 0};
+                    if (f && fread(hdr, sizeof(int32_t), 4, f) == 4 && (memcmp(hdr, "VPR1", 4) == 0 || memcmp(hdr, "VPR2", 4) == 0)) {
+                        learned_type = memcmp(hdr, "VPR2", 4) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+                        const size_t row_nb = ggml_row_size(learned_type, hdr[2]);
+                        int n_loaded = 0;
+                        for (int il = 0; il < hdr[1] && il < (int) layers.size(); ++il) {
+                            int32_t has = 0;
+                            if (fread(&has, sizeof(int32_t), 1, f) != 1) { break; }
+                            if (!has) { continue; }
+                            learned[il].resize(row_nb*hdr[3]);
+                            if (fread(learned[il].data(), 1, learned[il].size(), f) != learned[il].size()) {
+                                learned[il].clear();
+                                break;
+                            }
+                            n_loaded++;
+                        }
+                        LLAMA_LOG_INFO("%s: MoE learned prediction routers: %d layers from %s\n", __func__, n_loaded, path);
+                    } else {
+                        LLAMA_LOG_WARN("%s: MoE learned prediction routers: cannot read %s\n", __func__, path);
+                    }
+                    if (f) { fclose(f); }
+                }
+                std::vector<float> src;
+                std::vector<uint8_t> dst;
+                for (int il = 0; il < (int) layers.size(); ++il) {
+                    ggml_tensor * r = routers[il];
+                    if (r == nullptr) {
+                        continue;
+                    }
+                    const ggml_tensor * w = layers[il].ffn_gate_inp;
+                    src.resize(ggml_nelements(w));
+                    if (!learned[il].empty() && learned_type == type && learned[il].size() == ggml_nbytes(r)) {
+                        ggml_backend_tensor_set(r, learned[il].data(), 0, learned[il].size()); // already in the target format
+                        continue;
+                    }
+                    if (learned[il].size() == ggml_row_size(learned_type, w->ne[0])*w->ne[1]) {
+                        ggml_get_type_traits(learned_type)->to_float(learned[il].data(), src.data(), (int64_t) src.size());
+                    } else {
+                        ggml_backend_tensor_get(w, src.data(), 0, ggml_nbytes(w));
+                    }
+                    dst.resize(ggml_nbytes(r));
+                    if (type == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) dst.data(), (int64_t) src.size());
+                    } else {
+                        ggml_quantize_chunk(type, src.data(), dst.data(), 0, w->ne[1], w->ne[0], nullptr);
+                    }
+                    ggml_backend_tensor_set(r, dst.data(), 0, dst.size());
+                }
+                pimpl->moe_stream->pred_router_ctx.reset(pctx);
+                pimpl->moe_stream->pred_router_buf.reset(pbuf);
+                LLAMA_LOG_INFO("%s: MoE prediction router in %s: %.1f MiB\n", __func__, fmt.c_str(),
+                        ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+            }
+        }
+    }
+
+    // shared expert gate+up over the same bytes (see llama_moe_stream::shexp_gate_up)
+    if (pimpl->moe_stream && !ml.no_alloc) {
+        const char * se = getenv("LLAMA_MOE_SHEXP_MERGE");
+        if (se == nullptr || atoi(se) != 0) {
+            ggml_init_params ip = { ggml_tensor_overhead() * (5*layers.size() + 1), nullptr, true };   // gate+up, Q+K+V, qkv+z, router, alpha+beta
+            ggml_context * sctx = ggml_init(ip);
+            auto & gu = pimpl->moe_stream->shexp_gate_up;
+            gu.assign(layers.size(), nullptr);
+            int n_merged = 0;
+            // tensor over the bytes of consecutive matrices of the same type and width (no copy)
+            auto alias = [&](std::initializer_list<const ggml_tensor *> ts, const char * name, int il) -> ggml_tensor * {
+                const ggml_tensor * first = *ts.begin();
+                if (first == nullptr || first->buffer == nullptr || first->data == nullptr) { return nullptr; }
+                const char * end = (const char *) first->data;
+                int64_t rows = 0;
+                for (const ggml_tensor * t : ts) {
+                    if (t == nullptr || t->type != first->type || t->ne[0] != first->ne[0] || t->ne[2] != 1 || t->ne[3] != 1 ||
+                            t->buffer != first->buffer || (const char *) t->data != end || !ggml_is_contiguous(t)) {
+                        return nullptr;
+                    }
+                    end += ggml_nbytes(t);
+                    rows += t->ne[1];
+                }
+                ggml_tensor * a = ggml_new_tensor_2d(sctx, first->type, first->ne[0], rows);
+                a->data = first->data; a->buffer = first->buffer;
+                ggml_format_name(a, "%s-%d", name, il);
+                return a;
+            };
+            const char * pm = getenv("LLAMA_MOE_PROJ_MERGE");
+            const bool proj_merge = pm == nullptr || atoi(pm) != 0;
+            auto & qz = pimpl->moe_stream->qkvz;
+            qz.assign(layers.size(), nullptr);
+            auto & rs = pimpl->moe_stream->router_shgate;
+            rs.assign(layers.size(), nullptr);
+            auto & ab = pimpl->moe_stream->ssm_ab;
+            ab.assign(layers.size(), nullptr);
+            int n_ab = 0;
+            const char * rm = getenv("LLAMA_MOE_ROUTER_MERGE");
+            const bool router_merge = rm == nullptr || atoi(rm) != 0;
+            int n_qkv = 0, n_qkvz = 0, n_rs = 0;
+            for (int il = 0; proj_merge && il < (int) layers.size(); ++il) {
+                auto & ly = layers[il];
+                // full attention: Q (with its gate), K and V as the fused QKV that build_qkv already supports
+                if (ly.wqkv == nullptr && ly.wq && ly.wk && ly.wv && !ly.wq_b && !ly.wk_b && !ly.wv_b && !ly.wq_s && !ly.wk_s && !ly.wv_s) {
+                    if (ggml_tensor * a = alias({ ly.wq, ly.wk, ly.wv }, "attn_qkv_merged", il)) { ly.wqkv = a; n_qkv++; }
+                }
+                // router + shared expert gate (both f32)
+                if (router_merge && ly.ffn_gate_inp && ly.ffn_gate_inp_shexp && ly.ffn_gate_inp->type == GGML_TYPE_F32) {
+                    if (ggml_tensor * a = alias({ ly.ffn_gate_inp, ly.ffn_gate_inp_shexp }, "router_shgate", il)) { rs[il] = a; n_rs++; }
+                }
+                // DeltaNet: alpha and beta (f32)
+                if (proj_merge && ly.ssm_alpha && ly.ssm_beta && !ly.ssm_alpha_s && !ly.ssm_beta_s) {
+                    if (ggml_tensor * a = alias({ ly.ssm_alpha, ly.ssm_beta }, "ssm_alpha_beta", il)) { ab[il] = a; n_ab++; }
+                }
+                // DeltaNet: qkv and z
+                if (ly.wqkv && ly.wqkv_gate && !ly.wqkv_s && !ly.wqkv_gate_s && ggml_get_name(ly.wqkv)[0] != 'a') {
+                    if (ggml_tensor * a = alias({ ly.wqkv, ly.wqkv_gate }, "attn_qkvz", il)) { qz[il] = a; n_qkvz++; }
+                }
+            }
+            LLAMA_LOG_INFO("%s: projections as one matrix (same bytes): Q+K+V in %d attention layers, qkv+z in %d DeltaNet layers, router+shared gate in %d, alpha+beta in %d\n",
+                    __func__, n_qkv, n_qkvz, n_rs, n_ab);
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                const ggml_tensor * g = layers[il].ffn_gate_shexp;
+                const ggml_tensor * u = layers[il].ffn_up_shexp;
+                if (g == nullptr || u == nullptr || g->type != u->type || !ggml_are_same_shape(g, u) || ggml_n_dims(g) != 2 ||
+                        g->buffer == nullptr || g->buffer != u->buffer || g->data == nullptr ||
+                        (const char *) g->data + ggml_nbytes(g) != (const char *) u->data ||
+                        layers[il].ffn_gate_shexp_s != nullptr || layers[il].ffn_up_shexp_s != nullptr) {
+                    continue;
+                }
+                ggml_tensor * t = ggml_new_tensor_2d(sctx, g->type, g->ne[0], 2*g->ne[1]);
+                t->data   = g->data;
+                t->buffer = g->buffer;
+                ggml_format_name(t, "ffn_gate_up_shexp-%d", il);
+                gu[il] = t;
+                n_merged++;
+            }
+            pimpl->moe_stream->shexp_gate_up_ctx.reset(sctx);
+            LLAMA_LOG_INFO("%s: shared expert gate+up as one matrix in %d layers (same bytes)\n", __func__, n_merged);
+        }
+    }
+
+    // f16 copies of the real routers (see llama_moe_stream::router_f16)
+    if (pimpl->moe_stream && !ml.no_alloc) {
+        // LLAMA_MOE_ROUTER_F16: "bf16" (or 1) = bf16, exact for these weights (the model was trained in bf16: 0 of 20.9M weights
+        //   change); "f16" = f16 (8089 weights round)
+        const char * rf = getenv("LLAMA_MOE_ROUTER_F16");
+        const bool rf_on = rf == nullptr || strcmp(rf, "0") != 0;
+        const ggml_type rtype = rf && strcmp(rf, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+        if (rf_on) {
+            ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
+            ggml_context * rctx = ggml_init(ip);
+            auto & rr = pimpl->moe_stream->router_f16;
+            rr.assign(layers.size(), nullptr);
+            ggml_backend_dev_t dev = nullptr;
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                // with the router+shared gate alias, the copy has its rows too (one matmul in decode, as in f32)
+                const ggml_tensor * rs = pimpl->moe_stream->router_shgate_for(il);
+                const ggml_tensor * w = rs ? rs : layers[il].ffn_gate_inp;
+                if (w == nullptr || w->type != GGML_TYPE_F32) { continue; }
+                rr[il] = ggml_new_tensor_2d(rctx, rtype, w->ne[0], w->ne[1]);
+                ggml_format_name(rr[il], "router_f16-%d", il);
+                dev = dev ? dev : dev_layer(il);
+            }
+            ggml_backend_buffer_t rbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(rctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+            if (rbuf == nullptr) {
+                rr.clear();
+                ggml_free(rctx);
+            } else {
+                std::vector<float> src; std::vector<uint16_t> dst;
+                int64_t n_lossy = 0;
+                for (int il = 0; il < (int) layers.size(); ++il) {
+                    if (rr[il] == nullptr) { continue; }
+                    const ggml_tensor * rs = pimpl->moe_stream->router_shgate_for(il);
+                    const ggml_tensor * w = rs ? rs : layers[il].ffn_gate_inp;
+                    src.resize(ggml_nelements(w)); dst.resize(src.size());
+                    ggml_backend_tensor_get(w, src.data(), 0, ggml_nbytes(w));
+                    if (rtype == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) dst.data(), (int64_t) src.size());
+                        for (size_t i = 0; i < src.size(); i++) { n_lossy += ggml_fp16_to_fp32(((ggml_fp16_t *) dst.data())[i]) != src[i]; }
+                    } else {
+                        ggml_fp32_to_bf16_row_ref(src.data(), (ggml_bf16_t *) dst.data(), (int64_t) src.size());
+                        for (size_t i = 0; i < src.size(); i++) { n_lossy += ggml_bf16_to_fp32(((ggml_bf16_t *) dst.data())[i]) != src[i]; }
+                    }
+                    ggml_backend_tensor_set(rr[il], dst.data(), 0, dst.size() * sizeof(uint16_t));
+                }
+                pimpl->moe_stream->router_f16_ctx.reset(rctx);
+                pimpl->moe_stream->router_f16_buf.reset(rbuf);
+                LLAMA_LOG_INFO("%s: MoE routers in %s: %.1f MiB, %lld weights not exact\n", __func__, ggml_type_name(rtype),
+                        ggml_backend_buffer_get_size(rbuf) / 1048576.0, (long long) n_lossy);
+            }
+        }
+    }
+
+    // routers of the two-layers-ahead prediction (LLAMA_MOE_STREAM_AHEAD2): only the full-attention layers, fitted
+    //   offline on the state two layers earlier (same file format as LLAMA_MOE_PRED_ROUTER_FILE, layer index = TARGET
+    //   layer, from LLAMA_MOE_PRED_ROUTER2_FILE); without data a layer keeps a plain f16 copy of its router
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0) {
+        // same format as the one-layer-ahead copy (LLAMA_MOE_PRED_ROUTER: f16 by default)
+        const char * env2 = getenv("LLAMA_MOE_PRED_ROUTER");
+        const std::string fmt2 = env2 ? env2 : "f16";
+        const ggml_type type2 = fmt2 == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
+        ggml_context * pctx = ggml_init(ip);
+        auto & routers = pimpl->moe_stream->pred_router2;
+        routers.assign(layers.size(), nullptr);
+        ggml_backend_dev_t dev = nullptr;
+        for (int il = 0; il < (int) layers.size(); ++il) {
+            const ggml_tensor * w = layers[il].ffn_gate_inp;
+            if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0 ||
+                    (hparams.is_recr(il) && !(il < (int) pimpl->moe_stream->ahead2_listed.size() && pimpl->moe_stream->ahead2_listed[il]))) {
+                continue;
+            }
+            routers[il] = ggml_new_tensor_2d(pctx, type2, w->ne[0], w->ne[1]);
+            ggml_format_name(routers[il], "pred_router2-%d", il);
+            dev = dev ? dev : dev_layer(il);
+        }
+        ggml_backend_buffer_t pbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+        if (pbuf == nullptr) {
+            routers.clear();
+            ggml_free(pctx);
+        } else {
+            // offsets first and one layer at a time through a single buffer (reading the whole 38 MB file
+            //   at the peak of the model load contributed to iOS killing the app)
+            std::vector<long> offs2(layers.size(), -1);
+            std::vector<std::vector<uint8_t>> learned(layers.size());
+            ggml_type learned_type = GGML_TYPE_F16;
+            size_t row_nb2 = 0; int32_t n_out2 = 0;
+            FILE * f2 = nullptr;
+            if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER2_FILE")) {
+                f2 = fopen(path, "rb");
+                int32_t hdr[4] = {0, 0, 0, 0};
+                if (f2 && fread(hdr, sizeof(int32_t), 4, f2) == 4 && (memcmp(hdr, "VPR1", 4) == 0 || memcmp(hdr, "VPR2", 4) == 0)) {
+                    learned_type = memcmp(hdr, "VPR2", 4) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+                    row_nb2 = ggml_row_size(learned_type, hdr[2]); n_out2 = hdr[3];
+                    int n_loaded = 0;
+                    for (int il = 0; il < hdr[1] && il < (int) layers.size(); ++il) {
+                        int32_t has = 0;
+                        if (fread(&has, sizeof(int32_t), 1, f2) != 1) { break; }
+                        if (!has) { continue; }
+                        offs2[il] = ftell(f2);
+                        if (fseek(f2, (long) (row_nb2 * hdr[3]), SEEK_CUR) != 0) { offs2[il] = -1; break; }
+                        n_loaded++;
+                    }
+                    LLAMA_LOG_INFO("%s: MoE two-ahead prediction routers: %d layers from %s\n", __func__, n_loaded, path);
+                } else {
+                    LLAMA_LOG_WARN("%s: MoE two-ahead prediction routers: cannot read %s\n", __func__, path);
+                }
+            }
+            std::vector<float> src;
+            std::vector<uint8_t> dst;
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                ggml_tensor * r = routers[il];
+                if (r == nullptr) {
+                    continue;
+                }
+                if (f2 && offs2[il] >= 0) {
+                    learned[il].resize(row_nb2 * n_out2);
+                    if (fseek(f2, offs2[il], SEEK_SET) != 0 || fread(learned[il].data(), 1, learned[il].size(), f2) != learned[il].size()) {
+                        learned[il].clear();
+                    }
+                }
+                const ggml_tensor * w = layers[il].ffn_gate_inp;
+                src.resize(ggml_nelements(w));
+                if (!learned[il].empty() && learned_type == type2 && learned[il].size() == ggml_nbytes(r)) {
+                    ggml_backend_tensor_set(r, learned[il].data(), 0, learned[il].size()); // already in the target format
+                    std::vector<uint8_t>().swap(learned[il]);
+                    continue;
+                }
+                if (learned[il].size() == ggml_row_size(learned_type, w->ne[0])*w->ne[1]) {
+                    ggml_get_type_traits(learned_type)->to_float(learned[il].data(), src.data(), (int64_t) src.size());
+                } else {
+                    ggml_backend_tensor_get(w, src.data(), 0, ggml_nbytes(w));
+                }
+                dst.resize(ggml_nbytes(r));
+                if (type2 == GGML_TYPE_F16) {
+                    ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) dst.data(), (int64_t) src.size());
+                } else {
+                    ggml_quantize_chunk(type2, src.data(), dst.data(), 0, w->ne[1], w->ne[0], nullptr);
+                }
+                ggml_backend_tensor_set(r, dst.data(), 0, dst.size());
+                std::vector<uint8_t>().swap(learned[il]);
+            }
+            if (f2) { fclose(f2); }
+            pimpl->moe_stream->pred_router2_ctx.reset(pctx);
+            pimpl->moe_stream->pred_router2_buf.reset(pbuf);
+            LLAMA_LOG_INFO("%s: MoE two-ahead prediction router in %s: %.1f MiB\n", __func__, fmt2.c_str(),
+                    ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+        }
+    }
+
+    // three-layers-ahead routers (staircase): only the target layers listed in AHEAD3_LAYERS and present
+    //   in LLAMA_MOE_PRED_ROUTER3_FILE (VPR1/VPR2, index = target layer); no plain-router fallback (it predicts badly from
+    //   three layers back): a layer without data has no three-ahead pass
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 &&
+            std::any_of(pimpl->moe_stream->ahead3_listed.begin(), pimpl->moe_stream->ahead3_listed.end(), [](uint8_t v) { return v != 0; })) {
+        auto & ms = *pimpl->moe_stream;
+        const char * env3 = getenv("LLAMA_MOE_PRED_ROUTER");
+        const ggml_type type3 = env3 && std::string(env3) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        // first pass: where each listed layer's matrix is in the file (no data read); second pass: one layer at a time through
+        //   a single buffer. Reading the whole file first (37 MB plus conversions) at the peak of the model load made iOS kill
+        //   the app
+        const char * path = getenv("LLAMA_MOE_PRED_ROUTER3_FILE");
+        FILE * f = path ? fopen(path, "rb") : nullptr;
+        int32_t hdr[4] = {0, 0, 0, 0};
+        ggml_type learned_type = GGML_TYPE_F16;
+        std::vector<long> offs(layers.size(), -1);
+        size_t row_nb = 0;
+        if (f && fread(hdr, sizeof(int32_t), 4, f) == 4 && (memcmp(hdr, "VPR1", 4) == 0 || memcmp(hdr, "VPR2", 4) == 0)) {
+            learned_type = memcmp(hdr, "VPR2", 4) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            row_nb = ggml_row_size(learned_type, hdr[2]);
+            for (int il = 0; il < hdr[1]; ++il) {
+                int32_t has = 0;
+                if (fread(&has, sizeof(int32_t), 1, f) != 1) { break; }
+                if (!has) { continue; }
+                if (il < (int) layers.size()) { offs[il] = ftell(f); }
+                if (fseek(f, (long) (row_nb * hdr[3]), SEEK_CUR) != 0) { break; }
+            }
+        } else {
+            LLAMA_LOG_WARN("%s: MoE three-ahead prediction: cannot read LLAMA_MOE_PRED_ROUTER3_FILE (%s): off\n", __func__, path ? path : "unset");
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
+        ggml_context * pctx = ggml_init(ip);
+        ms.pred_router3.assign(layers.size(), nullptr);
+        ggml_backend_dev_t dev = nullptr;
+        for (int il = 0; il < (int) layers.size(); ++il) {
+            const ggml_tensor * w = layers[il].ffn_gate_inp;
+            if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0 || !ms.ahead3_graph(il) || offs[il] < 0 ||
+                    hdr[2] != w->ne[0] || hdr[3] != w->ne[1]) {
+                continue;
+            }
+            ms.pred_router3[il] = ggml_new_tensor_2d(pctx, type3, w->ne[0], w->ne[1]);
+            ggml_format_name(ms.pred_router3[il], "pred_router3-%d", il);
+            dev = dev ? dev : dev_layer(il);
+        }
+        ggml_backend_buffer_t pbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+        if (pbuf == nullptr) {
+            ms.pred_router3.clear();
+            ggml_free(pctx);
+        } else {
+            std::vector<uint8_t> raw(row_nb * hdr[3]);
+            std::vector<float> src;
+            std::vector<uint8_t> dst;
+            int n3 = 0;
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                ggml_tensor * r = ms.pred_router3[il];
+                if (r == nullptr) { continue; }
+                if (fseek(f, offs[il], SEEK_SET) != 0 || fread(raw.data(), 1, raw.size(), f) != raw.size()) { ms.pred_router3[il] = nullptr; continue; }
+                if (learned_type == type3 && raw.size() == ggml_nbytes(r)) {
+                    ggml_backend_tensor_set(r, raw.data(), 0, raw.size());
+                } else {
+                    src.resize(ggml_nelements(r));
+                    ggml_get_type_traits(learned_type)->to_float(raw.data(), src.data(), (int64_t) src.size());
+                    dst.resize(ggml_nbytes(r));
+                    if (type3 == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) dst.data(), (int64_t) src.size());
+                    } else {
+                        ggml_quantize_chunk(type3, src.data(), dst.data(), 0, r->ne[1], r->ne[0], nullptr);
+                    }
+                    ggml_backend_tensor_set(r, dst.data(), 0, dst.size());
+                }
+                n3++;
+            }
+            ms.pred_router3_ctx.reset(pctx);
+            ms.pred_router3_buf.reset(pbuf);
+            LLAMA_LOG_INFO("%s: MoE three-ahead prediction routers: %d layers in %s, %.1f MiB\n", __func__, n3,
+                    ggml_type_name(type3), ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+        }
+        if (f) { fclose(f); }
+    }
+
+    // layer-0 prediction router (LLAMA_MOE_PRED_ROUTER0_FILE, VPR1 with only layer 0; see llama_moe_stream::pred_router0)
+    if (pimpl->moe_stream && !ml.no_alloc && !layers.empty() && layers[0].ffn_gate_inp != nullptr) {
+        if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER0_FILE")) {
+            const ggml_tensor * w = layers[0].ffn_gate_inp;
+            const char * env0 = getenv("LLAMA_MOE_PRED_ROUTER");
+            const ggml_type type0 = env0 && std::string(env0) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            std::vector<ggml_fp16_t> raw;
+            FILE * f = fopen(path, "rb");
+            int32_t hdr[4] = {0, 0, 0, 0};
+            int32_t has = 0;
+            // every entry of the file is a target layer of the next token (stacked in file order)
+            std::vector<int32_t> targets;
+            bool ok = f && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 && hdr[2] == w->ne[0] &&
+                      hdr[3] == w->ne[1];
+            for (int32_t l = 0; ok && l < hdr[1]; l++) {
+                if (fread(&has, sizeof(int32_t), 1, f) != 1) { ok = false; break; }
+                if (!has) { continue; }
+                const size_t off = raw.size();
+                raw.resize(off + (size_t) hdr[2]*hdr[3]);
+                if (fread(raw.data() + off, sizeof(ggml_fp16_t), (size_t) hdr[2]*hdr[3], f) != (size_t) hdr[2]*hdr[3]) { ok = false; break; }
+                targets.push_back(l);
+            }
+            ok = ok && !targets.empty();
+            if (f) { fclose(f); }
+            // sampled-token refinement (LLAMA_MOE_PRED_TOKEN_FILE, "VPT1": n_targets, n_in, n_out; per target: int32 layer,
+            //   Ba [n_out][n_in] f16 on rms(attn_residual[l0_from]), Be [n_out][n_in] f16 on rms(token embedding)). The Ba rows
+            //   go after the xtok targets in the same stacked matrix; Be stays on the CPU
+            std::vector<int32_t> tok_targets;
+            std::vector<float>   tok_be;
+            if (const char * tpath = ok ? getenv("LLAMA_MOE_PRED_TOKEN_FILE") : nullptr) {
+                FILE * tf = fopen(tpath, "rb");
+                int32_t th[4] = {0, 0, 0, 0};
+                bool tok_ok = tf && fread(th, sizeof(int32_t), 4, tf) == 4 && memcmp(th, "VPT1", 4) == 0 && th[2] == w->ne[0] && th[3] == w->ne[1] &&
+                              tok_embd != nullptr && tok_embd->ne[0] == w->ne[0];
+                const size_t mat = (size_t) w->ne[0] * w->ne[1];
+                std::vector<ggml_fp16_t> ba(mat), be(mat);
+                std::vector<ggml_fp16_t> raw_tok;
+                for (int32_t j = 0; tok_ok && j < th[1]; j++) {
+                    int32_t layer = -1;
+                    tok_ok = fread(&layer, sizeof(int32_t), 1, tf) == 1 && fread(ba.data(), sizeof(ggml_fp16_t), mat, tf) == mat &&
+                             fread(be.data(), sizeof(ggml_fp16_t), mat, tf) == mat;
+                    if (!tok_ok) { break; }
+                    tok_targets.push_back(layer);
+                    raw_tok.insert(raw_tok.end(), ba.begin(), ba.end());
+                    const size_t off = tok_be.size();
+                    tok_be.resize(off + mat);
+                    ggml_fp16_to_fp32_row(be.data(), tok_be.data() + off, (int64_t) mat);
+                }
+                if (tf) { fclose(tf); }
+                if (tok_ok && !tok_targets.empty()) {
+                    raw.insert(raw.end(), raw_tok.begin(), raw_tok.end());
+                    LLAMA_LOG_INFO("%s: MoE sampled-token refinement for %zu early layers (%s)\n", __func__, tok_targets.size(), tpath);
+                } else {
+                    tok_targets.clear(); tok_be.clear();
+                    LLAMA_LOG_WARN("%s: MoE sampled-token refinement: cannot read %s\n", __func__, tpath);
+                }
+            }
+            if (ok) {
+                ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+                ggml_context * pctx = ggml_init(ip);
+                ggml_tensor * r = ggml_new_tensor_2d(pctx, type0, w->ne[0], w->ne[1] * (int64_t) (targets.size() + tok_targets.size()));
+                ggml_format_name(r, "pred_xtok");
+                ggml_backend_buffer_t pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_dev_buffer_type(dev_layer(0)));
+                if (pbuf == nullptr) {
+                    ggml_free(pctx);
+                } else {
+                    std::vector<float> src(raw.size());
+                    ggml_fp16_to_fp32_row(raw.data(), src.data(), (int64_t) src.size());
+                    std::vector<uint8_t> dst(ggml_nbytes(r));
+                    if (type0 == GGML_TYPE_F16) {
+                        memcpy(dst.data(), raw.data(), dst.size());
+                    } else {
+                        ggml_quantize_chunk(type0, src.data(), dst.data(), 0, w->ne[1] * (int64_t) (targets.size() + tok_targets.size()), w->ne[0], nullptr);
+                    }
+                    ggml_backend_tensor_set(r, dst.data(), 0, dst.size());
+                    pimpl->moe_stream->pred_xtok = r;
+                    pimpl->moe_stream->xtok_targets = targets;
+                    pimpl->moe_stream->tok_targets = tok_targets;
+                    pimpl->moe_stream->tok_be = std::move(tok_be);
+                    pimpl->moe_stream->tok_embd = tok_embd;
+                    pimpl->moe_stream->pred_router0_ctx.reset(pctx);
+                    pimpl->moe_stream->pred_router0_buf.reset(pbuf);
+                    LLAMA_LOG_INFO("%s: MoE next-token prediction from layer %d for %zu early layers (%s)\n", __func__,
+                            pimpl->moe_stream->l0_from, targets.size(), path);
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: MoE layer-0 prediction router: cannot read %s\n", __func__, path);
+            }
+        }
+    }
+
+    // pruned LM head from the GGUF (output.kept, see llama_model_qwen35moe::load_tensors): the kept rows
+    //   are already the model's output tensor (resident, no copy); only the ids and the persistent -inf logits are added
+    if (pimpl->moe_stream && !ml.no_alloc && output != nullptr && strcmp(ggml_get_name(output), "output.kept") == 0) {
+        const int kid = gguf_find_key(ml.metadata, "vortiax.out_kept_ids");
+        const int64_t n_keep  = output->ne[1];
+        const int64_t n_vocab = vocab.n_tokens();
+        if (kid < 0 || gguf_get_arr_type(ml.metadata, kid) != GGUF_TYPE_INT32 || (int64_t) gguf_get_arr_n(ml.metadata, kid) != n_keep) {
+            throw std::runtime_error("pruned LM head (output.kept) without a matching vortiax.out_kept_ids list");
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * 3, nullptr, true };
+        ggml_context * vctx = ggml_init(ip);
+        ggml_tensor * vids  = ggml_new_tensor_1d(vctx, GGML_TYPE_I32, n_keep);
+        ggml_tensor * vfull = ggml_new_tensor_2d(vctx, GGML_TYPE_F32, 1, n_vocab);
+        ggml_format_name(vids,  "vocab_ids");
+        ggml_format_name(vfull, "vocab_full");
+        ggml_backend_buffer_t vbuf = ggml_backend_alloc_ctx_tensors_from_buft(vctx,
+                ggml_backend_dev_buffer_type(dev_layer((int) layers.size() - 1)));
+        if (vbuf == nullptr) {
+            ggml_free(vctx);
+            throw std::runtime_error("pruned LM head: failed to allocate the ids and logits buffers");
+        }
+        const int32_t * ids = (const int32_t *) gguf_get_arr_data(ml.metadata, kid);
+        for (int64_t i = 0; i < n_keep; i++) {
+            if (ids[i] < 0 || ids[i] >= n_vocab || (i > 0 && ids[i] <= ids[i - 1])) {
+                throw std::runtime_error("pruned LM head: vortiax.out_kept_ids must be sorted, unique and inside the vocabulary");
+            }
+        }
+        ggml_backend_tensor_set(vids, ids, 0, n_keep * sizeof(int32_t));
+        pimpl->moe_stream->vocab_ids_host.assign(ids, ids + n_keep);
+        {
+            std::vector<float> ninf((size_t) n_vocab, -INFINITY);
+            ggml_backend_tensor_set(vfull, ninf.data(), 0, ninf.size() * sizeof(float));
+        }
+        pimpl->moe_stream->vocab_full = vfull;
+        pimpl->moe_stream->vocab_head = output;
+        pimpl->moe_stream->vocab_ids  = vids;
+        pimpl->moe_stream->vocab_ctx.reset(vctx);
+        pimpl->moe_stream->vocab_buf.reset(vbuf);
+        LLAMA_LOG_INFO("%s: pruned LM head from the GGUF: %lld of %lld tokens, %.1f MiB resident (full head not loaded)\n", __func__,
+                (long long) n_keep, (long long) n_vocab, ggml_nbytes(output) / 1048576.0);
+    }
+
+    // fused prediction matrices (LLAMA_MOE_STREAM_FUSED_PRED, see llama_moe_stream::pred_fused): per source layer il,
+    //   the prediction router of il+1 and (when the two-ahead pass targets il+2) that of il+2, each multiplied column-wise
+    //   by the post-attention norm weight of its target, in the format of the prediction copies
+    // reuse prediction for the eviction (LLAMA_MOE_PRED_REUSE_FILE, VPR1, index = target layer l, rows on
+    //   rms(h) of layer l-1, n_expert rows of n_embd): same format as the prediction routers (LLAMA_MOE_PRED_ROUTER: f16 or q8_0)
+    if (pimpl->moe_stream && !ml.no_alloc) {
+        if (const char * path = getenv("LLAMA_MOE_PRED_REUSE_FILE")) {
+            const char * envr = getenv("LLAMA_MOE_PRED_ROUTER");
+            const ggml_type typer = envr && std::string(envr) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            FILE * f = fopen(path, "rb");
+            int32_t hdr[4] = {0, 0, 0, 0};
+            const bool ok = f && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 &&
+                            hdr[2] == (int32_t) hparams.n_embd && hdr[3] == (int32_t) hparams.n_expert;
+            std::vector<std::vector<ggml_fp16_t>> rows(layers.size());
+            for (int32_t l = 0; ok && l < hdr[1] && l < (int32_t) layers.size(); l++) {
+                int32_t has = 0;
+                if (fread(&has, sizeof(int32_t), 1, f) != 1) { break; }
+                if (!has) { continue; }
+                rows[l].resize((size_t) hdr[2] * hdr[3]);
+                if (fread(rows[l].data(), sizeof(ggml_fp16_t), rows[l].size(), f) != rows[l].size()) { rows[l].clear(); break; }
+            }
+            if (f) { fclose(f); }
+            ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
+            ggml_context * rctx = ggml_init(ip);
+            auto & rr = pimpl->moe_stream->pred_reuse;
+            rr.assign(layers.size(), nullptr);
+            ggml_backend_dev_t dev = nullptr;
+            int n_loaded = 0;
+            for (int l = 0; l < (int) layers.size(); l++) {
+                if (rows[l].empty() || pimpl->moe_stream->layer(l) == nullptr) { continue; }
+                rr[l] = ggml_new_tensor_2d(rctx, typer, hdr[2], hdr[3]);
+                ggml_format_name(rr[l], "pred_reuse-%d", l);
+                dev = dev ? dev : dev_layer(l);
+                n_loaded++;
+            }
+            ggml_backend_buffer_t rbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(rctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+            if (rbuf == nullptr) {
+                rr.clear();
+                ggml_free(rctx);
+                LLAMA_LOG_WARN("%s: MoE reuse prediction: cannot read %s\n", __func__, path);
+            } else {
+                std::vector<float> fv;
+                std::vector<uint8_t> out;
+                for (int l = 0; l < (int) layers.size(); l++) {
+                    if (rr[l] == nullptr) { continue; }
+                    if (typer == GGML_TYPE_F16) {
+                        ggml_backend_tensor_set(rr[l], rows[l].data(), 0, ggml_nbytes(rr[l]));
+                        continue;
+                    }
+                    fv.resize(rows[l].size());
+                    ggml_fp16_to_fp32_row(rows[l].data(), fv.data(), (int64_t) fv.size());
+                    out.resize(ggml_nbytes(rr[l]));
+                    ggml_quantize_chunk(typer, fv.data(), out.data(), 0, hdr[3], hdr[2], nullptr);
+                    ggml_backend_tensor_set(rr[l], out.data(), 0, out.size());
+                }
+                pimpl->moe_stream->pred_reuse_ctx.reset(rctx);
+                pimpl->moe_stream->pred_reuse_buf.reset(rbuf);
+                LLAMA_LOG_INFO("%s: MoE reuse prediction for the eviction: %d layers in %s, %.1f MiB\n", __func__, n_loaded,
+                        ggml_type_name(typer), ggml_backend_buffer_get_size(rbuf) / 1048576.0);
+            }
+        }
+    }
+
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->fused_pred && !pimpl->moe_stream->pred_router.empty()) {
+        auto * ms = pimpl->moe_stream.get();
+        const int n_l = (int) layers.size();
+        ggml_init_params ip = { ggml_tensor_overhead() * (2*n_l + 1), nullptr, true };
+        ggml_context * pctx = ggml_init(ip);
+        ms->pred_fused.assign(n_l, nullptr);
+        std::vector<uint8_t> two(n_l, 0), three(n_l, 0);
+        // the norm whose weight is folded in: the post-attention norm (qwen35moe) or, in lfm2moe, the FFN
+        //   norm (its router reads rms(h)·ffn_norm); lfm2moe also needs the per-expert bias of each target (pred_fused_bias)
+        //   gemma4: the router's per-channel input scale (ffn_gate_inp.scale), times 1/sqrt(n_embd) (pscale)
+        const bool gemma4 = arch == LLM_ARCH_GEMMA4;
+        auto pnorm = [&](int t) -> const ggml_tensor * {
+            const ggml_tensor * g = gemma4 ? layers[t].ffn_gate_inp_s
+                : layers[t].attn_post_norm ? layers[t].attn_post_norm : (arch == LLM_ARCH_LFM2MOE ? layers[t].ffn_norm : nullptr);
+            return g && g->type == GGML_TYPE_F32 ? g : nullptr;
+        };
+        const float pscale = gemma4 ? 1.0f / sqrtf((float) hparams.n_embd) : 1.0f;
+        const bool with_bias = arch == LLM_ARCH_LFM2MOE;
+        ms->pred_fused_bias.assign(n_l, nullptr);
+        ggml_backend_dev_t dev = nullptr;
+        for (int il = 0; il + 1 < n_l; ++il) {
+            const ggml_tensor * r1 = ms->pred_router_for(il + 1);
+            if (r1 == nullptr || pnorm(il + 1) == nullptr || (with_bias && layers[il + 1].ffn_exp_probs_b == nullptr)) {
+                continue;
+            }
+            const int t2 = il + 2;
+            const ggml_tensor * r2 = t2 < n_l ? ms->pred_router2_for(t2) : nullptr;
+            two[il] = r2 != nullptr && r2->type == r1->type && ggml_are_same_shape(r1, r2) && ms->ahead2_on(t2) &&
+                      pnorm(t2) != nullptr && (!with_bias || layers[t2].ffn_exp_probs_b != nullptr) &&
+                      ((!hparams.is_recr(t2) && !gemma4) || (t2 < (int) ms->ahead2_listed.size() && ms->ahead2_listed[t2]));
+            // and the three-ahead router of il+3 when the staircase targets it (needs the two-ahead rows)
+            const int t3 = il + 3;
+            const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
+            three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
+                        pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
+            ms->pred_fused[il] = ggml_new_tensor_2d(pctx, r1->type, r1->ne[0], r1->ne[1] * (1 + two[il] + three[il]));
+            ggml_format_name(ms->pred_fused[il], "pred_fused-%d", il);
+            if (with_bias) {
+                ms->pred_fused_bias[il] = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, r1->ne[1] * (1 + two[il] + three[il]));
+                ggml_format_name(ms->pred_fused_bias[il], "pred_fused_bias-%d", il);
+            }
+            dev = dev ? dev : dev_layer(il + 1);
+        }
+        ggml_backend_buffer_t pbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+        if (pbuf == nullptr) {
+            LLAMA_LOG_WARN("%s: MoE fused prediction: not built (no source layer qualifies or no buffer)\n", __func__);
+            ms->pred_fused.clear();
+            ms->pred_fused_bias.clear();
+            ggml_free(pctx);
+        } else {
+            std::vector<uint8_t> raw, out;
+            std::vector<float> f, gam;
+            auto fold = [&](const ggml_tensor * r, const ggml_tensor * g, ggml_tensor * dst, size_t offs_rows) {
+                const int64_t n0 = r->ne[0], n1 = r->ne[1];
+                raw.resize(ggml_nbytes(r));
+                ggml_backend_tensor_get(r, raw.data(), 0, raw.size());
+                f.resize(n0*n1);
+                ggml_get_type_traits(r->type)->to_float(raw.data(), f.data(), n0*n1);
+                gam.resize(n0);
+                ggml_backend_tensor_get(g, gam.data(), 0, n0*sizeof(float));
+                for (int64_t row = 0; row < n1; row++) {
+                    for (int64_t c = 0; c < n0; c++) { f[row*n0 + c] *= gam[c] * pscale; }
+                }
+                const ggml_type dt = dst->type;
+                out.resize(ggml_row_size(dt, n0)*n1);
+                if (dt == GGML_TYPE_F16) {
+                    ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *) out.data(), n0*n1);
+                } else {
+                    ggml_quantize_chunk(dt, f.data(), out.data(), 0, n1, n0, nullptr);
+                }
+                ggml_backend_tensor_set(dst, out.data(), offs_rows*ggml_row_size(dt, n0), out.size());
+            };
+            int n_two = 0;
+            for (int il = 0; il < n_l; ++il) {
+                ggml_tensor * dst = ms->pred_fused[il];
+                if (dst == nullptr) {
+                    continue;
+                }
+                const ggml_tensor * r1 = ms->pred_router_for(il + 1);
+                fold(r1, pnorm(il + 1), dst, 0);
+                if (two[il]) {
+                    fold(ms->pred_router2_for(il + 2), pnorm(il + 2), dst, r1->ne[1]);
+                    n_two++;
+                }
+                if (three[il]) {
+                    fold(ms->pred_router3_for(il + 3), pnorm(il + 3), dst, 2*r1->ne[1]);
+                }
+                if (ggml_tensor * bias = ms->pred_fused_bias[il]) {
+                    // the per-expert biases of the targets, in the same row order (sigmoid(logits) + bias ranks like the model)
+                    const int64_t ne = r1->ne[1];
+                    std::vector<float> bv((size_t) ggml_nelements(bias));
+                    for (int r = 0; r < 1 + two[il] + three[il]; r++) {
+                        ggml_backend_tensor_get(layers[il + 1 + r].ffn_exp_probs_b, bv.data() + r*ne, 0, ne*sizeof(float));
+                    }
+                    ggml_backend_tensor_set(bias, bv.data(), 0, bv.size()*sizeof(float));
+                }
+            }
+            ms->pred_fused_ctx.reset(pctx);
+            ms->pred_fused_buf.reset(pbuf);
+            LLAMA_LOG_INFO("%s: MoE fused prediction: %d layers with the two-ahead rows, %.1f MiB\n", __func__, n_two,
+                    ggml_backend_buffer_get_size(pbuf) / 1048576.0);
         }
     }
 
@@ -2973,6 +3803,136 @@ llama_moe_stream * llama_model::moe_stream() const {
     return pimpl->moe_stream.get();
 }
 
+int32_t llama_moe_stream_vocab_ids(const llama_model * model, const int32_t ** ids) {
+    auto * ms = model ? model->moe_stream() : nullptr;
+    if (ms == nullptr || ms->vocab_head == nullptr || ms->vocab_ids_host.empty()) {
+        if (ids) { *ids = nullptr; }
+        return 0;
+    }
+    if (ids) { *ids = ms->vocab_ids_host.data(); }
+    return (int32_t) ms->vocab_ids_host.size();
+}
+
+void llama_moe_stream_ev_mark(const llama_model * model, const char * label) {
+    auto * ms = model ? model->moe_stream() : nullptr;
+    if (ms == nullptr || label == nullptr) { return; }
+    std::lock_guard<std::mutex> lk(ms->mtx);
+    if (ms->ev_active() && ms->ev_t0 != 0) {
+        ms->ev_add("M t=%.3f tok=%lld %s", ms->ev_ms(ggml_time_us()), (long long) ms->ev_tok, label);
+    }
+}
+
+bool llama_moe_stream_logits_compact(const llama_model * model) {
+    auto * ms = model ? model->moe_stream() : nullptr;
+    return ms != nullptr && ms->logits_compact_last.load();
+}
+
+void llama_moe_stream_set_compact_logits(const llama_model * model, bool on) {
+    auto * ms = model ? model->moe_stream() : nullptr;
+    if (ms != nullptr) {
+        ms->vocab_compact.store(on && ms->vocab_head != nullptr && !ms->vocab_ids_host.empty());
+    }
+}
+
+bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    if (!mgr || mgr->tok_targets.empty() || !mgr->tok_x38_valid || mgr->tok_embd == nullptr) {
+        return false;
+    }
+    const ggml_tensor * te = mgr->tok_embd;
+    if (token < 0 || token >= te->ne[1] || te->buffer == nullptr || !ggml_backend_buffer_is_host(te->buffer)) {
+        return false;
+    }
+    const int64_t n_embd = te->ne[0];
+    std::vector<float> x(n_embd);
+    const auto * tr = ggml_get_type_traits(te->type);
+    const char * row = (const char *) te->data + (size_t) token * te->nb[1];
+    const int64_t t_row0 = ggml_time_us();
+    if (te->type == GGML_TYPE_F32) {
+        memcpy(x.data(), row, n_embd * sizeof(float));
+    } else if (tr->to_float) {
+        tr->to_float(row, x.data(), n_embd);
+    } else {
+        return false;
+    }
+    const int64_t t_row1 = ggml_time_us();
+    double ss = 0.0;
+    for (float v : x) { ss += (double) v * v; }
+    const float sc = 1.0f / sqrtf((float) (ss / n_embd) + 1e-6f);
+    for (float & v : x) { v *= sc; }
+    const int32_t ne = (int32_t) (mgr->tok_x38.size() / mgr->tok_targets.size());
+    const int64_t t_lock0 = ggml_time_us();
+    std::lock_guard<std::mutex> lk(mgr->mtx);
+    const int64_t t_lock1 = ggml_time_us();
+    struct ev_on_exit {   // timing line of the hint in the event log: row read, wait for the manager lock, computation
+        llama_moe_stream * m; int64_t r0, r1, l0, l1;
+        ~ev_on_exit() { if (m->ev_active() && m->ev_t0 != 0) { m->ev_add("H t=%.3f tok=%lld row=%.3f mlock=%.3f lock=%.3f calc=%.3f", m->ev_ms(r0),
+            (long long) m->ev_tok, (r1 - r0) / 1000.0, (l0 - r1) / 1000.0, (l1 - l0) / 1000.0, (ggml_time_us() - l1) / 1000.0); } }
+    } ev_exit { mgr, t_row0, t_row1, t_lock0, t_lock1 };
+    if (!mgr->tok_x38_valid || !mgr->tok_hint) { mgr->tok_x38_valid = false; return false; }
+    mgr->tok_x38_valid = false;
+    std::vector<float> l(ne);
+    int32_t idx[256];
+    int32_t ids[llama_moe_stream::prob_candidates];
+    float   pr [llama_moe_stream::prob_candidates];
+    for (size_t j = 0; j < mgr->tok_targets.size(); j++) {
+        auto * nl = mgr->layer(mgr->tok_targets[j]);
+        if (nl == nullptr) { continue; }
+        const float * be = mgr->tok_be.data() + j * (size_t) ne * n_embd;
+        float mx = -INFINITY;
+        for (int32_t e = 0; e < ne; e++) {
+            const float * w = be + (size_t) e * n_embd;
+            float acc = 0.0f;
+#if defined(__ARM_NEON)
+            // NEON with 4 independent accumulators: the scalar loop cost ~3.5 ms/token on the Mac (blocking before the decode)
+            float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+            int64_t i = 0;
+            for (; i + 16 <= n_embd; i += 16) {
+                a0 = vfmaq_f32(a0, vld1q_f32(w + i),      vld1q_f32(x.data() + i));
+                a1 = vfmaq_f32(a1, vld1q_f32(w + i + 4),  vld1q_f32(x.data() + i + 4));
+                a2 = vfmaq_f32(a2, vld1q_f32(w + i + 8),  vld1q_f32(x.data() + i + 8));
+                a3 = vfmaq_f32(a3, vld1q_f32(w + i + 12), vld1q_f32(x.data() + i + 12));
+            }
+            acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+            for (; i < n_embd; i++) { acc += w[i] * x[i]; }
+#else
+            for (int64_t i = 0; i < n_embd; i++) { acc += w[i] * x[i]; }
+#endif
+            l[e] = mgr->tok_x38[j * ne + e] + acc;
+            mx = std::max(mx, l[e]);
+        }
+        float sum = 0.0f;
+        for (int32_t e = 0; e < ne; e++) { sum += expf(l[e] - mx); idx[e] = e; }
+        const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t a, int32_t b) { return l[a] > l[b]; });
+        for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(l[idx[q]] - mx) / sum; }
+        // a one-ahead-like pass (horizon 1): its threshold and cap, and it may cancel what the layer-38 pass queued
+        mgr->prefetch_prob_locked(*nl, ids, pr, k, false);
+    }
+    return true;
+}
+
+bool llama_moe_stream_get_stats(const llama_model * model, llama_moe_stream_stats * out) {
+    if (!model || !model->moe_stream() || !out) {
+        return false;
+    }
+    model->moe_stream()->get_stats(*out);
+    return true;
+}
+
+int32_t llama_moe_stream_get_layer_stats(const llama_model * model, llama_moe_stream_layer_stats * out, int32_t n_max) {
+    if (!model || !model->moe_stream()) {
+        return 0;
+    }
+    return model->moe_stream()->get_layer_stats(out, n_max);
+}
+
+void llama_moe_stream_reset_stats(const llama_model * model) {
+    if (model && model->moe_stream()) {
+        model->moe_stream()->reset_stats();
+    }
+}
+
 void llama_moe_stream_print_stats(const llama_model * model) {
     if (model && model->moe_stream()) {
         model->moe_stream()->print_stats();
@@ -3634,6 +4594,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_budget           =*/ 0,
         /*.moe_stream_io_threads       =*/ 0,
         /*.moe_stream_direct           =*/ false,
+        /*.moe_stream_prefetch         =*/ -1,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

@@ -354,6 +354,8 @@ extern "C" {
         uint64_t moe_stream_budget;     // total cache byte budget, used when slots == 0 (0 = auto heuristic)
         int32_t  moe_stream_io_threads; // expert load I/O threads (<= 0 = default)
         bool     moe_stream_direct;     // use O_DIRECT for expert reads (bypass page cache); falls back if unsupported
+        int32_t  moe_stream_prefetch;   // experts of the next layer predicted from the current one and loaded
+                                        //   ahead, overlapping their reads with compute (-1 = n_expert_used, 0 = off)
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -1721,6 +1723,86 @@ extern "C" {
 
     // print MoE expert streaming statistics (no-op when streaming is not enabled)
     LLAMA_API void llama_moe_stream_print_stats(const struct llama_model * model);
+
+    struct llama_moe_stream_stats {
+        uint32_t n_slots;          // expert cache slots per streamed layer
+        uint64_t cache_bytes;      // expert cache size
+        int64_t  n_calls;          // remap invocations (one per streamed layer per ubatch)
+        int64_t  n_hit;            // touched experts already resident or loading
+        int64_t  n_miss;           // demand loads issued
+        int64_t  n_miss_cold;      // first-ever touch of an expert
+        int64_t  t_stall_us;       // time the GPU waited for demand loads
+        int64_t  n_prefetch;       // next-layer loads issued ahead
+        int64_t  n_prefetch_used;  // prefetched experts the router then selected
+        int64_t  bytes_read;       // bytes read from storage
+        int64_t  t_io_us;          // summed read time across I/O threads
+        int64_t  t_in_us;          // wall time inside the remap host op (CPU side: waits + bookkeeping)
+        int64_t  t_gap_us;         // wall time between consecutive remap ops (GPU work + GPU<->CPU handshake)
+        int64_t  n_gap;            // gaps counted (pairs of remaps less than 1 s apart)
+        int64_t  n_select;         // expert selections seen by the decode remaps
+    };
+
+    // false when the model does not stream experts
+    LLAMA_API bool llama_moe_stream_get_stats(const struct llama_model * model, struct llama_moe_stream_stats * out);
+    // after sampling `token` and before decoding it, refine the early layers of that next token with its embedding
+    //   (LLAMA_MOE_PRED_TOKEN_FILE). Returns false when off or not loaded.
+    LLAMA_API bool llama_moe_stream_hint_token(const struct llama_model * model, llama_token token);
+    // token ids kept by the pruned LM head (sorted; *ids stays valid while the model lives). Returns their count, 0 if
+    //   the head is not pruned.
+    LLAMA_API int32_t llama_moe_stream_vocab_ids(const struct llama_model * model, const int32_t ** ids);
+    // with `on`, decode returns only the logits of the kept tokens (position i = token ids[i], at the start of the
+    //   usual n_vocab row) instead of the full vocabulary with -inf; for samplers that map the positions themselves.
+    LLAMA_API void llama_moe_stream_set_compact_logits(const struct llama_model * model, bool on);
+    // whether the last logits copied out by decode are compact (see llama_moe_stream_set_compact_logits)
+    LLAMA_API bool llama_moe_stream_logits_compact(const struct llama_model * model);
+
+    // a timestamped mark ("M t=… tok=… label") in the event log, on its clock (diagnostics; no-op when it is off)
+    LLAMA_API void llama_moe_stream_ev_mark(const struct llama_model * model, const char * label);
+    LLAMA_API void llama_moe_stream_reset_stats(const struct llama_model * model);
+
+    // per-layer decode counters (single-token steps only; reset with llama_moe_stream_reset_stats)
+    struct llama_moe_stream_layer_stats {
+        int32_t il;
+        uint32_t n_slots;
+        int64_t calls;          // decode steps that reached this layer
+        int64_t hit;            // selected experts already resident
+        int64_t miss;           // selected experts not in the cache: demand load
+        int64_t late;           // selected experts still loading (prefetch in flight or queued): waited for
+        int64_t stall_us;       // time the GPU waited at this layer
+        int64_t prefetch;       // loads issued ahead for this layer
+        int64_t prefetch_used;  // of those, selected by the router
+        int64_t ahead_sum;      // reads busy or queued when this layer started waiting (summed)
+        int64_t ahead_n;        // waits counted
+        int64_t cancelled;      // queued prefetches dropped unused when the GPU reached this layer
+        // what the waits are made of
+        int64_t late_queued;        // late experts whose read had not started yet (still queued)
+        int64_t late_age_us;        // summed time from issuing each late expert's read to the moment it was needed
+        int64_t late_other_ahead;   // summed queued reads of OTHER layers ahead of each queued late expert
+        int64_t miss_not_cand;      // misses not among the prediction's candidates (top-32)
+        int64_t miss_low_p;         // misses among the candidates but not loaded (probability below the threshold
+                                    //   or the resident expert was worth more)
+        int64_t miss_pref_evicted;  // misses of experts loaded ahead for this token and evicted before use
+        int64_t miss_evicted_recent;// misses of experts evicted in the last 8 tokens (otherwise)
+        int64_t stall_late_us;      // part of stall_us at stops with late experts only (no miss)
+        int64_t stale_ahead_sum;    // queued reads of layers already passed, when this layer's prediction was queued
+        int64_t stale_ahead_n;
+        int64_t late_busy_demand;   // summed over late experts: demand reads in flight at that moment
+        int64_t late_busy_sure;     //   prefetches (sure ones when LLAMA_MOE_STREAM_PRIO_HI is on) in flight
+        int64_t late_busy_low;      //   doubtful prefetches in flight
+        int64_t io_n;               // reads (parts) of this layer's experts
+        int64_t io_start_us;        //   summed time from reserving the slot to the start of each read
+        int64_t io_read_us;         //   summed duration of each read
+        int64_t io_demand_n;        //   of them, taken from the demand queue
+        int64_t io_demand_start_us; //   and their summed time to start
+        // two-layers-ahead prefetch (LLAMA_MOE_STREAM_AHEAD2) for this layer
+        int64_t a2_issued;          // loads issued by it
+        int64_t a2_used;            //   of them, selected by the router (resident or still loading)
+        int64_t a2_late;            //   of the used ones, still loading when the router asked (waited for)
+        int64_t a2_promoted;        // queued doubtful loads made sure by a later pass (LLAMA_MOE_STREAM_EDF)
+    };
+    // fills up to n_max entries (streamed layers in order) and returns how many there are
+    LLAMA_API int32_t llama_moe_stream_get_layer_stats(const struct llama_model * model,
+            struct llama_moe_stream_layer_stats * out, int32_t n_max);
 
     //
     // training

@@ -368,6 +368,12 @@ llama_context::llama_context(
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // LLAMA_N_OUTPUTS_MAX for the command-line tools (a GGUF with a pruned head needs one output per ubatch)
+    if (params.n_outputs_max == 0) {
+        if (const char * no = getenv("LLAMA_N_OUTPUTS_MAX")) {
+            cparams.n_outputs_max = std::max<uint32_t>(1, (uint32_t) atoi(no));
+        }
+    }
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -1694,6 +1700,13 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // with MoE expert streaming a ubatch can stay on the GPU for seconds (host ops waiting for expert
+    //   reads). Building the next one rewrites memory it may still read: the reused graph's input tensors
+    //   (positions, masks), or, on a rebuilt graph, buffers the allocator hands to other tensors (seen on
+    //   iPhone: expert ids overwritten between prefill waves). Wait for it first
+    if (model.moe_stream()) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2278,7 +2291,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                // compact logits of the pruned head (t_logits has n_keep < n_vocab rows): one output, at the start of
+                //   its n_vocab slot
+                const int64_t n_row = t_logits->ne[0] < n_vocab ? t_logits->ne[0] : n_vocab;
+                if (auto * ms = model.moe_stream()) { ms->logits_compact_last.store(n_row < n_vocab); }
+                if (n_row == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_row*sizeof(float));
+                } else {
+                    // compact rows (several outputs): each at the start of its slot
+                    for (int64_t i = 0; i < n_outputs; i++) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + i*n_vocab, i*n_row*sizeof(float), n_row*sizeof(float));
+                    }
+                }
             }
         }
 
@@ -2789,7 +2813,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (const auto * mstream = model.moe_stream()) {
         // multi-pass streamed prefill adds a bounded number of extra nodes per wave per streamed layer
         const uint32_t n_eu = model.hparams.n_expert_used_max();
-        uint32_t cap = mstream->n_slots > n_eu ? (mstream->n_slots - n_eu)/2 : 0;
+        const uint32_t n_slots_min = mstream->min_slots(); // the smallest layer runs the most waves
+        uint32_t cap = n_slots_min > n_eu ? (n_slots_min - n_eu)/2 : 0;
         cap = std::max<uint32_t>(cap, 1);
         const uint32_t n_touch_max = std::min<uint32_t>(model.hparams.n_expert, n_tokens*n_eu);
         const uint32_t n_waves = (n_touch_max + cap - 1)/cap;
@@ -2958,6 +2983,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.vocab_compact =*/ model.moe_stream() != nullptr && model.moe_stream()->vocab_compact.load(),
     };
 }
 

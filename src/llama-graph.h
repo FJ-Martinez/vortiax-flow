@@ -317,6 +317,11 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // every sequence of the ubatch reads its own cell (s_copy_main == [head, head + n_seqs)): the usual
+    //   case with one conversation. Models can then read the state in place instead of gathering a copy.
+    bool main_in_place = false;
+    static bool compute_main_in_place(const llama_memory_recurrent_context * mctx, int64_t n_seqs);
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -842,6 +847,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // compact logits of the pruned head (llama_moe_stream::vocab_compact); part of the topology
+    bool vocab_compact = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -880,6 +888,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (vocab_compact != other.vocab_compact) {
             return false;
         }
 
@@ -1078,6 +1090,20 @@ struct llm_graph_context {
 
     const llama_prec_policy * prec_policy;
     llama_moe_stream * mstream;
+
+    // MoE streaming prefetch: top-k expert ids predicted for the NEXT streamed layer, set by the arch
+    //   builder right before build_moe_ffn of the current layer (nullptr = no prediction)
+    ggml_tensor * mstream_pred = nullptr;
+    ggml_tensor * mstream_pred_p = nullptr; // probabilities of mstream_pred (probabilistic prefetch)
+    ggml_tensor * mstream_pred2   = nullptr; // top-k guessed for layer il+2 (full-attention targets), with probabilities
+    ggml_tensor * mstream_pred2_p = nullptr;
+    ggml_tensor * mstream_pred_logits = nullptr;
+    ggml_tensor * mstream_reuse_logits = nullptr; // reuse prediction of the next layer for its eviction (decode only)
+    ggml_tensor * mstream_xtok_logits = nullptr; // next-token early layers predicted at l0_from (decode only) // fused prediction logits (LLAMA_MOE_STREAM_FUSED_PRED), decode only
+    // work that does not depend on the routing (the shared expert), placed in the graph right after
+    //   the streaming remap so the GPU computes it while the CPU places the experts (LLAMA_MOE_STREAM_OVERLAP
+    //   + GGML_METAL_HOST_OPS_OVERLAP); same operations and results, only the order of execution moves
+    ggml_tensor * mstream_overlap = nullptr;
 
     const llama_hadamard * hdmd;
 

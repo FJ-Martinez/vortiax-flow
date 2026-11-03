@@ -1,6 +1,9 @@
 #include "llama-moe-stream.h"
 
+#include <tuple>
+
 #include "llama-impl.h"
+#include "llama.h"
 
 #include "ggml-backend.h"
 
@@ -14,8 +17,15 @@
 #include <malloc.h>
 #else
 #include <fcntl.h>
-#include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
 #endif
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
+
+static bool moe_cache_cpu_writable(const ggml_tensor * cache); // see below
 
 static const uint32_t MOE_STREAM_IO_THREADS_DEFAULT = 9;
 static const uint32_t MOE_STREAM_IO_THREADS_MAX     = 18;
@@ -138,6 +148,11 @@ bool llama_moe_stream_layer::matches(const ggml_tensor * gate, const ggml_tensor
 }
 
 // sizes the per-layer table and clamps the I/O thread count; workers are spawned lazily on first use
+// coefficients of the P(used) logistic model, fitted offline on routing traces of Qwen3.6-35B-A3B UD-IQ2_XXS (chat
+//   conversations; calibrated on held-out ones). LLAMA_MOE_STREAM_PROB_W = "w0,...,w5" replaces them (read when the
+//   manager is created): the model is fitted per model
+static float k_prob_w[6]  = { 2.2021528f, -0.2212101f, 0.2348497f, -0.1644929f, 0.3942870f, 10.9660151f };
+
 llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n_io_threads, bool direct) : n_slots(n_slots) {
     layers.resize(n_layer);
 
@@ -146,6 +161,154 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
 
     debug         = std::getenv("LLAMA_MOE_STREAM_DEBUG") != nullptr;
     use_direct_io = direct;
+    if (const char * prob = std::getenv("LLAMA_MOE_STREAM_PROB")) {
+        prob_policy = std::atoi(prob) != 0; // A/B: 0 = top-n_prefetch prediction
+    }
+    if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DEFER")) {
+        defer_passes = std::atoi(dp) != 0;
+    }
+    if (const char * ct = std::getenv("LLAMA_MOE_STREAM_CPU_TOPK")) {
+        cpu_topk = std::atoi(ct) != 0;
+    }
+    if (const char * ph = std::getenv("LLAMA_MOE_STREAM_PRIO_HI")) {
+        prio_hi = (float) std::atof(ph);
+    }
+    if (const char * pl = std::getenv("LLAMA_MOE_STREAM_PRIO_LOW_MAX")) {
+        prio_low_max = std::max(1, std::atoi(pl));
+    }
+    {
+        const int32_t n = this->n_io_threads;
+        const char * pf = std::getenv("LLAMA_MOE_STREAM_PF_ACTIVE");
+        const char * er = std::getenv("LLAMA_MOE_STREAM_EVICT_REUSE");
+        const char * th = std::getenv("LLAMA_MOE_STREAM_TOKEN_HINT");
+        pf_active_max = std::clamp(pf ? std::atoi(pf) : n, 1, n);
+        evict_reuse   = er == nullptr || std::atoi(er) != 0;
+        tok_hint      = th == nullptr || std::atoi(th) != 0;
+        slot_limits   = pf_active_max < n;
+        if (evict_reuse) {
+            LLAMA_LOG_INFO("%s: demand-miss victim by learned reuse\n", __func__);
+        }
+        if (slot_limits) {
+            LLAMA_LOG_INFO("%s: at most %d of %d I/O threads read prefetches at once\n", __func__, pf_active_max, n);
+        }
+    }
+    if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
+    if (const char * pw = std::getenv("LLAMA_MOE_STREAM_PROB_W")) {
+        float w[6];
+        if (std::sscanf(pw, "%f,%f,%f,%f,%f,%f", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]) == 6) {
+            std::copy(w, w + 6, k_prob_w);
+            LLAMA_LOG_INFO("%s: P(used) model from LLAMA_MOE_STREAM_PROB_W: %s\n", __func__, pw);
+        }
+    }
+    if (const char * ew = std::getenv("LLAMA_MOE_STREAM_EVICT_W")) {
+        float w[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        const int n = std::sscanf(ew, "%f,%f,%f,%f,%f", &w[0], &w[1], &w[2], &w[3], &w[4]);
+        if (n >= 3) {
+            std::copy(w, w + 5, evict_w);
+            evict_w_prob = n >= 5;
+            LLAMA_LOG_INFO("%s: demand-miss eviction weights from LLAMA_MOE_STREAM_EVICT_W: %s\n", __func__, ew);
+        }
+    }
+    if (const char * lf = std::getenv("LLAMA_MOE_STREAM_L0_FROM")) {
+        l0_from = std::atoi(lf);
+    }
+    if (const char * fp = std::getenv("LLAMA_MOE_STREAM_FUSED_PRED")) {
+        fused_pred = std::atoi(fp) != 0;
+    }
+    if (const char * ed = std::getenv("LLAMA_MOE_STREAM_EDF")) {
+        edf = std::atoi(ed) != 0;
+    }
+    if (const char * ev = std::getenv("LLAMA_MOE_STREAM_EVLOG")) {
+        long long a = 0, b = -1;
+        if (std::sscanf(ev, "%lld,%lld", &a, &b) == 2 && b >= a) {
+            ev_on = true; ev_tok_from = a; ev_tok_to = b;
+        }
+    }
+    if (const char * a2 = std::getenv("LLAMA_MOE_STREAM_AHEAD2")) {
+        ahead2_k = std::max(0, std::min(std::atoi(a2), (int) prob_candidates));
+    }
+    if (const char * a2t = std::getenv("LLAMA_MOE_STREAM_AHEAD2_TAU")) {
+        ahead2_tau = (float) std::atof(a2t);
+    }
+    ahead2_tau_layer.assign(n_layer, -2.0f);
+    ahead2_listed.assign(n_layer, 0);
+    ahead2_k_layer.assign(n_layer, -1);
+    prob_tau_layer.assign(n_layer, -2.0f);
+    if (const char * a2l = std::getenv("LLAMA_MOE_STREAM_AHEAD2_LAYERS")) {
+        const char * p = a2l;
+        while (*p) {
+            char * end = nullptr;
+            const long il = std::strtol(p, &end, 10);
+            if (end == p || *end != ':') { break; }
+            p = end + 1;
+            float t = (float) std::strtod(p, &end);
+            if (end == p) { break; }
+            long k = -1;
+            if (*end == ':') { // "layer:K:tau"
+                k = (long) t;
+                p = end + 1;
+                t = (float) std::strtod(p, &end);
+                if (end == p) { break; }
+            }
+            if (il >= 0 && il < (long) n_layer) {
+                ahead2_tau_layer[il] = t; ahead2_listed[il] = 1;
+                if (k >= 0) { ahead2_k_layer[il] = (int32_t) std::min<long>(k, prob_candidates); }
+            }
+            p = end;
+            if (*p == ',') { p++; }
+        }
+    }
+    if (const char * tau = std::getenv("LLAMA_MOE_STREAM_PROB_TAU")) {
+        prob_tau = (float) std::atof(tau);
+    }
+    // per-layer list parser: "layer:tau" or "layer:K:tau"
+    auto parse_layers = [&](const char * src, std::vector<float> & taus, std::vector<int32_t> * ks, std::vector<uint8_t> * listed) {
+        const char * p = src;
+        while (*p) {
+            char * end = nullptr;
+            const long il = std::strtol(p, &end, 10);
+            if (end == p || *end != ':') { break; }
+            p = end + 1;
+            float t = (float) std::strtod(p, &end);
+            if (end == p) { break; }
+            long k = -1;
+            if (*end == ':') { k = (long) t; p = end + 1; t = (float) std::strtod(p, &end); if (end == p) { break; } }
+            if (il >= 0 && il < (long) n_layer) {
+                taus[il] = t;
+                if (listed) { (*listed)[il] = 1; }
+                if (ks && k >= 0) { (*ks)[il] = (int32_t) std::min<long>(k, prob_candidates); }
+            }
+            p = end;
+            if (*p == ',') { p++; }
+        }
+    };
+    ahead3_k_layer.assign(n_layer, -1);
+    ahead3_tau_layer.assign(n_layer, -2.0f);
+    ahead3_listed.assign(n_layer, 0);
+    if (const char * a3 = std::getenv("LLAMA_MOE_STREAM_AHEAD3_LAYERS")) { parse_layers(a3, ahead3_tau_layer, &ahead3_k_layer, &ahead3_listed); }
+    if (const char * ptl = std::getenv("LLAMA_MOE_STREAM_PROB_TAU_LAYERS")) {
+        const char * p = ptl;
+        while (*p) {
+            char * end = nullptr;
+            const long il = std::strtol(p, &end, 10);
+            if (end == p || *end != ':') { break; }
+            p = end + 1;
+            const float t = (float) std::strtod(p, &end);
+            if (end == p) { break; }
+            if (il >= 0 && il < (long) n_layer) { prob_tau_layer[il] = t; }
+            p = end;
+            if (*p == ',') { p++; }
+        }
+    }
+    if (const char * split = std::getenv("LLAMA_MOE_STREAM_SPLIT")) {
+        split_parts = std::atoi(split) != 0; // A/B: 0 = one worker reads all of an expert's weights
+    }
+
+    if (const char * mbps = std::getenv("LLAMA_MOE_STREAM_EMULATE_MBPS")) {
+        emulate_bytes_per_us = std::atof(mbps); // MB/s == bytes/us
+        LLAMA_LOG_WARN("%s: MoE expert streaming: emulating %.0f MB/s storage (reads paced, page cache bypassed)\n",
+                __func__, emulate_bytes_per_us);
+    }
 }
 
 // stop and join the I/O workers before the cache buffers and files they use are destroyed
@@ -154,10 +317,19 @@ llama_moe_stream::~llama_moe_stream() {
         std::lock_guard<std::mutex> lock(mtx);
         shutting_down = true;
         q_demand.clear();
+        q_prefetch.clear();
     }
-    cv_work.notify_all();
+    (work_epoch.fetch_add(1), cv_work.notify_all());
     for (auto & w : workers) {
         w.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        pass_stop = true;
+    }
+    cv_pass.notify_all();
+    if (pass_thread.joinable()) {
+        pass_thread.join();
     }
 }
 
@@ -171,7 +343,8 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
     const uint32_t n_expert  = meta->ne[2];
     const size_t   nb_expert = ggml_nbytes(meta) / n_expert;
     GGML_ASSERT(nb_expert * n_expert == ggml_nbytes(meta));
-    GGML_ASSERT(n_slots > 0 && n_slots < n_expert);
+    const uint32_t n_slots = slots_for(il); // per-layer size (shadows the uniform one)
+    GGML_ASSERT(n_slots > 0 && n_slots <= n_expert);
 
     ggml_context * ctx = nullptr;
     for (auto & [cur_buft, cur_ctx] : ctxs) {
@@ -182,7 +355,7 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
     }
     if (ctx == nullptr) {
         ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead()*(layers.size()*4 + 1),
+            /*.mem_size   =*/ ggml_tensor_overhead()*(layers.size()*5 + 1),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -207,11 +380,20 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_expert  .resize(n_slots, -1);
         sl->slot_state   .resize(n_slots, LLAMA_MOE_STREAM_SLOT_EMPTY);
         sl->slot_claimed .resize(n_slots, 0);
+        sl->slot_parts_left.resize(n_slots, 0);
         sl->slot_gen     .resize(n_slots, 0);
         sl->slot_last_use.resize(n_slots, 0);
         sl->route_hotness.resize(n_expert, 0);
+        sl->last_use_step.assign(n_expert, INT64_MIN / 2);
         sl->seen         .resize(n_expert, 0);
         sl->keep         .resize(n_slots, 0);
+        sl->slot_prefetched.resize(n_slots, 0);
+        sl->slot_issue_us  .resize(n_slots, 0);
+        sl->slot_origin    .resize(n_slots, 0);
+        sl->slot_start_us  .resize(n_slots, 0);
+        sl->slot_done_us   .resize(n_slots, 0);
+        sl->evict_step     .assign(n_expert, INT64_MIN / 2);
+        sl->evict_was_pref .resize(n_expert, 0);
     }
     GGML_ASSERT(sl->n_expert == n_expert);
 
@@ -244,8 +426,9 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         bufs.emplace_back(buf);
 
-        LLAMA_LOG_INFO("%s: %12s expert cache size = %8.2f MiB (%u slots per layer)\n",
-                __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, n_slots);
+        LLAMA_LOG_INFO("%s: %12s expert cache size = %8.2f MiB (%u slots per layer%s)\n",
+                __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, n_slots,
+                layer_slots.empty() ? "" : " on average, sized per layer");
     }
 }
 
@@ -288,6 +471,15 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
         LLAMA_LOG_INFO("%s: MoE expert streaming uses O_DIRECT (page cache bypassed)\n", __func__);
     }
 
+#if defined(__APPLE__)
+    // emulating a slower device: keep the desktop's large page cache from serving the reads
+    if (emulate_bytes_per_us > 0) {
+        for (auto & f : files) {
+            fcntl(f->file_id(), F_NOCACHE, 1);
+        }
+    }
+#endif
+
     // one token drives ~one remap per streamed layer, so decaying every 64 tokens is
     //   64 * n_streamed_layers remap calls (computed once here, off the hot path)
     int64_t n_streamed = 0;
@@ -312,6 +504,23 @@ void llama_moe_stream::start_workers_locked() {
 // I/O worker: pops a reserved load, reads its expert slab(s) from the GGUF file into the cache
 // slot, and marks the slot RESIDENT (or flags load_failed); stale/duplicate items are skipped
 void llama_moe_stream::worker_loop() {
+#if defined(__APPLE__)
+    // named threads, so the app can split the process CPU by part (I/O, deferred passes, host-op worker)
+    pthread_setname_np("moe-io");
+    // LLAMA_MOE_STREAM_IO_QOS = utility | background lowers the I/O threads' QoS so iOS keeps them off the
+    //   performance cores the host-op worker and the CPU side of each GPU<->CPU round trip run on
+    if (const char * qos = std::getenv("LLAMA_MOE_STREAM_IO_QOS")) {
+        if (std::strcmp(qos, "utility") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        } else if (std::strcmp(qos, "background") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+        } else if (std::strcmp(qos, "user-interactive") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        } else if (std::strcmp(qos, "user-initiated") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        }
+    }
+#endif
     // page-aligned staging (Metal private buffers require page-aligned source + page-multiple
     // length; O_DIRECT needs the extra head/tail slack for its aligned reads)
     uint8_t * staging = (uint8_t *) moe_aligned_alloc(max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN);
@@ -319,42 +528,131 @@ void llama_moe_stream::worker_loop() {
 
     std::unique_lock<std::mutex> lk(mtx);
     while (true) {
-        cv_work.wait(lk, [&]{ return shutting_down || !q_demand.empty(); });
+        auto demand_ok = [&]{ return !q_demand.empty(); };
+        auto has_work = [&]{
+            return shutting_down || demand_ok() || prefetch_pick_locked() != q_prefetch.end();
+        };
+        cv_work.wait(lk, has_work);
         if (shutting_down) {
             break;
         }
 
-        llama_moe_stream_work w = q_demand.front();
-        q_demand.pop_front();
+        // demand loads stall the GPU right now; prefetches only when none is waiting
+        const bool from_demand = demand_ok();
+        auto & q = from_demand ? q_demand : q_prefetch;
+        auto qit = from_demand ? q.begin() : prefetch_pick_locked();
+        llama_moe_stream_work w = *qit;
+        q.erase(qit);
 
         auto & sl = *w.sl;
-        if (w.gen != sl.slot_gen[w.slot] ||
-            sl.slot_state[w.slot] != LLAMA_MOE_STREAM_SLOT_LOADING ||
-            sl.slot_expert[w.slot] != w.expert ||
-            sl.slot_claimed[w.slot]) {
-            continue; // stale or duplicate item
+        const bool live = w.gen == sl.slot_gen[w.slot] &&
+            sl.slot_state[w.slot] == LLAMA_MOE_STREAM_SLOT_LOADING &&
+            sl.slot_expert[w.slot] == w.expert;
+        if (w.part < 0) {
+            if (!live || sl.slot_claimed[w.slot]) {
+                // a demand duplicate of a load already split from the prefetch queue: its pending
+                //   parts must not wait behind other prefetches
+                if (live && from_demand) {
+                    for (auto it = q_prefetch.begin(); it != q_prefetch.end();) {
+                        if (it->part >= 0 && it->sl == w.sl && it->slot == w.slot && it->gen == w.gen) {
+                            q_demand.push_front(*it);
+                            it = q_prefetch.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                continue; // stale or duplicate item
+            }
+            sl.slot_claimed[w.slot] = 1;
+            const int32_t n_parts = split_parts ? (int32_t) sl.weights.size() : 1;
+            sl.slot_parts_left[w.slot] = (uint8_t) n_parts;
+            if (n_parts > 1) {
+                // gate/up/down live at different file offsets: read them on idle workers in parallel
+                //   (one NAND request each) instead of back to back on this one
+                for (int32_t p = n_parts - 1; p >= 1; p--) {
+                    q.push_front({ w.sl, w.expert, w.slot, w.gen, p, w.low && !from_demand });
+                }
+                (work_epoch.fetch_add(1), cv_work.notify_all());
+                w.part = 0;
+            }
+        } else if (!live) {
+            continue; // stale part
         }
-        sl.slot_claimed[w.slot] = 1;
 
+        n_busy++;
+        const int64_t t_start_wait = ggml_time_us() - sl.slot_issue_us[w.slot];
+        const bool is_low = w.low && !from_demand;
+        if (from_demand) { n_busy_demand++; }
+        if (is_low) { n_busy_low++; }
         lk.unlock();
 
+        const int64_t t_io0 = ggml_time_us();
+        size_t nread = 0;
+
         bool ok = true;
-        for (const auto & wt : sl.weights) {
-            const uint8_t * data = llama_moe_stream_pread(*files[wt.file_idx], staging, wt.nb_expert, wt.offs + (size_t) w.expert*wt.nb_expert, use_direct_io);
-            if (data == nullptr) {
-                ok = false;
-                break;
+        const size_t p0 = w.part < 0 ? 0 : (size_t) w.part;
+        const size_t p1 = w.part < 0 ? sl.weights.size() : (size_t) w.part + 1;
+        for (size_t p = p0; p < p1; p++) {
+            const auto & wt = sl.weights[p];
+            const size_t offs = wt.offs + (size_t) w.expert*wt.nb_expert;
+            // host-visible cache (Metal shared buffers on Apple silicon, CPU): read straight into the
+            //   slot, skipping the staging copy; the slot is reserved, so nothing else touches it
+            if (!use_direct_io && moe_cache_cpu_writable(wt.cache)) {
+                uint8_t * dst = (uint8_t *) wt.cache->data + (size_t) w.slot*wt.nb_expert;
+                if (llama_moe_stream_pread(*files[wt.file_idx], dst, wt.nb_expert, offs, false) == nullptr) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                const uint8_t * data = llama_moe_stream_pread(*files[wt.file_idx], staging, wt.nb_expert, offs, use_direct_io);
+                if (data == nullptr) {
+                    ok = false;
+                    break;
+                }
+                ggml_backend_tensor_set(wt.cache, data, (size_t) w.slot*wt.nb_expert, wt.nb_expert);
             }
-            ggml_backend_tensor_set(wt.cache, data, (size_t) w.slot*wt.nb_expert, wt.nb_expert);
+            nread += wt.nb_expert;
         }
 
-        lk.lock();
+        if (emulate_bytes_per_us > 0) {
+            // pace the aggregate bandwidth across all I/O threads: each read books the next free window
+            const int64_t dur = (int64_t) (nread/emulate_bytes_per_us);
+            int64_t start = emulate_next_free_us.load();
+            int64_t end;
+            do {
+                end = std::max(start, t_io0) + dur;
+            } while (!emulate_next_free_us.compare_exchange_weak(start, end));
+            const int64_t now = ggml_time_us();
+            if (end > now) {
+                std::this_thread::sleep_for(std::chrono::microseconds(end - now));
+            }
+        }
+        const int64_t t_io = ggml_time_us() - t_io0;
 
-        sl.slot_claimed[w.slot] = 0;
+        lk.lock();
+        if (live && sl.slot_start_us[w.slot] == 0) { sl.slot_start_us[w.slot] = t_io0; }
+        n_busy--;
+        if (from_demand) { n_busy_demand--; }
+        if (is_low) { n_busy_low--; (work_epoch.fetch_add(1), cv_work.notify_all()); }
+        else if (slot_limits) { (work_epoch.fetch_add(1), cv_work.notify_all()); } // a slot freed: a held read may start
+
+        stats.bytes_read += (int64_t) nread;
+        stats.t_io_us    += t_io;
+        if (nread > 0) {
+            sl.lst.io_n++;
+            sl.lst.io_start_us += t_start_wait;
+            sl.lst.io_read_us  += t_io;
+            if (from_demand) { sl.lst.io_demand_n++; sl.lst.io_demand_start_us += t_start_wait; }
+        }
+
         if (!ok) {
             load_failed = true;
-        } else {
+        } else if (--sl.slot_parts_left[w.slot] == 0) {
+            // the last of its weights: the expert is usable
+            sl.slot_claimed[w.slot] = 0;
             sl.slot_state[w.slot] = LLAMA_MOE_STREAM_SLOT_RESIDENT;
+            sl.slot_done_us[w.slot] = ggml_time_us();
         }
         cv_done.notify_all();
     }
@@ -367,6 +665,22 @@ void llama_moe_stream::worker_loop() {
 // as tiebreak); LOADING and keep slots are never candidates. returns -1 when no candidate exists
 int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const uint8_t * keep) const {
     int32_t v = -1;
+    if (evict_reuse) {
+        // least likely to be used again. The touched experts of this step were already stamped (last_use_step = step - 1)
+        //   and are kept; "previous token" = last_use_step == step - 2
+        float best = INFINITY;
+        for (uint32_t s = 0; s < sl.n_slots; s++) {
+            if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { continue; }
+            if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { return s; }
+            const int32_t e = sl.slot_expert[s];
+            const float rec  = (float) std::min<int64_t>(512, std::max<int64_t>(0, (sl.step - 1) - sl.last_use_step[e]));
+            const float prev = sl.last_use_step[e] == sl.step - 2 ? 1.0f : 0.0f;
+            float z = evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev;
+            if (sl.reuse_tok == decode_tok && (size_t) e < sl.reuse_lp.size()) { z += evict_w[3]*sl.reuse_lp[e]; }
+            if (z < best) { best = z; v = (int32_t) s; }
+        }
+        return v;
+    }
 
     for (uint32_t s = 0; s < sl.n_slots; s++) {
         if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
@@ -393,6 +707,8 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
 // in-flight load for the old occupant is recognized as stale), and update the expert_slot index
 void llama_moe_stream::reserve_slot_locked(llama_moe_stream_layer & sl, int32_t expert, int32_t slot) {
     if (sl.slot_expert[slot] >= 0) {
+        sl.evict_step[sl.slot_expert[slot]]     = sl.step;
+        sl.evict_was_pref[sl.slot_expert[slot]] = sl.slot_prefetched[slot];
         if (debug) {
             LLAMA_LOG_DEBUG("%s: layer %d: evict expert %d from slot %d\n", __func__, sl.il, sl.slot_expert[slot], slot);
         }
@@ -401,10 +717,310 @@ void llama_moe_stream::reserve_slot_locked(llama_moe_stream_layer & sl, int32_t 
 
     sl.slot_expert[slot] = expert;
     sl.slot_state[slot]  = LLAMA_MOE_STREAM_SLOT_LOADING;
+    sl.slot_prefetched[slot] = 0;
     sl.slot_gen[slot]++;
     sl.slot_last_use[slot] = ++sl.use_counter;
+    sl.slot_issue_us[slot] = ggml_time_us();
+    sl.slot_origin[slot]   = 0;
+    sl.slot_start_us[slot] = 0;
+    sl.slot_done_us[slot]  = 0;
     sl.expert_slot[expert] = slot;
     sl.seen[expert] = 1;
+}
+
+#if defined(__APPLE__)
+// declared weak so the file also links without the Metal backend
+extern "C" bool ggml_backend_buffer_is_metal_shared(ggml_backend_buffer_t buffer) __attribute__((weak_import));
+#endif
+
+// the expert cache memory can be written by the CPU directly (CPU buffers, or Metal shared storage on
+//   unified memory, whose buffer type reports is_host = false): reads go straight into the slot.
+//   Without this the Metal path read into a staging buffer and copied every expert.
+static bool moe_cache_cpu_writable(const ggml_tensor * cache) {
+    if (cache->buffer == nullptr) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_host(cache->buffer)) {
+        return true;
+    }
+#if defined(__APPLE__)
+    return ggml_backend_buffer_is_metal_shared != nullptr && ggml_backend_buffer_is_metal_shared(cache->buffer);
+#else
+    return false;
+#endif
+}
+
+void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred) {
+    for (int64_t i = 0; i < n_pred; i++) {
+        const int32_t e = pred[i];
+        if (e < 0 || (uint32_t) e >= sl.n_expert || sl.expert_slot.count(e)) {
+            continue; // already resident or loading
+        }
+        // the victim must not be one this same prediction just reserved
+        const int32_t v = pick_victim_locked(sl, nullptr);
+        if (v < 0) {
+            return;
+        }
+        reserve_slot_locked(sl, e, v);
+        sl.slot_origin[v] = 1;
+        sl.slot_prefetched[v] = 1;
+        q_prefetch.push_back({ &sl, e, v, sl.slot_gen[v] });
+        stats.n_prefetch++;
+        sl.lst.prefetch++;
+    }
+    (work_epoch.fetch_add(1), cv_work.notify_all());
+}
+
+// coefficients of the reuse model (same traces as k_prob_w, which is declared before the constructor)
+static const float k_reuse_w[3] = { 0.8572021f, -0.3774560f, -1.4517383f };
+
+static inline float sigmoidf_(float z) {
+    z = std::max(-50.0f, std::min(50.0f, z));
+    return 1.0f / (1.0f + expf(-z));
+}
+
+// queue a prefetch; with prio_hi on, sure ones go ahead of every doubtful one still waiting
+// the first prefetch a worker may start (end() = none): in deadline mode a doubtful item is skipped while
+//   prio_low_max doubtful ones are reading; otherwise only the front is considered, as before
+std::deque<llama_moe_stream_work>::iterator llama_moe_stream::prefetch_pick_locked() {
+    // a read slot kept for demand loads (pf_active_max) holds the prefetches back
+    if (n_busy - n_busy_demand >= pf_active_max) {
+        return q_prefetch.end();
+    }
+    const int32_t low_max = prio_low_max;
+    if (!edf) {
+        return !q_prefetch.empty() && (!q_prefetch.front().low || n_busy_low < low_max) ? q_prefetch.begin() : q_prefetch.end();
+    }
+    // the key is computed NOW, with the current layer: an item queued two layers ahead (deadline 1 then) becomes the most
+    //   urgent once its layer is next, and must pass the newer two-ahead items. Parts of a load already started go first
+    //   (they used to be pushed to the front). Ties keep the arrival order.
+    auto best = q_prefetch.end();
+    std::tuple<int, int, int, int, int> kbest {};
+    for (auto it = q_prefetch.begin(); it != q_prefetch.end(); ++it) {
+        const int32_t d = deadline_of(*it);
+        if (it->low && n_busy_low >= low_max) {
+            continue;
+        }
+        // the next layer to decide first (sure before doubtful), then the rest (sure before doubtful, nearer first)
+        const int band = d == 0 ? 0 : 1;
+        const auto k = std::make_tuple(it->part >= 0 ? 0 : 1, band, d == 0 ? (it->low ? 1 : 0) : 0, it->low ? 1 : 0, d);
+        if (best == q_prefetch.end() || k < kbest) {
+            best = it;
+            kbest = k;
+        }
+    }
+    return best;
+}
+
+void llama_moe_stream::push_prefetch_locked(const llama_moe_stream_work & w) {
+    if (edf) {
+        // A refinement of the old order (every sure prefetch before every doubtful one): the only prefetches that jump
+        //   it are those for the NEXT layer to decide (deadline 0, due within ~1 ms), sure before doubtful; behind them
+        //   sure before doubtful as before and, inside each class, the nearer layer first. The order is applied when a
+        //   worker picks (prefetch_pick_locked, with the deadline of that moment); the queue itself is in arrival order
+        q_prefetch.push_back(w);
+    } else if (prio_hi > 0.0f && !w.low) {
+        auto it = q_prefetch.begin();
+        while (it != q_prefetch.end() && !it->low) { ++it; }
+        q_prefetch.insert(it, w);
+    } else {
+        q_prefetch.push_back(w);
+    }
+}
+
+void llama_moe_stream::ev_add(const char * fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    ev_lines.emplace_back(buf);
+}
+
+void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
+    const int32_t max_issue = 16;
+    const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
+    n = std::min<int64_t>(n, (int64_t) prob_candidates);
+    // the two-ahead pass issues at most its ahead2_k most probable candidates (all n value the residents)
+    const int32_t issue_max = ahead2 ? ahead2_k_for(sl.il) : prob_candidates;
+    const float tau = ahead2 ? ahead2_tau_for(sl.il) : prob_tau_for(sl.il);
+
+    // P(selected) of each candidate (ids come sorted by router logit, descending)
+    int32_t cand_e[prob_candidates];
+    float   cand_p[prob_candidates];
+    int32_t nc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const int32_t e = ids[i];
+        if (e < 0 || (uint32_t) e >= sl.n_expert) {
+            continue;
+        }
+        const float rec  = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
+        const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
+        const float z = k_prob_w[0]*logf(std::max(probs[i], 1e-6f)) + k_prob_w[1]*(float) i
+                      + k_prob_w[2]*log1pf((float) sl.route_hotness[e]) + k_prob_w[3]*log1pf(rec)
+                      + k_prob_w[4]*prev + k_prob_w[5];
+        cand_e[nc] = e;
+        cand_p[nc] = sigmoidf_(z);
+        nc++;
+    }
+    // sort candidates by probability, descending (n <= 32: insertion sort)
+    for (int32_t i = 1; i < nc; i++) {
+        const int32_t e = cand_e[i]; const float p = cand_p[i];
+        int32_t j = i - 1;
+        while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
+        cand_e[j + 1] = e; cand_p[j + 1] = p;
+    }
+
+    if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
+        sl.last_cand_e.assign(cand_e, cand_e + nc);
+        sl.last_cand_p.assign(cand_p, cand_p + nc);
+        sl.last_cand_step = sl.step;
+    }
+
+    // value of keeping each slot: empty = -1, loading = +inf, resident = max(P now, 0.5*P reuse soon)
+    std::vector<float> & val = sl.prob_val;
+    val.resize(sl.n_slots);
+    for (uint32_t s = 0; s < sl.n_slots; s++) {
+        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { val[s] = -1.0f; continue; }
+        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { val[s] = INFINITY; continue; }
+        const int32_t e = sl.slot_expert[s];
+        float pnow = 0.0f;
+        for (int32_t i = 0; i < nc; i++) {
+            if (cand_e[i] == e) { pnow = cand_p[i]; break; }
+        }
+        const float rec   = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
+        float reuse;
+        if (evict_w_prob && sl.reuse_tok == decode_tok && (size_t) e < sl.reuse_lp.size()) {
+            // the eviction model with this token's reuse prediction (P of use in the next tokens)
+            const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
+            reuse = sigmoidf_(evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev
+                              + evict_w[3]*sl.reuse_lp[e] + evict_w[4]);
+        } else {
+            reuse = sigmoidf_(k_reuse_w[0]*log1pf((float) sl.route_hotness[e]) + k_reuse_w[1]*log1pf(rec) + k_reuse_w[2]);
+        }
+        val[s] = std::max(pnow, 0.5f*reuse);
+    }
+
+    int32_t issued = 0;
+    // event log: what became of each candidate (I issued, R already resident/loading, T below the threshold,
+    //   X over the per-pass cap, V no slot to take)
+    char disp[prob_candidates + 1];
+    for (int32_t i = 0; i < nc; i++) { disp[i] = 'X'; }
+    disp[nc] = 0;
+    const bool ev = ev_active();
+    const size_t ev_q = q_prefetch.size();
+    const int32_t ev_busy = n_busy;
+    for (int32_t i = 0; i < nc && i < issue_max && issued < max_issue; i++) {
+        if (cand_p[i] < tau) {
+            for (int32_t j = i; j < nc; j++) { disp[j] = 'T'; }
+            break;
+        }
+        const int32_t e = cand_e[i];
+        if (auto es = sl.expert_slot.find(e); es != sl.expert_slot.end()) {
+            disp[i] = 'R';
+            // deadline queue - a doubtful load still queued (e.g. from the two-ahead pass) that this pass finds
+            //   sure becomes sure: it is no longer held back by prio_low_max and goes with the sure ones (never the reverse)
+            const int32_t s = es->second;
+            if (edf && prio_hi > 0.0f && cand_p[i] >= prio_hi &&
+                    sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING && !sl.slot_claimed[s]) {
+                for (auto & q : q_prefetch) {
+                    if (q.sl == &sl && q.slot == s && q.gen == sl.slot_gen[s] && q.part < 0 && q.low) {
+                        q.low = false;
+                        sl.lst.promoted++;
+                    }
+                }
+            }
+            continue; // already resident or loading
+        }
+        disp[i] = 'I';
+        int32_t v = -1;
+        for (uint32_t s = 0; s < sl.n_slots; s++) {
+            // cold guard: a resident used in the last cold_guard tokens is not a victim for this pass
+            if (cold_guard > 0 && val[s] >= 0.0f && val[s] != INFINITY && sl.slot_expert[s] >= 0 &&
+                    sl.step - sl.last_use_step[sl.slot_expert[s]] <= cold_guard) { continue; }
+            if (v < 0 || val[s] < val[v]) { v = (int32_t) s; }
+        }
+        if (v < 0 || val[v] == INFINITY) {
+            disp[i] = 'V';
+            break; // every slot is loading
+        }
+        if (val[v] >= 0.0f && cand_p[i] < val[v]) {
+            disp[i] = 'V';
+            continue; // the resident one is worth as much: keep it
+        }
+        reserve_slot_locked(sl, e, v);
+        sl.slot_origin[v] = (uint8_t) horizon;
+        if (ahead2) { sl.lst.a2_issued++; }
+        sl.slot_prefetched[v] = 1;
+        push_prefetch_locked({ &sl, e, v, sl.slot_gen[v], -1, prio_hi > 0.0f && cand_p[i] < prio_hi });
+        stats.n_prefetch++;
+        sl.lst.prefetch++;
+        val[v] = INFINITY;
+        issued++;
+    }
+    if (ev) {
+        std::string cs;
+        for (int32_t i = 0; i < nc; i++) {
+            char b[40];
+            std::snprintf(b, sizeof(b), " %d:%.2f%c", cand_e[i], cand_p[i], disp[i]);
+            cs += b;
+        }
+        ev_add("P%d t=%.2f tok=%lld src=%d tgt=%d q=%zu busy=%d issued=%d |%s", horizon,
+               ev_ms(ggml_time_us()), (long long) ev_tok, (int) sl.il - horizon, (int) sl.il, ev_q, ev_busy,
+               issued, cs.c_str());
+    }
+    if (issued > 0) {
+        (work_epoch.fetch_add(1), cv_work.notify_all());
+    }
+}
+
+void llama_moe_stream::get_stats(llama_moe_stream_stats & out) const {
+    std::lock_guard<std::mutex> lock(mtx);
+    out.n_slots         = n_slots;
+    out.cache_bytes     = size_bufs();
+    out.n_calls         = stats.n_calls;
+    out.n_hit           = stats.n_hit;
+    out.n_miss          = stats.n_miss;
+    out.n_miss_cold     = stats.n_miss_cold;
+    out.t_stall_us      = stats.t_stall_us + stats.t_stall_wave_us;
+    out.n_prefetch      = stats.n_prefetch;
+    out.n_prefetch_used = stats.n_prefetch_used;
+    out.bytes_read      = stats.bytes_read;
+    out.t_io_us         = stats.t_io_us;
+    out.t_in_us         = prof.t_in_us;
+    out.t_gap_us        = prof.t_gap_us;
+    out.n_gap           = prof.n_gap;
+    out.n_select        = stats.n_select;
+}
+
+int32_t llama_moe_stream::get_layer_stats(llama_moe_stream_layer_stats * out, int32_t n_max) const {
+    std::lock_guard<std::mutex> lock(mtx);
+    int32_t n = 0;
+    for (const auto & sl : layers) {
+        if (!sl) { continue; }
+        if (out && n < n_max) {
+            out[n] = { sl->il, sl->n_slots, sl->lst.calls, sl->lst.hit, sl->lst.miss, sl->lst.late, sl->lst.stall_us,
+                       sl->lst.prefetch, sl->lst.prefetch_used, sl->lst.ahead_sum, sl->lst.ahead_n,
+                       sl->lst.late_queued, sl->lst.late_age_us, sl->lst.late_other_ahead, sl->lst.miss_not_cand,
+                       sl->lst.miss_low_p, sl->lst.miss_pref_evicted, sl->lst.miss_evicted_recent, sl->lst.stall_late_us,
+                       sl->lst.stale_ahead_sum, sl->lst.stale_ahead_n, sl->lst.late_busy_demand, sl->lst.late_busy_sure,
+                       sl->lst.late_busy_low, sl->lst.io_n, sl->lst.io_start_us, sl->lst.io_read_us,
+                       sl->lst.io_demand_n, sl->lst.io_demand_start_us,
+                       sl->lst.a2_issued, sl->lst.a2_used, sl->lst.a2_late, sl->lst.promoted };
+        }
+        n++;
+    }
+    return n;
+}
+
+void llama_moe_stream::reset_stats() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (auto & sl : layers) { if (sl) { sl->lst = {}; } }
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    stats = {};
+    prof  = {};
 }
 
 size_t llama_moe_stream::size_bufs() const {
@@ -424,6 +1040,12 @@ void llama_moe_stream::print_stats() const {
             n_touched > 0 ? 100.0*stats.n_hit/n_touched : 0.0);
     LLAMA_LOG_INFO("%s: moe stream: load stall = %.2f ms total (%.3f ms per remap call)\n",
             __func__, stats.t_stall_us/1000.0, stats.n_calls > 0 ? stats.t_stall_us/1000.0/stats.n_calls : 0.0);
+    LLAMA_LOG_INFO("%s: moe stream: in remap = %.3f ms/call, between remaps = %.3f ms/gap (%" PRId64 " gaps)\n",
+            __func__, stats.n_calls > 0 ? prof.t_in_us/1000.0/stats.n_calls : 0.0,
+            prof.n_gap > 0 ? prof.t_gap_us/1000.0/prof.n_gap : 0.0, prof.n_gap);
+    LLAMA_LOG_INFO("%s: moe stream: prefetch = %" PRId64 " issued, %" PRId64 " used (%.1f%%), read %.1f MiB in %.1f ms of I/O-thread time\n",
+            __func__, stats.n_prefetch, stats.n_prefetch_used, stats.n_prefetch > 0 ? 100.0*stats.n_prefetch_used/stats.n_prefetch : 0.0,
+            stats.bytes_read/1048576.0, stats.t_io_us/1000.0);
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",
                 __func__, stats.n_wave_calls, stats.n_waves_run, stats.n_preload_issued, stats.n_preload_ready, stats.t_stall_wave_us/1000.0);
@@ -435,14 +1057,306 @@ void llama_moe_stream::print_stats() const {
 // then rewrite each id to its cache slot. this only relabels ids, so the same experts are computed
 // in the same order; the result matches a non-streamed run (bit-exact when both paths use the same
 // kernels, as on CUDA; a CPU build that repacks the non-streamed weights can differ in the last bits).
+// the plain staircase pass (no probabilities): rows of selection scores for layers il+1..il+3
+static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il, const ggml_tensor * pred) {
+    // the first streamed target among the rows (from lfm2moe layer 0 the row for the dense layer 1 is a placeholder)
+    const llama_moe_stream_layer * first = nullptr;
+    for (int32_t r = 1; r <= 4 && first == nullptr; r++) { first = mgr->layer(il + r); }
+    if (first == nullptr) { return; }
+    const int32_t tgt0_ne = (int32_t) first->n_expert;
+    // staircase without probabilities (lfm2moe): rows of selection scores for layers il+1 .. il+4
+    //   (sigmoid + expert bias, the model's own ranking); the n_prefetch best of il+1 and the ahead2_k best of the farther
+    //   rows are loaded if not resident, nearest layer first
+    GGML_ASSERT(ggml_is_contiguous(pred));
+    const int32_t ne = tgt0_ne;
+    GGML_ASSERT(ne <= 256 && pred->ne[0] % ne == 0);
+    const int64_t rows = pred->ne[0] / ne;
+    int32_t idx[256];
+    for (int64_t r = 0; r < rows && r < 4; r++) {
+        auto * tgt = mgr->layer(il + 1 + (int32_t) r);
+        const int32_t k = (int32_t) std::min<int64_t>(r == 0 ? mgr->n_prefetch : mgr->ahead2_k, ne);
+        if (tgt == nullptr || k <= 0) { continue; }
+        const float * sc = (const float *) pred->data + r * ne;
+        for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
+        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return sc[x] > sc[y]; });
+        mgr->prefetch_locked(*tgt, idx, k);
+    }
+}
+
+// the prediction passes of one stop (n-1, n-2, n-3, next-token early layers), with the manager lock held.
+//   Called inline, or later from the pass thread with copies of the inputs when the stop had nothing to wait for (see
+//   llama_moe_stream::defer_passes): same decisions in the same order, but the GPU does not wait for them
+static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_stream_layer * sl, bool decode1, int64_t a_ne1,
+        const ggml_tensor * pred, const ggml_tensor * pred_p, const ggml_tensor * pred2, const ggml_tensor * pred2_p,
+        const ggml_tensor * xtok) {
+    if (pred != nullptr && pred->type == GGML_TYPE_F32 && !mgr->prob_policy) {
+        llama_moe_stream_staircase_locked(mgr, (int32_t) sl->il, pred);
+    } else if (pred != nullptr && pred->type == GGML_TYPE_F32) {
+        // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED): raw router logits of layer il+1 (and of il+2 in the second
+        //   half); softmax and top-k here instead of on the GPU, then the same probabilistic passes as before
+        GGML_ASSERT(ggml_is_contiguous(pred));
+        const int32_t ne = (int32_t) sl->n_expert;
+        // one column per token of a small batch: the same passes for each, in order
+        for (int64_t col = 0; col < ggml_nrows(pred); col++) {
+        const float * lg = (const float *) pred->data + col * pred->ne[0];
+        int32_t idx[256];
+        int32_t ids[llama_moe_stream::prob_candidates];
+        float   pr [llama_moe_stream::prob_candidates];
+        auto topk = [&](const float * l, int32_t k) {
+            float mx = l[0];
+            for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, l[i]); }
+            float sum = 0.0f;
+            for (int32_t i = 0; i < ne; i++) { sum += expf(l[i] - mx); }
+            for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
+            std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
+            for (int32_t j = 0; j < k; j++) { ids[j] = idx[j]; pr[j] = expf(l[idx[j]] - mx) / sum; }
+        };
+        GGML_ASSERT(ne <= 256);
+        if (auto * next = mgr->layer(sl->il + 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
+            if (decode1) {
+                for (const auto & w : mgr->q_prefetch) {
+                    if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
+                }
+                next->lst.stale_ahead_n++;
+            }
+            const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+            topk(lg, k);
+            mgr->prefetch_prob_locked(*next, ids, pr, k);
+        }
+        if (pred->ne[0] >= 2*ne && mgr->ahead2_k > 0) {
+            if (auto * next2 = mgr->layer(sl->il + 2)) {
+                const int32_t k2 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+                topk(lg + ne, k2);
+                mgr->prefetch_prob_locked(*next2, ids, pr, k2, true);
+            }
+        }
+        if (pred->ne[0] >= 3*ne && mgr->ahead2_k > 0 && sl->il + 3 < (int32_t) mgr->layers.size()) {
+            // the three-ahead row (staircase) of the fused prediction
+            if (auto * next3 = mgr->layer(sl->il + 3)) {
+                const int32_t k3 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+                topk(lg + 2*ne, k3);
+                mgr->pass3 = true;
+                mgr->prefetch_prob_locked(*next3, ids, pr, k3, true);
+                mgr->pass3 = false;
+            }
+        }
+        }
+    } else if (pred != nullptr && mgr->n_prefetch > 0) {
+        GGML_ASSERT(pred->type == GGML_TYPE_I32 && ggml_is_contiguous(pred));
+        if (auto * next = mgr->layer(sl->il + 1)) {
+            if (decode1) {
+                for (const auto & w : mgr->q_prefetch) {
+                    if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
+                }
+                next->lst.stale_ahead_n++;
+            }
+            const int64_t n_pred_tok = pred->ne[0];
+            const int64_t n_tok      = ggml_nrows(pred);
+            if (pred_p != nullptr && n_tok == 1 && mgr->prob_policy) {
+                GGML_ASSERT(pred_p->type == GGML_TYPE_F32 && ggml_is_contiguous(pred_p) && ggml_nelements(pred_p) == n_pred_tok);
+                mgr->prefetch_prob_locked(*next, (const int32_t *) pred->data, (const float *) pred_p->data, n_pred_tok);
+            } else {
+                const int64_t k = std::min<int64_t>(n_pred_tok, mgr->n_prefetch);
+                for (int64_t t = 0; t < n_tok; t++) {
+                    mgr->prefetch_locked(*next, (const int32_t *) pred->data + t*n_pred_tok, k);
+                }
+            }
+        }
+    }
+
+    // two layers ahead from raw logits (cpu_topk): rows = n-2 target, and the n-3 one when stacked; softmax and top-k here
+    if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
+        GGML_ASSERT(ggml_is_contiguous(pred2));
+        const int32_t ne = (int32_t) sl->n_expert;
+        GGML_ASSERT(ne <= 256 && pred2->ne[0] == ne);
+        const int64_t rows2 = ggml_nrows(pred2);
+        const int32_t k2 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+        int32_t idx[256];
+        int32_t ids2[llama_moe_stream::prob_candidates];
+        float   pr2 [llama_moe_stream::prob_candidates];
+        auto topk2 = [&](const float * l) {
+            float mx = l[0];
+            for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, l[i]); }
+            float sum = 0.0f;
+            for (int32_t i = 0; i < ne; i++) { sum += expf(l[i] - mx); idx[i] = i; }
+            std::partial_sort(idx, idx + k2, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
+            for (int32_t j = 0; j < k2; j++) { ids2[j] = idx[j]; pr2[j] = expf(l[idx[j]] - mx) / sum; }
+        };
+        const float * lg2 = (const float *) pred2->data;
+        const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
+        if (auto * next2 = mgr->layer(tgt2)) {
+            topk2(lg2);
+            mgr->prefetch_prob_locked(*next2, ids2, pr2, k2, true);
+        }
+        if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
+            if (auto * next3 = mgr->layer(sl->il + 3)) {
+                topk2(lg2 + ne);
+                mgr->pass3 = true;
+                mgr->prefetch_prob_locked(*next3, ids2, pr2, k2, true);
+                mgr->pass3 = false;
+            }
+        }
+    }
+
+    // two layers ahead (full-attention target layers, decode): the most probable experts of layer il+2
+    if (pred2 != nullptr && pred2_p != nullptr && pred2->type == GGML_TYPE_I32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
+        GGML_ASSERT(pred2->type == GGML_TYPE_I32 && ggml_is_contiguous(pred2));
+        // staircase: a second row = the three-ahead prediction of layer il+3 (stacked with the n-2 one in the graph)
+        const int64_t rows2 = ggml_nrows(pred2);
+        GGML_ASSERT(pred2_p->type == GGML_TYPE_F32 && ggml_is_contiguous(pred2_p) && ggml_nelements(pred2_p) == pred2->ne[0]*rows2);
+        // past the last layer the target is layer 0 of the next token (layer-0 prediction from l0_from)
+        const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
+        if (auto * next2 = mgr->layer(tgt2)) {
+            mgr->prefetch_prob_locked(*next2, (const int32_t *) pred2->data, (const float *) pred2_p->data, pred2->ne[0], true);
+        }
+        if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
+            if (auto * next3 = mgr->layer(sl->il + 3)) {
+                mgr->pass3 = true;
+                mgr->prefetch_prob_locked(*next3, (const int32_t *) pred2->data + pred2->ne[0],
+                                          (const float *) pred2_p->data + pred2->ne[0], pred2->ne[0], true);
+                mgr->pass3 = false;
+            }
+        }
+    }
+
+    // early layers of the NEXT token (stacked routers at l0_from): one two-ahead-style pass per target layer that its
+    //   policy enables ("layer:K:tau" in AHEAD2_LAYERS; K = 0 turns it off)
+    if (xtok != nullptr && a_ne1 == 1 && mgr->prob_policy) {
+        GGML_ASSERT(xtok->type == GGML_TYPE_F32 && ggml_is_contiguous(xtok));
+        const int32_t ne = (int32_t) sl->n_expert;
+        GGML_ASSERT(ne <= 256 && xtok->ne[0] == ne * (int64_t) (mgr->xtok_targets.size() + mgr->tok_targets.size()));
+        if (!mgr->tok_targets.empty()) {
+            const float * xt = (const float *) xtok->data + ne * (int64_t) mgr->xtok_targets.size();
+            mgr->tok_x38.assign(xt, xt + ne * (int64_t) mgr->tok_targets.size());
+            mgr->tok_x38_valid = true;
+        }
+        int32_t idx[256];
+        int32_t ids[llama_moe_stream::prob_candidates];
+        float   pr [llama_moe_stream::prob_candidates];
+        for (size_t j = 0; j < mgr->xtok_targets.size(); j++) {
+            const int32_t tgt = mgr->xtok_targets[j];
+            auto * nl = mgr->layer(tgt);
+            // only targets with an explicit K ("layer:K:tau"): the plain "layer:tau" entries belong to the two-ahead pass
+            const auto & kv = mgr->ahead2_k_layer;
+            if (nl == nullptr || !mgr->ahead2_on(tgt) || (size_t) tgt >= kv.size() || kv[tgt] <= 0) { continue; }
+            const float * l = (const float *) xtok->data + j*ne;
+            float mx = l[0];
+            for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, l[i]); }
+            float sum = 0.0f;
+            for (int32_t i = 0; i < ne; i++) { sum += expf(l[i] - mx); }
+            for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
+            const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+            std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
+            for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(l[idx[q]] - mx) / sum; }
+            mgr->cold_guard = tgt >= 1 ? mgr->xtok_cold_steps : 0;
+            mgr->prefetch_prob_locked(*nl, ids, pr, k, true);
+            mgr->cold_guard = 0;
+        }
+    }
+
+}
+
+void llama_moe_stream::pass_thread_main() {
+#if defined(__APPLE__)
+    pthread_setname_np("moe-pass");
+    // the deferred passes issue the prefetches: as soon as possible after the stop (otherwise they land late)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    std::unique_lock<std::mutex> lk(mtx);
+    for (;;) {
+        cv_pass.wait(lk, [&]{ return pass_stop || !pass_q.empty(); });
+        if (pass_q.empty()) {
+            break;
+        }
+        deferred_passes d = std::move(pass_q.front());
+        pass_q.pop_front();
+        const ggml_tensor * t[5];
+        for (int k = 0; k < 5; k++) {
+            if (d.has[k]) { d.t[k].data = d.buf[k].data(); t[k] = &d.t[k]; } else { t[k] = nullptr; }
+        }
+        llama_moe_stream_passes_locked(this, d.sl, d.decode1, d.a_ne1, t[0], t[1], t[2], t[3], t[4]);
+        pass_running = false;
+        cv_pass.notify_all();
+    }
+}
+
+static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * pred,
+        const ggml_tensor * pred_p, void * userdata,
+        const ggml_tensor * pred2 = nullptr, const ggml_tensor * pred2_p = nullptr, const ggml_tensor * xtok = nullptr,
+        const ggml_tensor * reuse = nullptr);
+
 void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
         return;
     }
+    llama_moe_stream_remap_impl(dst, a, nullptr, nullptr, userdata);
+}
 
+void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
+    GGML_UNUSED(dst); GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * ds = (llama_moe_stream_dense_stop *) userdata;
+    auto * mgr = ds->mgr;
+    std::unique_lock<std::mutex> lk(mgr->mtx);
+    mgr->start_workers_locked();
+    mgr->cur_il = ds->il;   // the deadlines of the queue count from here
+    llama_moe_stream_staircase_locked(mgr, ds->il, a);
+}
+
+void llama_moe_stream_remap_prefetch(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    // src[3] is not used
+    llama_moe_stream_remap_impl(dst, dst->src[0], dst->src[1], dst->src[2], userdata, dst->src[4], dst->src[5],
+                                dst->src[6], dst->src[7]);
+}
+
+static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * pred,
+        const ggml_tensor * pred_p, void * userdata,
+        const ggml_tensor * pred2, const ggml_tensor * pred2_p, const ggml_tensor * xtok, const ggml_tensor * reuse) {
     auto * sl  = (llama_moe_stream_layer *) userdata;
     auto * mgr = sl->mgr;
+    const int64_t t_enter = ggml_time_us();
+    if (a->ne[1] == 1) {
+        if ((int32_t) sl->il <= mgr->last_il) { // a new decode token starts at the first streamed layer
+            mgr->decode_tok++;
+        }
+        mgr->last_il = (int32_t) sl->il;
+    }
+    // reuse prediction of the NEXT layer (src[7], decode): its log-softmax for that layer's evictions in this
+    //   token (graph order puts this stop before that layer's); it expires with the token (decode_tok)
+    if (reuse != nullptr && reuse->type == GGML_TYPE_F32 && a->ne[1] == 1) {
+        if (auto * nl = mgr->layer(sl->il + 1)) {
+            const int64_t ne = reuse->ne[0];
+            const float * z = (const float *) reuse->data;
+            float mx = -INFINITY;
+            for (int64_t e = 0; e < ne; e++) { mx = std::max(mx, z[e]); }
+            double sum = 0.0;
+            for (int64_t e = 0; e < ne; e++) { sum += std::exp((double) (z[e] - mx)); }
+            const float lse = mx + (float) std::log(sum);
+            std::lock_guard<std::mutex> lk(mgr->mtx);
+            nl->reuse_lp.resize(ne);
+            for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = z[e] - lse; }
+            nl->reuse_tok = mgr->decode_tok;
+        }
+    }
+    struct prof_guard {
+        llama_moe_stream * mgr; int64_t t_enter;
+        ~prof_guard() {
+            const int64_t t_exit = ggml_time_us();
+            if (mgr->prof.t_last_exit > 0 && t_enter - mgr->prof.t_last_exit < 1000000) {
+                mgr->prof.t_gap_us += t_enter - mgr->prof.t_last_exit;
+                mgr->prof.n_gap++;
+            }
+            mgr->prof.t_in_us += t_exit - t_enter;
+            mgr->prof.t_last_exit = t_exit;
+        }
+    } guard { mgr, t_enter };
 
     GGML_ASSERT(a->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(a));
@@ -454,6 +1368,10 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
           int32_t * out = (int32_t *) dst->data;
 
     std::unique_lock<std::mutex> lk(mgr->mtx);
+    // the passes deferred by the previous stop run before this one, as they did when they were inline
+    if (mgr->pass_running || !mgr->pass_q.empty()) {
+        mgr->cv_pass.wait(lk, [&]{ return !mgr->pass_running && mgr->pass_q.empty(); });
+    }
 
     if (mgr->load_failed) {
         GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
@@ -461,6 +1379,41 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
 
     mgr->stats.n_calls++;
     mgr->start_workers_locked();
+    const bool decode1 = a->ne[1] == 1; // per-layer counters only for single-token decode
+    if (decode1) { sl->lst.calls++; }
+    // deadlines count from the NEXT layer to decide: this layer's router is resolving now, so a prefetch for it that has not
+    //   started is either duplicated as a demand load or useless, and must go last, not first
+    mgr->cur_il = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
+    // event log: decode tokens are counted at the first streamed layer
+    if (mgr->ev_on && decode1) {
+        if (mgr->ev_first_il < 0) {
+            for (int32_t l = 0; l < (int32_t) mgr->layers.size(); l++) {
+                if (mgr->layers[l]) { if (mgr->ev_first_il < 0) { mgr->ev_first_il = l; } mgr->ev_last_il = l; }
+            }
+        }
+        if (sl->il == mgr->ev_first_il) { mgr->ev_tok++; }
+    }
+    const bool ev = mgr->ev_active() && decode1;
+    const int64_t ev_enter = ev ? ggml_time_us() : 0;
+    if (ev && mgr->ev_t0 == 0) { mgr->ev_t0 = ev_enter; }
+    struct ev_ex { int32_t e; char st; int32_t s; bool pref; };
+    std::vector<ev_ex> ev_exs;
+    const size_t ev_q0 = mgr->q_prefetch.size();
+    const int32_t ev_busy0 = mgr->n_busy;
+
+    // invalid expert ids (seen on iPhone after the GPU sat for minutes behind throttled reads: Metal gave up on
+    //   the command buffer and this callback ran on stale data). Log and map everything to slot 0 instead of aborting
+    for (int64_t i = 0; i < n; i++) {
+        if (ids[i] < 0 || (uint32_t) ids[i] >= sl->n_expert) {
+            LLAMA_LOG_ERROR("%s: layer %d: expert id %d at %lld invalid (stale host callback after a GPU failure?)\n",
+                    __func__, sl->il, ids[i], (long long) i);
+            mgr->stats.n_stale_wave++;
+            for (int64_t j = 0; j < ggml_nelements(dst); j++) {
+                out[j] = 0;
+            }
+            return;
+        }
+    }
 
     // distinct experts touched by this ubatch, in first-use order
     sl->touched.assign(sl->n_expert, 0);
@@ -483,7 +1436,9 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
     // route hotness for eviction; halved periodically so a formerly-hot expert ages out
     for (const int32_t e : sl->uniq) {
         sat_inc(sl->route_hotness[e]);
+        sl->last_use_step[e] = sl->step;
     }
+    sl->step++;
     if (mgr->hot_decay_interval > 0 && mgr->stats.n_calls % mgr->hot_decay_interval == 0) {
         for (auto & sl2 : mgr->layers) {
             if (sl2) {
@@ -499,14 +1454,41 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
     sl->demand_slots.clear();
 
     bool waited = false;
+    bool had_miss = false;
     for (const int32_t e : sl->uniq) {
         const auto it = sl->expert_slot.find(e);
         if (it != sl->expert_slot.end()) {
             const int32_t s = it->second;
+            if (ev) { ev_exs.push_back({ e, sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING ? 'L' : 'H', s, sl->slot_prefetched[s] != 0 }); }
             if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
+                if (decode1) {
+                    sl->lst.late_busy_demand += mgr->n_busy_demand;
+                    sl->lst.late_busy_low    += mgr->n_busy_low;
+                    sl->lst.late_busy_sure   += mgr->n_busy - mgr->n_busy_demand - mgr->n_busy_low;
+                    sl->lst.late_age_us += ggml_time_us() - sl->slot_issue_us[s];
+                    if (!sl->slot_claimed[s]) {
+                        sl->lst.late_queued++;
+                        for (const auto & w : mgr->q_prefetch) {
+                            if (w.sl == sl && w.slot == s && w.gen == sl->slot_gen[s]) { break; }
+                            if (w.sl != sl) { sl->lst.late_other_ahead++; }
+                        }
+                    }
+                }
                 mgr->q_demand.push_back({ sl, e, s, sl->slot_gen[s] });
-                mgr->cv_work.notify_one();
+                (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_one());
                 waited = true;
+                if (decode1) { sl->lst.late++; }
+            } else if (decode1) {
+                sl->lst.hit++;
+            }
+            if (sl->slot_prefetched[s]) {
+                if (decode1 && sl->slot_origin[s] == 2) {
+                    sl->lst.a2_used++;
+                    if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { sl->lst.a2_late++; }
+                }
+                sl->slot_prefetched[s] = 0;
+                mgr->stats.n_prefetch_used++;
+                if (decode1) { sl->lst.prefetch_used++; }
             }
             mgr->stats.n_hit++;
             sl->keep[s] = 1;
@@ -523,18 +1505,65 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
             if (!sl->seen[e]) {
                 mgr->stats.n_miss_cold++;
             }
+            if (decode1) {
+                had_miss = true;
+                // the prediction for this layer was made at the previous layer's stop of this token (step - 1:
+                //   this layer's step was already advanced above)
+                const int64_t this_token = sl->step - 1;
+                if (sl->evict_step[e] >= this_token && sl->evict_was_pref[e]) {
+                    sl->lst.miss_pref_evicted++;
+                } else if (sl->evict_step[e] >= this_token - 8) {
+                    sl->lst.miss_evicted_recent++;
+                } else if (sl->last_cand_step == this_token &&
+                           std::find(sl->last_cand_e.begin(), sl->last_cand_e.end(), e) != sl->last_cand_e.end()) {
+                    sl->lst.miss_low_p++;
+                } else {
+                    sl->lst.miss_not_cand++;
+                }
+            }
             mgr->reserve_slot_locked(*sl, e, v);
+            if (ev) { ev_exs.push_back({ e, 'M', v, false }); }
             mgr->q_demand.push_back({ sl, e, v, sl->slot_gen[v] });
-            mgr->cv_work.notify_one();
+            (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_one());
             mgr->stats.n_miss++;
+            if (decode1) { sl->lst.miss++; }
             waited = true;
             sl->keep[v] = 1;
             sl->demand_slots.push_back(v);
         }
     }
 
+    // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
+    //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
+    //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
+    if (mgr->defer_passes && !waited && decode1) {
+        llama_moe_stream::deferred_passes d;
+        d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1];
+        const ggml_tensor * src[5] = { pred, pred_p, pred2, pred2_p, xtok };
+        for (int k = 0; k < 5; k++) {
+            d.has[k] = src[k] != nullptr;
+            if (d.has[k]) {
+                d.t[k] = *src[k];
+                d.buf[k].resize(ggml_nbytes(src[k]));
+                memcpy(d.buf[k].data(), src[k]->data, d.buf[k].size());
+            }
+        }
+        mgr->pass_q.push_back(std::move(d));
+        mgr->pass_running = true;
+        if (!mgr->pass_thread.joinable()) {
+            mgr->pass_thread = std::thread([mgr]{ mgr->pass_thread_main(); });
+        }
+        mgr->cv_pass.notify_all();
+    } else {
+        llama_moe_stream_passes_locked(mgr, sl, decode1, a->ne[1], pred, pred_p, pred2, pred2_p, xtok);
+    }
+
     if (waited) {
         const int64_t t0 = ggml_time_us();
+        if (decode1) {
+            sl->lst.ahead_sum += mgr->n_busy + (int64_t) mgr->q_prefetch.size();
+            sl->lst.ahead_n++;
+        }
         mgr->cv_done.wait(lk, [&]{
             if (mgr->load_failed) {
                 return true;
@@ -550,12 +1579,49 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
             GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
         }
         mgr->stats.t_stall_us += ggml_time_us() - t0;
+        if (decode1) {
+            sl->lst.stall_us += ggml_time_us() - t0;
+            if (!had_miss) { sl->lst.stall_late_us += ggml_time_us() - t0; }
+        }
     }
 
     for (int64_t i = 0; i < n; i++) {
-        const int32_t s = sl->expert_slot.at(ids[i]);
+        const auto it = sl->expert_slot.find(ids[i]);
+        if (it == sl->expert_slot.end()) {
+            // cannot happen while the graph runs normally (every selected expert was reserved above and
+            //   kept); it does when a failed GPU command buffer still fires its host callbacks and two of
+            //   them race on this layer. That decode is already lost: emit a valid slot instead of
+            //   throwing out of a Metal listener thread (std::out_of_range → abort of the whole app)
+            if (!mgr->warned_stale_remap) {
+                mgr->warned_stale_remap = true;
+                LLAMA_LOG_ERROR("%s: layer %d: expert %d not in cache (stale host callback after a GPU failure?)\n",
+                        __func__, sl->il, ids[i]);
+            }
+            out[i] = 0;
+            continue;
+        }
+        const int32_t s = it->second;
         sl->slot_last_use[s] = ++sl->use_counter;
         out[i] = s;
+    }
+    if (ev) {
+        const int64_t t_exit = ggml_time_us();
+        std::string xs;
+        for (const auto & x : ev_exs) {
+            char b[160];
+            std::snprintf(b, sizeof(b), " %d:%c%c o%d iss=%.2f st=%.2f dn=%.2f", x.e, x.st, x.pref ? 'p' : '-',
+                          (int) sl->slot_origin[x.s], mgr->ev_ms(sl->slot_issue_us[x.s]), mgr->ev_ms(sl->slot_start_us[x.s]),
+                          mgr->ev_ms(sl->slot_done_us[x.s]));
+            xs += b;
+        }
+        mgr->ev_add("R t=%.2f tok=%lld L=%d wait=%.2f exit=%.2f q=%zu busy=%d |%s", mgr->ev_ms(ev_enter), (long long) mgr->ev_tok,
+                    (int) sl->il, (double) (t_exit - ev_enter) / 1000.0, mgr->ev_ms(t_exit), ev_q0, ev_busy0, xs.c_str());
+        if (mgr->ev_tok == mgr->ev_tok_to && sl->il == mgr->ev_last_il) {
+            for (const auto & l : mgr->ev_lines) { std::fprintf(stderr, "[evlog] %s\n", l.c_str()); }
+            std::fflush(stderr);
+            mgr->ev_lines.clear();
+            mgr->ev_on = false;
+        }
     }
 }
 
@@ -642,7 +1708,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 const int32_t s = it->second;
                 if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
                     q_demand.push_back({ &sl, e, s, sl.slot_gen[s] }); // promote to demand, wait for it
-                    cv_work.notify_one();
+                    (work_epoch.fetch_add(1), cv_work.notify_one());
                     waited = true;
                 } else {
                     stats.n_preload_ready++; // resident from the previous wave's preload
@@ -664,7 +1730,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 }
                 reserve_slot_locked(sl, e, v);
                 q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
-                cv_work.notify_one();
+                (work_epoch.fetch_add(1), cv_work.notify_one());
                 stats.n_miss++;
                 waited = true;
                 sl.keep[v] = 1;
@@ -691,7 +1757,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
             reserve_slot_locked(sl, e, v);
             sl.keep[v] = 1;
             q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
-            cv_work.notify_one();
+            (work_epoch.fetch_add(1), cv_work.notify_one());
             stats.n_preload_issued++;
         }
     }
@@ -798,6 +1864,24 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
 
     mgr->stats.n_wave_calls++;
 
+    // the ids must be valid and, after wave 0, belong to this ubatch's plan; if something rewrote them
+    //   between waves (a crash seen on iPhone: garbage expert ids at a later wave), log it and emit slot 0
+    //   instead of indexing out of bounds. The result of this ubatch is then wrong, but the app survives
+    for (int64_t i = 0; i < n; i++) {
+        const bool bad = ids[i] < 0 || (uint32_t) ids[i] >= sl->n_expert ||
+            (w > 0 && sl->expert_wave[ids[i]] == 0xff);
+        if (bad) {
+            LLAMA_LOG_ERROR("%s: layer %d wave %d: expert id %d at %lld invalid (ids rewritten between waves?)\n",
+                    __func__, sl->il, w, ids[i], (long long) i);
+            mgr->stats.n_stale_wave++;
+            for (int64_t j = 0; j < ggml_nelements(dst); j++) {
+                out[j] = 0;
+            }
+            sl->plan_next_wave = w + 1;
+            return;
+        }
+    }
+
     if (w == 0) {
         mgr->plan_waves_locked(*sl, ids, n);
     }
@@ -843,3 +1927,4 @@ void llama_moe_stream_wave_mask(ggml_tensor * dst, int ith, int nth, void * user
         out[i] = sl->expert_wave[ids[i]] == (uint8_t) w ? 1.0f : 0.0f;
     }
 }
+

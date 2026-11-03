@@ -524,8 +524,19 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= main_in_place == compute_main_in_place(mctx, params.ubatch.n_seqs);
 
     return res;
+}
+
+bool llm_graph_input_rs::compute_main_in_place(const llama_memory_recurrent_context * mctx, int64_t n_seqs) {
+    const uint32_t head = mctx->get_head();
+    for (int64_t i = 0; i < n_seqs; ++i) {
+        if (mctx->s_copy((int) i) != (int32_t) (head + i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1892,9 +1903,10 @@ llm_graph_qkv llm_graph_context::build_qkv(
                 ggml_row_size(qkv->type, n_embd_q + n_embd_k));
         }
         if (!reshape) {
-            Qcur = ggml_cont(ctx0, Qcur);
-            Kcur = ggml_cont(ctx0, Kcur);
-            Vcur = ggml_cont(ctx0, Vcur);
+            // a view that is already contiguous (single token) needs no copy
+            Qcur = ggml_is_contiguous(Qcur) ? Qcur : ggml_cont(ctx0, Qcur);
+            Kcur = ggml_is_contiguous(Kcur) ? Kcur : ggml_cont(ctx0, Kcur);
+            Vcur = ggml_is_contiguous(Vcur) ? Vcur : ggml_cont(ctx0, Vcur);
         }
     } else {
         // separate Q/K/V path
@@ -2434,11 +2446,43 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * ids_gemm = selected_experts;
     if (msl && n_stream_waves == 1) {
         ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts); // top_k output is a view
-        ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
+        if (mstream_pred_logits != nullptr && n_tokens == 1) {
+            // fused prediction - the host op gets the raw logits (contiguous matmul output) and picks the candidates
+            //   (n-1, n-2 and n-3 rows), plus the next-token early layers at l0_from
+            const bool xtok = mstream_xtok_logits != nullptr;
+            // src[7] = reuse prediction of the next layer, for its eviction
+            const bool reuse = mstream_reuse_logits != nullptr && n_tokens == 1;
+            ggml_tensor * args[8] = { ids_cont, mstream_pred_logits, nullptr, nullptr, nullptr, nullptr,
+                                      xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr };
+            ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
+                    args, reuse ? 8 : xtok ? 7 : 2, llama_moe_stream_remap_prefetch, 1, msl);
+        } else if (mstream_pred != nullptr && mstream_pred->ne[1] == n_tokens) {
+            // with cpu_topk the passes come as raw f32 logits (contiguous matmul outputs, no cont) and no probabilities
+            const bool pred_raw  = mstream_pred->type == GGML_TYPE_F32;
+            const bool pred2_raw = mstream_pred2 != nullptr && mstream_pred2->type == GGML_TYPE_F32;
+            const bool ahead2 = mstream_pred2 != nullptr && (mstream_pred2_p != nullptr || pred2_raw) && (mstream_pred_p != nullptr || pred_raw);
+            const bool xtok = mstream_xtok_logits != nullptr && n_tokens == 1;
+            auto cont_if = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t); };
+            const bool reuse = mstream_reuse_logits != nullptr && n_tokens == 1;   // src[7], see the fused branch
+            ggml_tensor * args[8] = { ids_cont, pred_raw ? cont_if(mstream_pred) : ggml_cont(ctx0, mstream_pred),
+                                      mstream_pred_p ? ggml_cont(ctx0, mstream_pred_p) : nullptr, nullptr,
+                                      ahead2 ? (pred2_raw ? cont_if(mstream_pred2) : ggml_cont(ctx0, mstream_pred2)) : nullptr,
+                                      ahead2 && !pred2_raw ? ggml_cont(ctx0, mstream_pred2_p) : nullptr,
+                                      xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr };
+            ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
+                    args, reuse ? 8 : xtok ? 7 : ahead2 ? 6 : (mstream_pred_p ? 3 : 2), llama_moe_stream_remap_prefetch, 1, msl);
+        } else {
+            ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
+        }
         cb(ids_gemm, "ffn_moe_topk_stream", il);
+        if (mstream_overlap != nullptr) {
+            ggml_build_forward_expand(gf, ids_gemm);
+            ggml_build_forward_expand(gf, mstream_overlap);
+        }
     }
+
     // the experts of host-resident layers may be read from the MoE cache
-    ggml_tensor * slots = msl != nullptr ? ids_gemm : build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    ggml_tensor * slots = msl != nullptr ? nullptr : build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2452,7 +2496,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the expert GEMM pipeline: run once normally, or once per wave under multi-pass prefill;
     //   biases and per-expert scales are always indexed by the original selected_experts
     auto build_expert_gemms = [&](ggml_tensor * cur, ggml_tensor * ids_gemm) -> ggml_tensor * {
-    // the GEMMs read the experts at slots: the remapped ids of a streamed layer (per wave), or the MoE cache slots
+    // the GEMMs read the experts at slots: the remapped ids of a streamed layer, or the MoE cache slots
     ggml_tensor * slots_g = ids_gemm != selected_experts ? ids_gemm : slots;
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
@@ -4070,6 +4114,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->main_in_place = llm_graph_input_rs::compute_main_in_place(mctx_cur, n_seqs);
 
     return inp;
 }

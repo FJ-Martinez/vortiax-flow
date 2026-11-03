@@ -49,8 +49,11 @@ struct llama_mmap {
     using ranges = std::vector<std::pair<size_t, size_t>>;
 
     llama_mmap(const llama_mmap &) = delete;
+    // map_limit > 0 maps only the first map_limit bytes of the file (rounded up to a page). Used by
+    //   MoE expert streaming: with the streamed experts packed at the end of the file, only the resident
+    //   prefix is mapped, which keeps the address space and the Metal working set small (iOS caps both)
     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
-               const ranges & lazy_ranges = {});
+               const ranges & lazy_ranges = {}, size_t map_limit = 0);
     ~llama_mmap();
 
     size_t size() const;

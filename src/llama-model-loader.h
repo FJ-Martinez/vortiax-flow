@@ -129,6 +129,10 @@ struct llama_model_loader {
 
     llama_mmaps mappings;
 
+    // per-file mmap limits (bytes from the start of each file), empty = map whole files; set by
+    //   MoE expert streaming so the streamed experts packed at the end of the file are never mapped
+    std::vector<size_t> mmap_limits;
+
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;

@@ -4,6 +4,8 @@
 
 #include "ggml-cpp.h"
 
+#include <atomic>
+#include <cstdarg>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -31,6 +33,7 @@
 // one context can evict slots referenced by the other's in-flight graph.
 
 struct llama_moe_stream;
+struct llama_moe_stream_stats;
 
 enum llama_moe_stream_slot_state : uint8_t {
     LLAMA_MOE_STREAM_SLOT_EMPTY    = 0,
@@ -59,6 +62,21 @@ struct llama_moe_stream_wave {
 struct llama_moe_stream_layer {
     llama_moe_stream * mgr = nullptr;
 
+    // per-layer decode counters (single-token remaps only), guarded by mgr->mtx; see llama_moe_stream_layer_stats
+    struct {
+        int64_t calls = 0, hit = 0, miss = 0, late = 0, stall_us = 0, prefetch = 0, prefetch_used = 0;
+        int64_t ahead_sum = 0, ahead_n = 0; // reads busy or queued when this layer starts waiting
+        // diagnostics of the waits (see llama_moe_stream_layer_stats)
+        int64_t late_queued = 0, late_age_us = 0, late_other_ahead = 0;
+        int64_t miss_not_cand = 0, miss_low_p = 0, miss_pref_evicted = 0, miss_evicted_recent = 0;
+        int64_t stall_late_us = 0, stale_ahead_sum = 0, stale_ahead_n = 0;
+        int64_t late_busy_demand = 0, late_busy_sure = 0, late_busy_low = 0; // reads in flight at each late
+        // reads (parts) of this layer's experts: from reservation to the start of the read, and the read itself
+        int64_t io_n = 0, io_start_us = 0, io_read_us = 0, io_demand_n = 0, io_demand_start_us = 0;
+        int64_t a2_issued = 0, a2_used = 0, a2_late = 0; // two-layers-ahead prefetch of this layer
+        int64_t promoted = 0; // queued doubtful loads made sure by a later pass (deadline queue)
+    } lst;
+
     int32_t  il       = -1;
     uint32_t n_expert = 0;
     uint32_t n_slots  = 0;
@@ -69,19 +87,44 @@ struct llama_moe_stream_layer {
     std::vector<int32_t>                 slot_expert;   // [n_slots] expert id or -1
     std::vector<uint8_t>                 slot_state;    // [n_slots] llama_moe_stream_slot_state
     std::vector<uint8_t>                 slot_claimed;  // [n_slots] a worker owns the load
+    // event log (LLAMA_MOE_STREAM_EVLOG): who asked for the slot (0 demand, 1 one-layer-ahead, 2 two-layers-ahead)
+    //   and when its read started / finished
+    std::vector<uint8_t>                 slot_origin;
+    std::vector<int64_t>                 slot_start_us;
+    std::vector<int64_t>                 slot_done_us;
+    std::vector<uint8_t>                 slot_parts_left; // [n_slots] weights still being read (split loads)
     std::vector<uint64_t>                slot_gen;      // [n_slots] reservation generation
     std::vector<int64_t>                 slot_last_use; // [n_slots] LRU stamps
     std::unordered_map<int32_t, int32_t> expert_slot;   // RESIDENT and LOADING entries
 
     std::vector<uint32_t> route_hotness; // [n_expert] decayed selection counts, for eviction
+    std::vector<uint8_t>  slot_prefetched; // [n_slots] loaded ahead by a prediction, not yet selected
     std::vector<uint8_t>  seen;          // [n_expert] for cold-miss attribution
+    // diagnostics: when each slot's load was reserved, when each expert was last evicted (layer step) and
+    //   whether it was then a prefetch not yet used, and the last prediction made for this layer
+    std::vector<int64_t> slot_issue_us;     // [n_slots]
+    std::vector<int64_t> evict_step;        // [n_expert]
+    // log P that each expert is used in this layer in the NEXT token, written by the previous layer's stop
+    //   (LLAMA_MOE_PRED_REUSE_FILE) for this token's demand-miss evictions; valid while reuse_tok is the manager's decode_tok
+    std::vector<float>   reuse_lp;          // [n_expert]
+    int64_t              reuse_tok = -1;
+    std::vector<uint8_t> evict_was_pref;    // [n_expert]
+    std::vector<int32_t> last_cand_e;
+    std::vector<float>   last_cand_p;
+    int64_t              last_cand_step = -1;
     int64_t use_counter = 0;
+
+    // probabilistic prefetch: remap steps on this layer and the step each expert was last selected
+    int64_t              step = 0;
+    std::vector<int64_t> last_use_step; // [n_expert]
+    std::vector<float>   prob_val;      // scratch: value of keeping each slot
 
     // scratch for the remap callback
     std::vector<int32_t> uniq;
     std::vector<uint8_t> touched;
     std::vector<uint8_t> keep;         // [n_slots] slots the current call must not evict
     std::vector<int32_t> demand_slots; // slots the current call waits on
+
 
     // wave plan for multi-pass prefill (guarded by mgr->mtx): the touched experts are split into
     // plan_n_waves passes of at most plan_capacity experts each, run one pass at a time
@@ -110,16 +153,59 @@ struct llama_moe_stream_work {
     int32_t  expert = -1;
     int32_t  slot   = -1;
     uint64_t gen    = 0; // stale unless it matches slot_gen[slot]
+    int32_t  part   = -1; // -1: whole expert (all weights); >= 0: only weights[part] (split load)
+    bool     low    = false; // doubtful prefetch (P below prio_hi): read only when the disk has room
 };
+
+// a prefetch-only stop at the end of a dense layer (lfm2moe layers 0-1 have no experts, so the
+//   prediction computed there for the next layers had no host op to consume it and layer 2 got no prefetch at all)
+struct llama_moe_stream;
+struct llama_moe_stream_dense_stop { llama_moe_stream * mgr; int32_t il; };
 
 struct llama_moe_stream {
     uint32_t n_slots      = 0; // expert cache slots per streamed layer
     int32_t  n_io_threads = 0;
+    int32_t  n_busy       = 0; // I/O workers reading right now (guarded by mtx)
+    int32_t  n_busy_demand = 0, n_busy_low = 0; // of those, demand loads and doubtful prefetches
+    // LLAMA_MOE_STREAM_PRIO_HI = probability from which a prefetch is "sure" (0 = off: one FIFO as before).
+    //   Sure prefetches go ahead of doubtful ones in the queue, and at most LLAMA_MOE_STREAM_PRIO_LOW_MAX reads
+    //   (parts) of doubtful ones run at once, so they do not take the disk's bandwidth from what this token needs.
+    float    prio_hi      = 0.5f;
+    std::atomic<uint64_t> work_epoch{0};  // bumped on every queued work notification
+    int32_t  prio_low_max = 3;
+    // The doubtful cap counts parts and an expert is 3 parts, so prio_low_max = 3 reads one doubtful expert at a time.
+    //   LLAMA_MOE_STREAM_PF_ACTIVE: reads of prefetches at once, sure or doubtful (the other I/O threads stay free for
+    //   demand loads). Only the timing of the reads changes, never what is read or computed.
+    int32_t  pf_active_max = 0;
+    bool     slot_limits   = false; // set: every finished read wakes the workers to re-check
+    // LLAMA_MOE_STREAM_EVICT_REUSE=1: the demand-miss victim is the resident least likely to be used again (learned offline:
+    //   0.803·log1p(heat) − 0.350·log1p(tokens since last use) + 0.871·used in the previous token) instead of the coldest by
+    //   heat with recency as tiebreak
+    bool     evict_reuse = true;
+
+    // per-layer cache sizes (LLAMA_MOE_STREAM_LAYER_WEIGHTS); [il] = slots, 0 = n_slots. Early layers are
+    //   the worst predicted (layer 0 has no previous layer), so they get more slots for the same total bytes
+    std::vector<uint32_t> layer_slots;
+    uint32_t slots_for(int32_t il) const {
+        return il >= 0 && (size_t) il < layer_slots.size() && layer_slots[il] > 0 ? layer_slots[il] : n_slots;
+    }
+    uint32_t min_slots() const {
+        uint32_t m = n_slots;
+        for (uint32_t s : layer_slots) { if (s > 0) m = std::min(m, s); }
+        return m;
+    }
 
     std::vector<std::unique_ptr<llama_moe_stream_layer>> layers; // [n_layer], null = not streamed
 
     llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n_io_threads, bool direct);
     ~llama_moe_stream();
+
+    std::vector<std::unique_ptr<llama_moe_stream_dense_stop>> dense_stops;
+    llama_moe_stream_dense_stop * dense_stop_for(int32_t il) {
+        for (auto & d : dense_stops) { if (d->il == il) { return d.get(); } }
+        dense_stops.emplace_back(new llama_moe_stream_dense_stop{ this, il });
+        return dense_stops.back().get();
+    }
 
     llama_moe_stream_layer * layer(int32_t il) const {
         return il >= 0 && (size_t) il < layers.size() ? layers[il].get() : nullptr;
@@ -140,6 +226,8 @@ struct llama_moe_stream {
 
     void print_stats() const;
 
+    bool warned_stale_remap = false; // a stale remap was already reported (see remap_impl)
+    bool split_parts = true; // read an expert's weights (gate/up/down) on different workers in parallel
     bool use_direct_io = false; // O_DIRECT streaming reads (LLAMA_MOE_STREAM_DIRECT), no page cache
 
     llama_files files; // privately reopened GGUF files, same indices as the loader's
@@ -156,6 +244,218 @@ struct llama_moe_stream {
     std::condition_variable cv_done; // a load committed or failed
 
     std::deque<llama_moe_stream_work> q_demand;
+    std::deque<llama_moe_stream_work> q_prefetch; // lower priority: workers take it only when q_demand is empty
+
+    int32_t n_prefetch = 0; // next-layer experts to load ahead per token (0 = off)
+
+    // router copies used ONLY by the next-layer prediction (LLAMA_MOE_PRED_ROUTER=f16 (default) | q8_0 |
+    //   f32). The real routing keeps the f32 router, so the output never changes; the prediction just reads
+    //   fewer bytes per token. [n_layer], null = use the model's router.
+    std::vector<ggml_tensor *> pred_router;
+    // routers of the TWO-layers-ahead prediction (only full-attention target layers; see ahead2_k)
+    std::vector<ggml_tensor *> pred_router2;
+    ggml_context_ptr           pred_router2_ctx;
+    ggml_backend_buffer_ptr    pred_router2_buf;
+    // LLAMA_MOE_STREAM_FUSED_PRED=1 - per SOURCE layer il, one matrix with the prediction router of il+1 (rows
+    //   0..n_expert-1) and, when the two-ahead pass targets il+2, its router (rows n_expert..2*n_expert-1), each with the
+    //   post-attention norm weight of its target folded in. The decode graph then runs rms_norm + one matmul per layer
+    //   (instead of norm, matmul, softmax, top-k and gathers for each prediction) and the host op does softmax and top-k
+    //   on the CPU. Same predictions up to rounding; the model output never depends on them
+    bool fused_pred = true;
+    std::vector<ggml_tensor *> pred_fused;
+    ggml_context_ptr           pred_fused_ctx;
+    ggml_backend_buffer_ptr    pred_fused_buf;
+    std::vector<ggml_tensor *> pred_fused_bias;   // lfm2moe: per-expert biases of the fused targets, same row order
+    ggml_tensor * pred_fused_bias_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_fused_bias.size() ? pred_fused_bias[il] : nullptr;
+    }
+    ggml_tensor * pred_fused_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_fused.size() ? pred_fused[il] : nullptr;
+    }
+    // layer 0 of the NEXT token predicted from the mid-layer state of layer l0_from (LLAMA_MOE_STREAM_L0_FROM, 38) with a
+    //   ridge router (LLAMA_MOE_PRED_ROUTER0_FILE, input = rms_norm without weight). Issued as a two-ahead pass with target
+    //   layer 0, so it follows its per-layer policy in AHEAD2_LAYERS ("0:K:tau"); lead time = rest of the token + output head
+    ggml_tensor *           pred_router0 = nullptr;
+    // pruned LM head stored in the GGUF (output.kept, the token ids in its metadata): the head keeps only those rows and
+    //   decode logits of the other tokens are -inf. Saves the bytes of the pruned rows on every token (the head is read
+    //   whole per token)
+    ggml_tensor *           vocab_head = nullptr;   // [n_embd, n_keep]
+    ggml_tensor *           vocab_ids  = nullptr;   // [n_keep] I32
+    ggml_tensor *           vocab_full = nullptr;   // [1, n_vocab] F32, persistent, -inf outside the kept rows
+    // compact logits - the graph returns only the n_keep logits of the kept tokens (no scatter into the
+    //   full vocabulary, 0.44 ms on the iPhone) and the sampler maps positions to token ids with vocab_ids_host. Set by the
+    //   app when its sampler can use them (llama_moe_stream_set_compact_logits); one output per ubatch at most
+    std::vector<int32_t>    vocab_ids_host;
+    std::atomic<bool>       vocab_compact{false};
+    std::atomic<bool>       logits_compact_last{false};   // format of the last logits copied out (the sampler checks it)
+    ggml_context_ptr        vocab_ctx;
+    ggml_backend_buffer_ptr vocab_buf;
+    // generalised: several target layers of the next token (entries of the same file), stacked in one
+    //   matrix [n_embd, n_expert * targets] computed with one matmul at l0_from; softmax and top-k run in the host op
+    ggml_tensor *           pred_xtok = nullptr;
+    std::vector<int32_t>    xtok_targets;
+    // early layers of the next token refined with the SAMPLED token (LLAMA_MOE_PRED_TOKEN_FILE, "VPT1").
+    //   Per target d: logits = Ba_d · rms(attn_residual[l0_from] of this token) + Be_d · rms(embedding of the sampled token),
+    //   fitted jointly offline (layer 0: top-8 54 → 75 %, top-16 69 → 90 %; layer 1: 54 → 68 / 69 → 84 %). The Ba part is
+    //   stacked after the xtok targets in pred_xtok (same matmul at l0_from) and saved by the host op; the Be part runs on the
+    //   CPU in llama_moe_stream_hint_token(), called after sampling and before the next decode, which issues a one-ahead-like
+    //   pass per target. LLAMA_MOE_STREAM_TOKEN_HINT=0 turns the CPU pass off (default on when the file is loaded).
+    std::vector<int32_t>    tok_targets;
+    std::vector<float>      tok_be;      // [targets][n_expert][n_embd]
+    std::vector<float>      tok_x38;     // [targets][n_expert], saved at l0_from of the current token
+    bool                    tok_x38_valid = false;
+    bool                    tok_hint = true;
+    const ggml_tensor *     tok_embd = nullptr;
+    ggml_context_ptr        pred_router0_ctx;
+    ggml_backend_buffer_ptr pred_router0_buf;
+    int32_t                 l0_from = 38;
+    ggml_tensor * pred_router2_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_router2.size() ? pred_router2[il] : nullptr;
+    }
+    // LLAMA_MOE_STREAM_AHEAD2=K - on decode, full-attention layers also get their K most probable experts guessed
+    //   from the state two layers earlier (on top of the one-layer-ahead prediction, which stays); only candidates
+    //   with P >= ahead2_tau (LLAMA_MOE_STREAM_AHEAD2_TAU) are loaded. 0 = off.
+    int32_t ahead2_k   = 0;
+    float   ahead2_tau = 0.5f;
+    // LLAMA_MOE_STREAM_AHEAD2_LAYERS="layer:tau,layer:tau,..." - threshold per TARGET layer (negative = that layer is
+    //   left out); layers not listed use ahead2_tau. Without the variable every full-attention layer takes part.
+    std::vector<float> ahead2_tau_layer; // -2 = default
+    // per-layer policy. AHEAD2_LAYERS also takes "layer:K:tau" (K = how many of its most probable
+    //   candidates the two-ahead pass may issue for that target; -1 = ahead2_k). LLAMA_MOE_STREAM_PROB_TAU_LAYERS="layer:tau,..."
+    //   sets the one-ahead threshold per target layer (unlisted: prob_tau)
+    std::vector<int32_t> ahead2_k_layer;  // -1 = default
+    std::vector<float>   prob_tau_layer;  // -2 = default
+    // Staircase: the farthest pass moves the most and the nearest only what is still missing. Three layers ahead (n-3):
+    //   LLAMA_MOE_STREAM_AHEAD3_LAYERS = "layer:K:tau,..." per TARGET layer (unlisted = off), routers from
+    //   LLAMA_MOE_PRED_ROUTER3_FILE (index = target layer, input = rms(attn_residual[il-3]) * gamma of the target, like the
+    //   two-ahead ones), computed in one matmul per pass, stacked with the n-2 logits ([n_expert, 2]).
+    std::vector<ggml_tensor *> pred_router3;
+    ggml_context_ptr           pred_router3_ctx;
+    ggml_backend_buffer_ptr    pred_router3_buf;
+    std::vector<int32_t>       ahead3_k_layer;
+    std::vector<float>         ahead3_tau_layer;
+    std::vector<uint8_t>       ahead3_listed;
+    bool    pass3 = false;       // the two-ahead machinery is running the three-ahead pass (set by the host op)
+    ggml_tensor * pred_router3_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_router3.size() ? pred_router3[il] : nullptr;
+    }
+    bool ahead3_graph(int32_t il) const { return il >= 0 && (size_t) il < ahead3_listed.size() && ahead3_listed[il]; }
+    // the next-token prediction of layers >= 1 only takes free slots or experts not used in the last xtok_cold_steps tokens
+    //   (LLAMA_MOE_STREAM_XTOK_COLD): otherwise its reservations evict experts those layers are still using
+    int32_t xtok_cold_steps = 8;
+    int32_t cold_guard = 0; // set by the caller for one pass
+    int32_t ahead2_k_for(int32_t il) const {
+        if (pass3) {
+            return il >= 0 && (size_t) il < ahead3_k_layer.size() && ahead3_k_layer[il] >= 0 ? ahead3_k_layer[il] : 0;
+        }
+        const int32_t v = il >= 0 && (size_t) il < ahead2_k_layer.size() ? ahead2_k_layer[il] : -1;
+        return v >= 0 ? v : ahead2_k;
+    }
+    float prob_tau_for(int32_t il) const {
+        const float v = il >= 0 && (size_t) il < prob_tau_layer.size() ? prob_tau_layer[il] : -2.0f;
+        return v == -2.0f ? prob_tau : v;
+    }
+    std::vector<uint8_t> ahead2_listed;  // layer named in the variable: it takes part even if it is not a full-attention layer
+    float ahead2_tau_for(int32_t il) const {
+        if (pass3) {
+            const float v3 = il >= 0 && (size_t) il < ahead3_tau_layer.size() ? ahead3_tau_layer[il] : -2.0f;
+            return v3 == -2.0f ? 2.0f : v3; // unlisted: nothing passes
+        }
+        const float v = il >= 0 && (size_t) il < ahead2_tau_layer.size() ? ahead2_tau_layer[il] : -2.0f;
+        return v == -2.0f ? ahead2_tau : v;
+    }
+    bool  ahead2_on(int32_t il) const { return ahead2_k > 0 && ahead2_tau_for(il) >= 0.0f; }
+    ggml_context_ptr           pred_router_ctx;
+    ggml_backend_buffer_ptr    pred_router_buf;
+
+    // reuse prediction (LLAMA_MOE_PRED_REUSE_FILE, VPR1, index = target layer l): from rms(h) of layer l-1
+    //   of this token to the router logits of layer l in the next token, for the eviction (evict_w[3])
+    std::vector<ggml_tensor *> pred_reuse;
+    ggml_context_ptr           pred_reuse_ctx;
+    ggml_backend_buffer_ptr    pred_reuse_buf;
+    ggml_tensor * pred_reuse_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_reuse.size() ? pred_reuse[il] : nullptr;
+    }
+    // learned demand-miss eviction z = w0·log1p(heat) − w1·log1p(recency) + w2·used-last-token
+    //   (+ w3·reuse log P when the reuse prediction is loaded); LLAMA_MOE_STREAM_EVICT_W = "w0,w1,w2[,w3[,w4]]" (default: Qwen's).
+    //   With w4 (intercept) the same model, as a probability of use in the next tokens, also values the residents when a
+    //   prefetch makes room (instead of the built-in reuse model), while this token's reuse prediction is fresh
+    float evict_w[5] = { 0.803f, 0.350f, 0.871f, 0.0f, 0.0f };
+    bool  evict_w_prob = false;
+    ggml_tensor * pred_router_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_router.size() ? pred_router[il] : nullptr;
+    }
+
+    // f16 copies of the REAL routers (LLAMA_MOE_ROUTER_F16=1). The GGUF keeps them in f32 (80 MiB read every
+    //   token); in f16 they are 40 MiB and, for these weights, the conversion is lossless (only the accumulation order of
+    //   the matmul can differ)
+    std::vector<ggml_tensor *> router_f16;
+    ggml_context_ptr           router_f16_ctx;
+    ggml_backend_buffer_ptr    router_f16_buf;
+    ggml_tensor * router_f16_for(int32_t il) const {
+        return il >= 0 && (size_t) il < router_f16.size() ? router_f16[il] : nullptr;
+    }
+    // softmax and top-k of the prediction passes in the host op from the raw logits (LLAMA_MOE_STREAM_CPU_TOPK,
+    //   default on): ~5 small GPU nodes less per pass (argsort, softmax, get_rows, two conts), same candidates
+    // prediction passes of a stop with nothing to wait for run on the pass thread after the GPU goes on
+    //   (LLAMA_MOE_STREAM_DEFER, default on); the next stop waits for them first, so the decisions and their order are the same
+    bool defer_passes = true;
+    struct deferred_passes {
+        llama_moe_stream_layer * sl = nullptr;
+        bool decode1 = false;
+        int64_t a_ne1 = 0;
+        bool has[5] = { false, false, false, false, false };
+        ggml_tensor t[5];
+        std::vector<uint8_t> buf[5];
+    };
+    std::deque<deferred_passes> pass_q;
+    std::thread                 pass_thread;
+    std::condition_variable     cv_pass;
+    bool                        pass_stop = false;
+    bool                        pass_running = false;
+    void pass_thread_main();
+    bool cpu_topk = false;   // off by default: the CPU work inside the stop delays the GPU (Mac: 18.9 → 15.6 tok/s)
+    // the shared expert's gate and up as ONE matrix [n_embd, 2*n_ff] (LLAMA_MOE_SHEXP_MERGE, default on): the
+    //   GGUF stores them back to back, so it is a tensor over the same bytes (no copy). One matmul instead of two per layer;
+    //   every row is computed as before and swiglu takes the halves, same result
+    std::vector<ggml_tensor *> shexp_gate_up;
+    ggml_context_ptr           shexp_gate_up_ctx;
+    // DeltaNet qkv + z (gate) as one matrix over the same bytes (needs a GGUF with them back to back:
+    //   the repacker), used in single-token decode where the two halves are contiguous views
+    std::vector<ggml_tensor *> qkvz;
+    // router [n_embd, n_expert] + shared expert gate [n_embd] as one f32 matrix (same bytes, GGUF with
+    //   them back to back): one matmul gives the routing logits and the shared gate
+    std::vector<ggml_tensor *> router_shgate;
+    // DeltaNet alpha + beta (f32, back to back in the GGUF) as one matrix over the same bytes
+    std::vector<ggml_tensor *> ssm_ab;
+    ggml_tensor * ssm_ab_for(int32_t il) const {
+        return il >= 0 && (size_t) il < ssm_ab.size() ? ssm_ab[il] : nullptr;
+    }
+    ggml_tensor * router_shgate_for(int32_t il) const {
+        return il >= 0 && (size_t) il < router_shgate.size() ? router_shgate[il] : nullptr;
+    }
+    ggml_tensor * qkvz_for(int32_t il) const {
+        return il >= 0 && (size_t) il < qkvz.size() ? qkvz[il] : nullptr;
+    }
+    ggml_tensor * shexp_gate_up_for(int32_t il) const {
+        return il >= 0 && (size_t) il < shexp_gate_up.size() ? shexp_gate_up[il] : nullptr;
+    }
+
+    // probabilistic prefetch (decode only): the graph passes the next layer's top-32 router
+    //   candidates with their softmax probabilities; a logistic model (router prob, rank, hotness,
+    //   recency, used last step), fitted offline on routing traces, gives P(selected); candidates with
+    //   P >= prob_tau are loaded, evicting the resident expert of lowest value when it is worth it.
+    //   LLAMA_MOE_STREAM_PROB=0 restores the top-n_prefetch policy.
+    bool  prob_policy = true;
+    float prob_tau    = 0.20f;
+    static constexpr int32_t prob_candidates = 32;
+    void push_prefetch_locked(const llama_moe_stream_work & w);
+    void prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2 = false);
+
+
+    // reads paced to emulate a slower device (LLAMA_MOE_STREAM_EMULATE_MBPS), for tuning on a desktop
+    double               emulate_bytes_per_us = 0.0;
+    std::atomic<int64_t> emulate_next_free_us{0};
 
     std::vector<std::thread> workers;
     bool workers_started = false;
@@ -163,6 +463,25 @@ struct llama_moe_stream {
     bool load_failed     = false;
 
     bool debug = false;
+    // LLAMA_MOE_STREAM_EVLOG=tokFrom,tokTo - timed log of every prefetch pass and every router decision of the decode
+    //   tokens tokFrom..tokTo (counted from the model load), printed to stderr as "[evlog] ..." when the window ends
+    // LLAMA_MOE_STREAM_EDF=1 - prefetch queue by deadline: the next layer to decide first (sure, then doubtful), then
+    //   the old order (sure before doubtful, nearer layer first inside each class). Workers take the first item they may
+    //   start (a doubtful one is skipped while prio_low_max are reading).
+    bool    edf = true;
+    int32_t cur_il = 0; // next layer to be decided (the latest remap's layer + 1)
+    int32_t deadline_of(const llama_moe_stream_work & w) const {
+        const int32_t n = (int32_t) layers.size();
+        return n > 0 ? ((int32_t) w.sl->il - cur_il + n) % n : 0;
+    }
+    std::deque<llama_moe_stream_work>::iterator prefetch_pick_locked();
+    bool    ev_on = false;
+    int64_t ev_tok_from = 0, ev_tok_to = -1, ev_tok = -1, ev_t0 = 0;
+    int32_t ev_first_il = -1, ev_last_il = -1;
+    std::vector<std::string> ev_lines;
+    bool ev_active() const { return ev_on && ev_tok >= ev_tok_from && ev_tok <= ev_tok_to; }
+    double ev_ms(int64_t t) const { return t ? (double) (t - ev_t0) / 1000.0 : -1.0; }
+    void ev_add(const char * fmt, ...);
 
     struct {
         int64_t n_calls     = 0; // remap invocations
@@ -176,7 +495,34 @@ struct llama_moe_stream {
         int64_t n_preload_issued = 0; // next-wave loads started during a wave's compute
         int64_t n_preload_ready  = 0; // wave experts already resident from the previous preload
         int64_t t_stall_wave_us  = 0; // wait time in wave miss handling
+
+        int64_t n_stale_wave     = 0; // wave callbacks that found invalid expert ids (see llama_moe_stream_wave_ids)
+        int64_t n_prefetch       = 0; // next-layer loads issued ahead
+        int64_t n_prefetch_used  = 0; // prefetched experts the router then selected
+        int64_t bytes_read       = 0;
+        int64_t t_io_us          = 0;
+
+        int64_t n_select         = 0; // decode selections
     } stats;
+
+    void get_stats(llama_moe_stream_stats & out) const;
+    void reset_stats();
+    int32_t get_layer_stats(struct llama_moe_stream_layer_stats * out, int32_t n_max) const;
+    // the passes value the residents with all prob_candidates candidates and issue only their best K
+    int64_t decode_tok  = 0;     // decode tokens seen (counted when the layer index goes down)
+    int32_t last_il     = 1 << 30;
+
+    // queue loads for the predicted experts of the next streamed layer (under mtx)
+    void prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred);
+
+    // wall-clock profile of the remap op: time inside it, and time between leaving one remap and
+    //   entering the next (GPU work of one layer + the GPU<->CPU handshake)
+    struct {
+        int64_t t_in_us     = 0;
+        int64_t t_gap_us    = 0;
+        int64_t n_gap       = 0;
+        int64_t t_last_exit = 0;
+    } prof;
 
     // internals
     void start_workers_locked();
@@ -192,6 +538,14 @@ struct llama_moe_stream {
 
 // callback of the id-remapping custom op inserted by build_moe_ffn
 void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata);
+
+// same, plus src[1] = the top-k expert ids predicted for the next streamed layer, which are queued as
+//   prefetch loads so their reads overlap the rest of this layer and the next layer's attention
+void llama_moe_stream_remap_prefetch(ggml_tensor * dst, int ith, int nth, void * userdata);
+
+// callback of the prefetch-only host op of a dense layer: src = the staircase scores of the next layers (same rows as
+//   the plain path of the remap), userdata = llama_moe_stream_dense_stop
+void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata);
 
 // callbacks of the multi-pass prefill custom ops inserted by build_moe_ffn when a ubatch touches
 // more experts than the cache holds; each src[0] is the contiguous selected ids
