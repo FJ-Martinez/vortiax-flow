@@ -82,7 +82,7 @@ kernel void kernel_gated_delta_net_impl(
                 const short is = tx*NSG + j;
                 ls[j] *= g_exp;
 
-                s_k += ls[j]*k_ptr[is];
+                s_k = fma(ls[j], k_ptr[is], s_k);   // explicit fma, the same in every iteration (exact batches)
             }
         } else {
             // KDA
@@ -90,7 +90,7 @@ kernel void kernel_gated_delta_net_impl(
                 const short is = tx*NSG + j;
                 ls[j] *= exp(g_ptr[is]);
 
-                s_k += ls[j]*k_ptr[is];
+                s_k = fma(ls[j], k_ptr[is], s_k);
             }
         }
 
@@ -102,9 +102,9 @@ kernel void kernel_gated_delta_net_impl(
 
         FOR_UNROLL (short j = 0; j < NSG; j++) {
             const short is = tx*NSG + j;
-            ls[j] += k_ptr[is]*d;
+            ls[j] = fma(k_ptr[is], d, ls[j]);
 
-            y += ls[j]*q_ptr[is];
+            y = fma(ls[j], q_ptr[is], y);
         }
 
         y = simd_sum(y);
