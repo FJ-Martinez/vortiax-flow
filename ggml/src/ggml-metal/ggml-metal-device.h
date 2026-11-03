@@ -73,6 +73,12 @@ typedef void * ggml_metal_cmd_buf_t;
 typedef struct ggml_metal_encoder * ggml_metal_encoder_t;
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
+
+// per-op GPU timing (GGML_METAL_PROFILE_OPS)
+void * ggml_metal_profile_sample_buffer_new(ggml_metal_device_t dev, int n_samples);
+ggml_metal_encoder_t ggml_metal_encoder_init_timed(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent, void * sample_buffer, int sample_start);
+// takes ownership of the sample buffer and of keys (n_pairs malloc'd strings in a malloc'd array)
+void ggml_metal_profile_add_completion(ggml_metal_cmd_buf_t cmd_buf_raw, void * sample_buffer, int n_pairs, char ** keys);
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name);
@@ -155,6 +161,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k    
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_topk_sigmoid (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
@@ -168,6 +175,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_tran
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_2d (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake             (ggml_metal_library_t lib, enum ggml_type type);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_unary_mul     (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_add_norm       (ggml_metal_library_t lib, int n_add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tiled);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -310,6 +319,7 @@ struct ggml_metal_device_props {
     bool has_tensor;
     bool use_residency_sets;
     bool use_shared_buffers;
+    bool use_host_ops;      // run custom (CPU) ops inline in the Metal command stream, see ggml_metal_device_encode_host_call
 
     enum ggml_metal_device_id device_id;
     int gpu_family;
@@ -338,6 +348,22 @@ void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
+
+// host ops: a custom op whose tensors live in shared (host-visible) buffers runs on the CPU without
+//   splitting the graph. The command buffer signals a shared event, a listener thread runs fn(data)
+//   and signals the next value, and the GPU resumes. This replaces a GPU->CPU->GPU split (commit,
+//   waitUntilCompleted, re-encode) with an event round trip.
+// host_values_reserve returns the first of n consecutive event values; each host call uses two
+//   (value: GPU reached the op, value + 1: CPU done). Values derive from the node index so that they
+//   increase in execution order even when command buffers are encoded in parallel.
+uint64_t ggml_metal_device_host_values_reserve(ggml_metal_device_t dev, uint64_t n);
+// wait = false only signals: the GPU keeps running the nodes that do not depend on the op until
+//   ggml_metal_device_encode_host_wait (same value) makes it wait for the CPU (host op overlap)
+void     ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf, uint64_t value, void (*fn)(void *), void * data, bool wait);
+void     ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf, uint64_t value);
+// drop the pending host calls with lo <= value < hi (a graph encoded ahead and never committed),
+//   freeing their data with free_fn. Only with GGML_METAL_HOST_OPS_POLL (the listener's calls cannot be withdrawn)
+void     ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, uint64_t hi, void (*free_fn)(void *));
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);
 

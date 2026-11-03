@@ -23,6 +23,11 @@ ggml_metal_op_t ggml_metal_op_init(
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
+void ggml_metal_op_set_host_base(ggml_metal_op_t ctx, uint64_t host_base);
+int  ggml_metal_op_host(ggml_metal_op_t ctx, int idx);
+// frees the data of a host call that will never run (see ggml_metal_device_host_calls_discard)
+void ggml_metal_host_call_free(void * data);
+
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
@@ -102,6 +107,7 @@ int ggml_metal_op_argmax            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argsort           (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_top_k             (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_topk_moe          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_fused_topk_sigmoid (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);

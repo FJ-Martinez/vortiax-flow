@@ -54,6 +54,23 @@ GGML_BACKEND_API bool ggml_backend_metal_supports_family(ggml_backend_t backend,
 // capture all command buffers committed the next time `ggml_backend_graph_compute` is called
 GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t backend);
 
+// per-op GPU time profile. With GGML_METAL_PROFILE_OPS=1 (read for every graph) each node is encoded
+// in its own compute encoder with GPU timestamps at its start and end, aggregated by op/name/type. Writes
+// a text report ("<ms total>\t<count>\t<key>" per line, sorted) into buf and returns the number of
+// profiled command buffers; reset clears the totals. Encoder boundaries add their own cost: compare
+// kernels with each other, not with the unprofiled token time.
+GGML_BACKEND_API int ggml_backend_metal_profile_report(char * buf, size_t size, bool reset);
+
+// GGML_METAL_PREENCODE: graphs encoded ahead {started, committed, dropped}; drop_all drops the pending one (call
+//   when generation ends: its host calls keep the host-op worker polling)
+GGML_BACKEND_API void ggml_backend_metal_preencode_report(int64_t out[3], bool reset);
+GGML_BACKEND_API void ggml_backend_metal_preencode_drop_all(void);
+
+// true for a Metal buffer in shared storage, whose tensor data the CPU can read and write directly
+//   (unified memory). Its buffer type still reports is_host = false (GPU-preferred placement), so callers
+//   that only need CPU-visible memory (e.g. MoE expert streaming reads) cannot rely on is_host.
+GGML_BACKEND_API bool ggml_backend_buffer_is_metal_shared(ggml_backend_buffer_t buffer);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
 #ifdef __cplusplus

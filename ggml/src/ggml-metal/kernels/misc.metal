@@ -533,6 +533,47 @@ kernel void kernel_snake(
     dst[idx] = T(xi + si * si * inv_b[c]);
 }
 
+// fused UNARY + MUL (and ADD + UNARY + MUL). Same expressions as kernel_unary_impl and kernel_bin, in the same
+//   order; f(g) goes through an integer XOR with a runtime zero so fast math cannot fold it into the product (x * (1/d)
+//   into x / d, (g/d) * x into (g*x) / d): the result is bit for bit the one of the separate kernels.
+kernel void kernel_fused_unary_mul_f32(
+        constant ggml_metal_kargs_fused_unary_mul & args,
+        device const char * srcx,
+        device const char * srcg,
+        device const char * srcb,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpitg [[thread_position_in_threadgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    device const char * xr = srcx + (i3 % args.nex3)*args.nbx3 + (i2 % args.nex2)*args.nbx2 + (i1 % args.nex1)*args.nbx1;
+    device const char * gr = srcg + (i3 % args.neg3)*args.nbg3 + (i2 % args.neg2)*args.nbg2 + (i1 % args.neg1)*args.nbg1;
+    device const char * br = srcb + (i3 % args.neb3)*args.nbb3 + (i2 % args.neb2)*args.nbb2 + (i1 % args.neb1)*args.nbb1;
+    device float * dr = (device float *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        float g = *((device const float *) (gr + (i0 % args.neg0)*args.nbg0));
+        if (args.has_add) {
+            g = g + *((device const float *) (br + (i0 % args.neb0)*args.nbb0));
+            g = as_type<float>(as_type<uint>(g) ^ args.zero);
+        }
+        float u;
+        if (args.op == OP_UNARY_NUM_SIGMOID) {
+            u = 1 / (1 + exp(-g));
+        } else if (args.op == OP_UNARY_NUM_SILU) {
+            u = g / (1 + exp(-g));
+        } else {
+            u = select(log(1 + exp(g)), g, g > 20);
+        }
+        u = as_type<float>(as_type<uint>(u) ^ args.zero);
+        const float x = *((device const float *) (xr + (i0 % args.nex0)*args.nbx0));
+        dr[i0] = x * u;
+    }
+}
+
 template [[host_name("kernel_snake_f32")]]  kernel void kernel_snake<float>(constant ggml_metal_kargs_snake &, device const float *, device const float *, device const float *, device float *, uint, uint, uint);
 template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(constant ggml_metal_kargs_snake &, device const half *, device const float *, device const float *, device half *, uint, uint, uint);
 #if defined(GGML_METAL_HAS_BF16)

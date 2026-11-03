@@ -183,6 +183,81 @@ template [[host_name("kernel_rms_norm_f32_4")]]         kernel kernel_rms_norm_f
 template [[host_name("kernel_rms_norm_mul_f32_4")]]     kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2>;
 template [[host_name("kernel_rms_norm_mul_add_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 3>;
 
+// ADD (NA = 1: a + b, NA = 2: (a + b) + c) + RMS_NORM + MUL in one kernel. The sum is written (it is the residual,
+//   read later) and the norm reads it back, with the same threads, loops and reductions as kernel_rms_norm_fuse_impl<T, 2>
+//   (the caller dispatches the same thread count): bit for bit the result of the separate ADD and RMS_NORM + MUL kernels.
+template <typename T, short NA>
+kernel void kernel_fused_add_rms_norm_mul_impl(
+        constant ggml_metal_kargs_norm & args,
+        device const char * srca,
+        device const char * srcb,
+        device const char * srcc,
+        device const char * srcw,
+        device       char * dstr,
+        device       char * dst,
+        constant ggml_metal_kargs_fused_add_norm & zargs,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+
+    const uint64_t offs = i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0];
+    device const T * a = (device const T *) (srca + offs);
+    device const T * b = (device const T *) (srcb + offs);
+    device const T * c = (device const T *) (srcc + offs);
+    device       T * r = (device       T *) (dstr + offs);
+
+    device const T * f0 = (device const T *) (srcw + (i03%args.nef3[1])*args.nbf3[1] + (i02%args.nef2[1])*args.nbf2[1] + (i01%args.nef1[1])*args.nbf1[1]);
+
+    float sumf = 0.0f;
+
+    // parallel sum
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        T x = a[i00] + b[i00];
+        if (NA == 2) {
+            x = as_type<T>(as_type<uint4>(x) ^ zargs.zero);
+            x = x + c[i00];
+        }
+        r[i00] = x;
+        x = as_type<T>(as_type<uint4>(x) ^ zargs.zero);
+        sumf += dot(x, x);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.ne00;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device T * y = (device T *) (dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        y[i00] = (r[i00]*scale)*f0[i00];
+    }
+}
+
+typedef decltype(kernel_fused_add_rms_norm_mul_impl<float4, 1>) kernel_fused_add_rms_norm_mul_t;
+
+template [[host_name("kernel_fused_add_rms_norm_mul_f32_4_a1")]] kernel kernel_fused_add_rms_norm_mul_t kernel_fused_add_rms_norm_mul_impl<float4, 1>;
+template [[host_name("kernel_fused_add_rms_norm_mul_f32_4_a2")]] kernel kernel_fused_add_rms_norm_mul_t kernel_fused_add_rms_norm_mul_impl<float4, 2>;
+
 template <typename T0, typename T>
 kernel void kernel_l2_norm_impl(
         constant ggml_metal_kargs_l2_norm & args,

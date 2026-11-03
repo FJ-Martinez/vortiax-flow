@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -500,6 +501,114 @@ static bool ggml_metal_fusion_check_topk_moe(
     return true;
 }
 
+// MoE routing with sigmoid scores and a per-expert selection bias (lfm2moe; DeepSeek V3 without
+//   groups): probs = sigmoid(logits), top-k of probs + bias, weights = probs of the chosen experts normalized by their sum.
+//   The unfused graph runs 8 kernels per layer for this. Only 4 experts per token: the sum of the weights then reproduces
+//   SUM_ROWS exactly (one float4, sum()); the kernel repeats every other step with the same operations (same text).
+static const std::vector<ggml_op> ops_fused_topk_sigmoid = {
+    GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
+    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE
+};
+
+static bool ggml_metal_fusion_check_fused_topk_sigmoid(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(nodes);
+    // GGML_METAL_FUSED_TOPK_SIGMOID=0 turns off only this fusion (read on every check, for A/B between graphs)
+    const char * ts = getenv("GGML_METAL_FUSED_TOPK_SIGMOID");
+    if (!ggml_metal_extra_fusion_enabled() || (ts != nullptr && atoi(ts) == 0)) {
+        return false;
+    }
+    const std::vector<ggml_op> & ops_all = fusion->ops_all;
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    // the pattern ends with a RESHAPE that the non-empty sequence filters out: include it (the real routing output)
+    int raw_end = node_idxs[idx + n_ops - 1];
+    if (raw_end + 1 >= gf->n_nodes) {
+        return false;
+    }
+    raw_end++;
+    const int raw_count = raw_end - raw_start + 1;
+    if (raw_count != (int) ops_all.size()) {
+        return false;
+    }
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != ops_all[i]) {
+            return false;
+        }
+    }
+    const ggml_tensor * sig      = gf->nodes[raw_start + 0];
+    const ggml_tensor * probs_r  = gf->nodes[raw_start + 1];
+    const ggml_tensor * biased   = gf->nodes[raw_start + 2];
+    const ggml_tensor * argsort  = gf->nodes[raw_start + 3];
+    const ggml_tensor * ids      = gf->nodes[raw_start + 4];
+    const ggml_tensor * get_rows = gf->nodes[raw_start + 5];
+    const ggml_tensor * w_r      = gf->nodes[raw_start + 6];
+    const ggml_tensor * sum_rows = gf->nodes[raw_start + 7];
+    const ggml_tensor * clamp    = gf->nodes[raw_start + 8];
+    const ggml_tensor * div      = gf->nodes[raw_start + 9];
+    const ggml_tensor * out      = gf->nodes[raw_start + 10];
+    const ggml_tensor * logits   = sig->src[0];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    // biased = sigmoid + bias (either operand order), the bias a single contiguous row of n_expert
+    const ggml_tensor * bias = biased->src[0] == sig ? biased->src[1] : (biased->src[1] == sig ? biased->src[0] : nullptr);
+    if (bias == nullptr || bias == sig) {
+        return false;
+    }
+    const int64_t n_expert      = logits->ne[0];
+    const int64_t n_tokens      = logits->ne[1];
+    const int64_t n_expert_used = ids->ne[0];
+    if (n_expert_used != 4 || n_expert % 4 != 0 || n_expert > GGML_METAL_TOPK_MOE_MAX_EXPERTS) {
+        return false;
+    }
+    if (logits->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
+        biased->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(logits) || !ggml_is_contiguous(sig) || !ggml_is_contiguous(bias) || ggml_nelements(bias) != n_expert ||
+        logits->ne[2] != 1 || logits->ne[3] != 1 || !ggml_are_same_shape(sig, logits) || !ggml_are_same_shape(biased, logits)) {
+        return false;
+    }
+    if (ids->ne[1] != n_tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        ids->nb[0] != sizeof(int32_t) || ids->nb[1] != sizeof(int32_t) * n_expert ||
+        out->ne[0] != 1 || out->ne[1] != n_expert_used || out->ne[2] != n_tokens || out->ne[3] != 1 || !ggml_is_contiguous(out)) {
+        return false;
+    }
+    if (probs_r->src[0] != sig || argsort->src[0] != biased || ids->src[0] != argsort ||
+        get_rows->src[0] != probs_r || get_rows->src[1] != ids || w_r->src[0] != get_rows || sum_rows->src[0] != w_r ||
+        clamp->src[0] != sum_rows || div->src[0] != w_r || div->src[1] != clamp || out->src[0] != div) {
+        return false;
+    }
+    // descending sort (the experts with the highest scores)
+    if (ggml_get_op_params_i32(argsort, 0) != GGML_SORT_ORDER_DESC) {
+        return false;
+    }
+    const int outputs[2] = { raw_start + 4, raw_end };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 2)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!logits->data || !bias->data || !out->data || !ids->data) {
+            return false;
+        }
+        // rows are handled by different threadgroups: the outputs must not overlap what any row reads (see #30795)
+        if (ggml_metal_fusion_overlap(out, logits) || ggml_metal_fusion_overlap(logits, out) ||
+            ggml_metal_fusion_overlap(ids, logits)  || ggml_metal_fusion_overlap(logits, ids) ||
+            ggml_metal_fusion_overlap(out, bias)    || ggml_metal_fusion_overlap(ids, bias)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 8
 
 struct ggml_metal_moe_reduce_match {
@@ -711,6 +820,101 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// UNARY (sigmoid/silu/softplus) + MUL that reads it as either operand, optionally after an ADD that feeds the
+//   unary (ADD + UNARY + MUL). Any broadcast: the kernel indexes each source like ggml_mul. GGML_METAL_EXTRA_FUSION=0 turns
+//   it off (read on every check, so it can be switched between graphs for A/B).
+bool ggml_metal_extra_fusion_enabled(void) {
+    const char * v = getenv("GGML_METAL_EXTRA_FUSION");
+    return v == nullptr || atoi(v) != 0;
+}
+
+static bool ggml_metal_fusion_check_fused_unary_mul(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+    if (!ggml_metal_extra_fusion_enabled()) {
+        return false;
+    }
+    const int n = (int) fusion->ops.size();
+    const ggml_tensor * add = n == 3 ? nodes[0] : nullptr;
+    const ggml_tensor * un  = nodes[n - 2];
+    const ggml_tensor * mul = nodes[n - 1];
+
+    if (un->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    const ggml_unary_op uop = ggml_get_unary_op(un);
+    if (uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+    if ((mul->src[0] == un) == (mul->src[1] == un)) {
+        return false;
+    }
+    const ggml_tensor * x = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    if (un->type != GGML_TYPE_F32 || un->src[0]->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(un->src[0]) || !ggml_is_contiguous_rows(x) ||
+        !ggml_is_contiguous(mul) || !ggml_are_same_shape(un, un->src[0])) {
+        return false;
+    }
+    if (add) {
+        if (add->op != GGML_OP_ADD || un->src[0] != add || add->type != GGML_TYPE_F32 ||
+            add->src[0]->type != GGML_TYPE_F32 || add->src[1]->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous_rows(add->src[0]) || !ggml_is_contiguous_rows(add->src[1]) ||
+            !ggml_are_same_shape(add, add->src[0])) {
+            return false;
+        }
+    }
+    // the intermediates have no other consumers and are not graph outputs
+    const int outputs[1] = { node_idxs[idx + n - 1] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n, fusion->ops.data(), outputs, 1);
+}
+
+// ADD (one or two, chained) + RMS_NORM + MUL by a weight row. The last sum is also a fused output (the residual,
+//   read by later nodes); the first of two is elided. Same shape and layout for every addend and the sum, rows of 4k floats.
+static bool ggml_metal_fusion_check_fused_add_norm(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+    if (!ggml_metal_extra_fusion_enabled()) {
+        return false;
+    }
+    const int n  = (int) fusion->ops.size();
+    const int na = n - 2;
+    const ggml_tensor * last = nodes[na - 1];
+    const ggml_tensor * norm = nodes[n - 2];
+    const ggml_tensor * mul  = nodes[n - 1];
+
+    for (int j = 0; j < na; j++) {
+        const ggml_tensor * add = nodes[j];
+        if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+            !ggml_are_same_layout(add, add->src[0]) || !ggml_are_same_layout(add, add->src[1]) ||
+            add->src[0]->type != GGML_TYPE_F32 || add->src[1]->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (j > 0 && add->src[0] != nodes[j - 1] && add->src[1] != nodes[j - 1]) {
+            return false;
+        }
+    }
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != last || norm->type != GGML_TYPE_F32 || last->ne[0] % 4 != 0 ||
+        !ggml_are_same_layout(norm, last)) {
+        return false;
+    }
+    if (mul->op != GGML_OP_MUL || mul->src[0] != norm || mul->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
+        mul->src[1]->ne[0] != norm->ne[0] || !ggml_is_contiguous_rows(mul->src[1]) || !ggml_are_same_layout(mul, norm)) {
+        return false;
+    }
+    const int outputs[2] = { node_idxs[idx + n - 1], node_idxs[idx + na - 1] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n, fusion->ops.data(), outputs, 2);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -762,6 +966,11 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+static const std::vector<ggml_op> ops_fused_unary_mul     = { GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_fused_add_unary_mul = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_fused_add_norm_1    = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_fused_add_norm_2    = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD,   ops_norm_mul_add,           {},     false, ggml_metal_fusion_check_norm },
@@ -790,6 +999,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_UNARY_MUL,     ops_fused_unary_mul,     {},     true,  ggml_metal_fusion_check_fused_unary_mul },
+    { GGML_METAL_FUSION_ADD_UNARY_MUL, ops_fused_add_unary_mul, {},     true,  ggml_metal_fusion_check_fused_unary_mul },
+    { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_1,    {0},    true,  ggml_metal_fusion_check_fused_add_norm },
+    { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_2,    {1},    true,  ggml_metal_fusion_check_fused_add_norm },
+    { GGML_METAL_FUSION_TOPK_SIGMOID,  ops_fused_topk_sigmoid,  {2},    true,  ggml_metal_fusion_check_fused_topk_sigmoid },
 };
 
 // ---- alloc deps -----------------------------------------------------------

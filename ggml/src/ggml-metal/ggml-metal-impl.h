@@ -705,6 +705,26 @@ typedef struct {
     int32_t C;
 } ggml_metal_kargs_snake;
 
+// dst = x * f(g [+ b]) (fused UNARY + MUL, optionally after an ADD); each source broadcasts like ggml_mul
+typedef struct {
+    int32_t  ne0, ne1, ne2, ne3;
+    uint64_t nb1, nb2, nb3;
+    int32_t  nex0, nex1, nex2, nex3;
+    uint64_t nbx0, nbx1, nbx2, nbx3;
+    int32_t  neg0, neg1, neg2, neg3;
+    uint64_t nbg0, nbg1, nbg2, nbg3;
+    int32_t  neb0, neb1, neb2, neb3;
+    uint64_t nbb0, nbb1, nbb2, nbb3;
+    int32_t  op;      // OP_UNARY_NUM_SIGMOID / SILU / SOFTPLUS
+    int32_t  has_add;
+    uint32_t zero;    // always 0: keeps the compiler from folding f(g) into the product (same bits as two kernels)
+} ggml_metal_kargs_fused_unary_mul;
+
+// ADD (x1-2) + RMS_NORM + MUL, besides ggml_metal_kargs_norm
+typedef struct {
+    uint32_t zero;    // always 0 (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_add_norm;
+
 typedef struct {
     int32_t  IC;
     int32_t  IH;
@@ -1272,6 +1292,16 @@ typedef struct {
     float    clamp;
     float    scale;
 } ggml_metal_kargs_topk_moe;
+
+// fused sigmoid + bias top-k MoE routing (kernel_fused_topk_sigmoid_f32)
+typedef struct {
+    int32_t  ne01;      // n_tokens
+    uint64_t nb01;      // logits row stride
+    uint64_t nb1_ids;   // ids row stride
+    float    clamp_min; // CLAMP of the weight sum
+    float    clamp_max;
+    uint32_t zero;      // always 0: keeps fast math from merging the steps (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_topk_sigmoid;
 
 typedef struct {
     int32_t ne00; // n_embd

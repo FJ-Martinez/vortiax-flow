@@ -43,6 +43,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_UNARY_MUL,     // UNARY (sigmoid/silu/softplus) + MUL that reads it
+    GGML_METAL_FUSION_ADD_UNARY_MUL, // ADD + UNARY + MUL (softplus(alpha + dt) * A of the delta net)
+    GGML_METAL_FUSION_ADD_NORM,      // ADD (x1-2) + RMS_NORM + MUL, the sum is also an output (residual)
+    GGML_METAL_FUSION_TOPK_SIGMOID,  // SIGMOID + bias ADD + ARGSORT + GET_ROWS + norm (lfm2moe / DeepSeek-style routing)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
@@ -95,6 +99,8 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
+bool ggml_metal_extra_fusion_enabled(void);
+
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
 
 #ifdef __cplusplus

@@ -452,6 +452,108 @@ kernel void kernel_topk_moe_f32(
     }
 }
 
+// fused sigmoid + bias top-k MoE routing (lfm2moe). One SIMDgroup per token row; each lane holds float4 groups of
+//   experts (4q..4q+3 for q = lane, lane + 32, ...). Same operations as the unfused graph: sigmoid as kernel_unary_f32_f32_4,
+//   + bias as the float4 ADD, highest biased score first (ties: lower expert), weights = sigmoid of the chosen experts, sum
+//   as SUM_ROWS of one float4 (top_k = 4), CLAMP, DIV. Values go through an XOR with a runtime zero so fast math cannot
+//   fuse the steps.
+kernel void kernel_fused_topk_sigmoid_f32(
+        constant   ggml_metal_kargs_fused_topk_sigmoid & args,
+        device const char  * src0,
+        device const float * bias,
+        device       float * weights,
+        device     int32_t * ids,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const int row = (int) tgpig.x;
+    if (row >= args.ne01) {
+        return;
+    }
+
+    const int n_expert = FC_topk_moe_n_expert;
+    const int top_k    = FC_topk_moe_top_k;
+    const int lane     = (int) tiisg;
+    const int n4       = n_expert / 4;
+    const int nj       = (n4 + 31) / 32;
+
+    device const float4 * logits_row  = (device const float4 *) (src0 + row * args.nb01);
+    device const float4 * bias4       = (device const float4 *) bias;
+    device       float  * weights_row = weights + row * top_k;
+    device     int32_t  * ids_row     = ids + row * (args.nb1_ids / sizeof(int32_t));
+
+    float4 p4[8];
+    float4 s4[8];
+    FOR_UNROLL (int j = 0; j < 8; ++j) {
+        p4[j] = float4(0.0f);
+        s4[j] = float4(-INFINITY);
+    }
+    FOR_UNROLL (int j = 0; j < nj; ++j) {
+        const int q = lane + 32 * j;
+        if (q < n4) {
+            const float4 x = logits_row[q];
+            float4 p = (float4) (1 / (1 + exp(-x)));
+            p = as_type<float4>(as_type<uint4>(p) ^ args.zero);
+            float4 sc = p + bias4[q];
+            sc = as_type<float4>(as_type<uint4>(sc) ^ args.zero);
+            p4[j] = p;
+            s4[j] = sc;
+        }
+    }
+
+    float wk[8];
+    int   ik[8];
+    for (int k = 0; k < top_k; ++k) {
+        float best_val = -INFINITY;
+        float best_p   = 0.0f;
+        int   best_e   = n_expert;
+        FOR_UNROLL (int j = 0; j < nj; ++j) {
+            FOR_UNROLL (int c = 0; c < 4; ++c) {
+                const int e = (lane + 32 * j) * 4 + c;
+                const float v = s4[j][c];
+                if (e < n_expert && (v > best_val || (v == best_val && e < best_e))) {
+                    best_val = v;
+                    best_p   = p4[j][c];
+                    best_e   = e;
+                }
+            }
+        }
+        FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
+            const float v  = simd_shuffle_xor(best_val, mask);
+            const float pv = simd_shuffle_xor(best_p,   mask);
+            const int   e  = simd_shuffle_xor(best_e,   mask);
+            if (v > best_val || (v == best_val && e < best_e)) {
+                best_val = v;
+                best_p   = pv;
+                best_e   = e;
+            }
+        }
+        if (((best_e / 4) & 31) == lane) {
+            const int j = (best_e / 4) / 32;
+            const int c = best_e & 3;
+            FOR_UNROLL (int jj = 0; jj < 8; ++jj) {
+                if (jj == j) {
+                    s4[jj][c] = -INFINITY;
+                }
+            }
+        }
+        wk[k] = best_p;
+        ik[k] = best_e;
+    }
+
+    if (lane == 0) {
+        float4 w4 = float4(wk[0], wk[1], wk[2], wk[3]);
+        w4 = as_type<float4>(as_type<uint4>(w4) ^ args.zero);
+        float sum_w = sum(w4);
+        sum_w = as_type<float>(as_type<uint>(sum_w) ^ args.zero);
+        float sc = clamp(sum_w, args.clamp_min, args.clamp_max);
+        sc = as_type<float>(as_type<uint>(sc) ^ args.zero);
+        for (int k = 0; k < top_k; ++k) {
+            ids_row[k]     = ik[k];
+            weights_row[k] = wk[k] / sc;
+        }
+    }
+}
+
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.
 kernel void kernel_moe_reduce_f32(

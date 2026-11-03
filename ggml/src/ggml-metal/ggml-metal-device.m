@@ -11,6 +11,9 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -849,6 +852,23 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     return res;
 }
 
+ggml_metal_encoder_t ggml_metal_encoder_init_timed(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent, void * sample_buffer, int sample_start) {
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    MTLComputePassDescriptor * desc = [MTLComputePassDescriptor computePassDescriptor];
+    desc.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>) sample_buffer;
+    desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = sample_start;
+    desc.sampleBufferAttachments[0].endOfEncoderSampleIndex   = sample_start + 1;
+
+    res->obj = [cmd_buf computeCommandEncoderWithDescriptor:desc];
+    [res->obj retain];
+
+    return res;
+}
+
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder) {
     [encoder->obj release];
     free(encoder);
@@ -918,7 +938,16 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // host ops (see ggml_metal_device_encode_host_call)
+    id<MTLSharedEvent>       host_event;
+    MTLSharedEventListener * host_listener; // default: notify via a dispatch queue
+    atomic_uint_fast64_t     host_value;
+    struct ggml_metal_host_worker * host_worker; // GGML_METAL_HOST_OPS_POLL: a polling thread instead
 };
+
+static struct ggml_metal_host_worker * ggml_metal_host_worker_init(id<MTLSharedEvent> event);
+static void ggml_metal_host_worker_free(struct ggml_metal_host_worker * w);
 
 //
 // MTLResidenceSet wrapper
@@ -985,8 +1014,11 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
         res->keep_alive_s = 3*60;
     }
 
-    res->time_per_loop_ms = 5;
-    res->loops_per_s = 1000/res->time_per_loop_ms;
+    // the loop re-requests residency of every set; upstream does it every 5 ms (200 wake-ups/s for as long as the device
+    //   lives, plus 200 driver calls/s for keep_alive_s after each compute). On a phone that is CPU/driver work and heat for
+    //   nothing: residency only needs a periodic refresh
+    res->time_per_loop_ms = 250;
+    res->loops_per_s = res->time_per_loop_ms >= 1000 ? 1 : 1000/res->time_per_loop_ms;
 
     GGML_LOG_INFO("%s: creating a residency set collection (keep_alive = %d s)\n", __func__, res->keep_alive_s);
 
@@ -1280,6 +1312,20 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.use_shared_buffers = true;
                 }
 
+                // host ops need CPU-visible tensors
+                dev->props.use_host_ops = dev->props.use_shared_buffers && getenv("GGML_METAL_HOST_OPS_DISABLE") == NULL;
+                if (dev->props.use_host_ops) {
+                    dev->host_event = [dev->mtl_device newSharedEvent];
+                    atomic_store(&dev->host_value, 0);
+                    // both mechanisms are created so the mode can be switched at run time (between
+                    // graphs) with GGML_METAL_HOST_OPS_POLL; the idle worker just sleeps on its condvar
+                    dispatch_queue_t q = dispatch_queue_create("ggml-metal-host-ops",
+                            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+                    dev->host_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+                    dispatch_release(q);
+                    dev->host_worker = ggml_metal_host_worker_init(dev->host_event);
+                }
+
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
 
                 dev->props.op_offload_min_batch_size  = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
@@ -1375,6 +1421,19 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
+        if (dev->host_worker) {
+            ggml_metal_host_worker_free(dev->host_worker);
+            dev->host_worker = NULL;
+        }
+        if (dev->host_event) {
+            [dev->host_event release];
+            dev->host_event = nil;
+        }
+        if (dev->host_listener) {
+            [dev->host_listener release];
+            dev->host_listener = nil;
+        }
+
         ggml_metal_fusion_info_free(dev->finfo);
 
         ggml_metal_rsets_free(dev->rsets);
@@ -1464,6 +1523,336 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
     [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
+}
+
+// host-op worker (GGML_METAL_HOST_OPS_POLL): runs the pending host calls in event-value order, polling the
+//   shared event instead of using MTLSharedEventListener. In isolation the poll halves the handshake (M1 Pro:
+//   ~90 us vs ~180 us), but inside a real decode step both cost the same (~0.17 ms per MoE layer), so the
+//   listener stays the default and this is kept to measure on other devices. Calls can be enqueued out of
+//   value order (command buffers are encoded in parallel), so the worker always waits on the smallest
+//   pending value.
+struct ggml_metal_host_call_entry {
+    uint64_t value;
+    void (*fn)(void *);
+    void * data;
+};
+
+struct ggml_metal_host_worker {
+    pthread_t       thread;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv;
+    bool            stop;
+    id<MTLSharedEvent> event;
+
+    struct ggml_metal_host_call_entry * calls;
+    int n_calls;
+    int cap_calls;
+};
+
+static int ggml_metal_host_worker_min_locked(struct ggml_metal_host_worker * w);
+
+// wait until the GPU signals `value`: spin 64 reads, then sleep 10 us between reads. Returns false when a call with a
+//   smaller value shows up meanwhile, or this one is withdrawn (ggml_metal_device_host_calls_discard)
+static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint64_t value) {
+    for (int spin = 0; ; spin++) {
+        if (w->event.signaledValue >= value) {
+            return true;
+        }
+        if (spin > 64) {
+            usleep(10);
+        }
+        if ((spin & 15) == 15) {
+            pthread_mutex_lock(&w->mtx);
+            const int j = ggml_metal_host_worker_min_locked(w);
+            const bool changed = j < 0 || w->calls[j].value != value;
+            pthread_mutex_unlock(&w->mtx);
+            if (changed) {
+                return false;
+            }
+        }
+    }
+}
+
+static int ggml_metal_host_worker_min_locked(struct ggml_metal_host_worker * w) {
+    int imin = -1;
+    for (int i = 0; i < w->n_calls; i++) {
+        if (imin < 0 || w->calls[i].value < w->calls[imin].value) {
+            imin = i;
+        }
+    }
+    return imin;
+}
+
+static void * ggml_metal_host_worker_main(void * arg) {
+    struct ggml_metal_host_worker * w = arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_setname_np("metal-host");   // named, so the app can tell its CPU apart
+
+    pthread_mutex_lock(&w->mtx);
+    while (true) {
+        while (!w->stop && w->n_calls == 0) {
+            pthread_cond_wait(&w->cv, &w->mtx);
+        }
+        if (w->stop) {
+            break;
+        }
+        int i = ggml_metal_host_worker_min_locked(w);
+        const uint64_t value = w->calls[i].value;
+        pthread_mutex_unlock(&w->mtx);
+
+        const bool reached = ggml_metal_host_worker_wait(w, value);
+
+        pthread_mutex_lock(&w->mtx);
+        if (!reached) {
+            continue;
+        }
+        i = ggml_metal_host_worker_min_locked(w);
+        struct ggml_metal_host_call_entry call = w->calls[i];
+        w->calls[i] = w->calls[--w->n_calls];
+        pthread_mutex_unlock(&w->mtx);
+
+        call.fn(call.data);
+        atomic_thread_fence(memory_order_release);
+        w->event.signaledValue = call.value + 1;
+
+        pthread_mutex_lock(&w->mtx);
+    }
+    pthread_mutex_unlock(&w->mtx);
+    return NULL;
+}
+
+static struct ggml_metal_host_worker * ggml_metal_host_worker_init(id<MTLSharedEvent> event) {
+    struct ggml_metal_host_worker * w = calloc(1, sizeof(struct ggml_metal_host_worker));
+    pthread_mutex_init(&w->mtx, NULL);
+    pthread_cond_init(&w->cv, NULL);
+    w->event = event;
+    w->cap_calls = 256;
+    w->calls = calloc(w->cap_calls, sizeof(struct ggml_metal_host_call_entry));
+    pthread_create(&w->thread, NULL, ggml_metal_host_worker_main, w);
+    return w;
+}
+
+static void ggml_metal_host_worker_free(struct ggml_metal_host_worker * w) {
+    pthread_mutex_lock(&w->mtx);
+    w->stop = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mtx);
+    pthread_join(w->thread, NULL);
+    pthread_mutex_destroy(&w->mtx);
+    pthread_cond_destroy(&w->cv);
+    free(w->calls);
+    free(w);
+}
+
+static void ggml_metal_host_worker_push(struct ggml_metal_host_worker * w, uint64_t value, void (*fn)(void *), void * data) {
+    pthread_mutex_lock(&w->mtx);
+    if (w->n_calls == w->cap_calls) {
+        w->cap_calls *= 2;
+        w->calls = realloc(w->calls, w->cap_calls*sizeof(struct ggml_metal_host_call_entry));
+    }
+    w->calls[w->n_calls++] = (struct ggml_metal_host_call_entry) { value, fn, data };
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mtx);
+}
+
+//
+// per-op GPU timing (GGML_METAL_PROFILE_OPS)
+//
+
+#define GGML_METAL_PROF_MAX_KEYS 1024
+
+struct ggml_metal_prof_entry {
+    char     key[160];
+    uint64_t ticks;
+    int64_t  count;
+};
+
+static struct ggml_metal_prof_entry g_prof[GGML_METAL_PROF_MAX_KEYS];
+static int                          g_prof_n       = 0;
+static int                          g_prof_buffers = 0;
+static MTLTimestamp                 g_prof_cpu0 = 0, g_prof_gpu0 = 0, g_prof_cpu1 = 0, g_prof_gpu1 = 0;
+// last counter sample next to the GPU clock read right after it: the counter results and
+// sampleTimestamps:gpuTimestamp: are not necessarily in the same unit (on Apple GPUs they differ ~40x)
+static uint64_t                     g_prof_last_counter = 0, g_prof_last_gpu = 0;
+static pthread_mutex_t              g_prof_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+void * ggml_metal_profile_sample_buffer_new(ggml_metal_device_t dev, int n_samples) {
+    id<MTLDevice> device = dev->mtl_device;
+    if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        return NULL;
+    }
+    id<MTLCounterSet> timestamps = nil;
+    for (id<MTLCounterSet> set in device.counterSets) {
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            timestamps = set;
+        }
+    }
+    if (timestamps == nil) {
+        return NULL;
+    }
+    MTLCounterSampleBufferDescriptor * desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+    desc.counterSet  = timestamps;
+    desc.storageMode = MTLStorageModeShared;
+    desc.sampleCount = n_samples;
+    NSError * error = nil;
+    id<MTLCounterSampleBuffer> buffer = [device newCounterSampleBufferWithDescriptor:desc error:&error];
+    [desc release];
+    if (buffer == nil) {
+        GGML_LOG_WARN("%s: no counter sample buffer for %d samples: %s\n", __func__, n_samples,
+                error ? [[error localizedDescription] UTF8String] : "?");
+    }
+    return (void *) buffer;
+}
+
+void ggml_metal_profile_add_completion(ggml_metal_cmd_buf_t cmd_buf_raw, void * sample_buffer, int n_pairs, char ** keys) {
+    id<MTLCommandBuffer>       cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    id<MTLCounterSampleBuffer> buffer  = (id<MTLCounterSampleBuffer>) sample_buffer;
+    id<MTLDevice>              device  = cmd_buf.device;
+
+    [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        GGML_UNUSED(cb);
+        NSData * data = [buffer resolveCounterRange:NSMakeRange(0, 2*(NSUInteger) n_pairs)];
+        MTLTimestamp cpu = 0, gpu = 0;
+        [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+
+        pthread_mutex_lock(&g_prof_mtx);
+        if (g_prof_cpu0 == 0) {
+            g_prof_cpu0 = cpu;
+            g_prof_gpu0 = gpu;
+        }
+        g_prof_cpu1 = cpu;
+        g_prof_gpu1 = gpu;
+        g_prof_buffers++;
+        const MTLCounterResultTimestamp * ts = data ? (const MTLCounterResultTimestamp *) data.bytes : NULL;
+        for (int i = 0; ts && i < n_pairs; i++) {
+            const uint64_t s = ts[2*i].timestamp;
+            const uint64_t e = ts[2*i + 1].timestamp;
+            if (s == MTLCounterErrorValue || e == MTLCounterErrorValue || e < s) {
+                continue;
+            }
+            if (e > g_prof_last_counter) {
+                g_prof_last_counter = e;
+                g_prof_last_gpu     = gpu;
+            }
+            int j = 0;
+            while (j < g_prof_n && strcmp(g_prof[j].key, keys[i]) != 0) {
+                j++;
+            }
+            if (j == g_prof_n) {
+                if (g_prof_n == GGML_METAL_PROF_MAX_KEYS) {
+                    continue;
+                }
+                snprintf(g_prof[j].key, sizeof(g_prof[j].key), "%s", keys[i]);
+                g_prof[j].ticks = 0;
+                g_prof[j].count = 0;
+                g_prof_n++;
+            }
+            g_prof[j].ticks += e - s;
+            g_prof[j].count += 1;
+        }
+        pthread_mutex_unlock(&g_prof_mtx);
+
+        for (int i = 0; i < n_pairs; i++) {
+            free(keys[i]);
+        }
+        free(keys);
+        [buffer release];
+    }];
+}
+
+static int ggml_metal_prof_cmp(const void * a, const void * b) {
+    const struct ggml_metal_prof_entry * x = a;
+    const struct ggml_metal_prof_entry * y = b;
+    return x->ticks < y->ticks ? 1 : (x->ticks > y->ticks ? -1 : 0);
+}
+
+int ggml_backend_metal_profile_report(char * buf, size_t size, bool reset) {
+    pthread_mutex_lock(&g_prof_mtx);
+    // GPU timestamp ticks -> ns, from the (CPU, GPU) pairs sampled at the first and last completion
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    double ns_per_tick = 1.0;
+    if (g_prof_gpu1 > g_prof_gpu0 && g_prof_cpu1 > g_prof_cpu0) {
+        // ns per GPU-clock tick, then per counter tick (ratio between both readings of the same instant)
+        ns_per_tick = (double) (g_prof_cpu1 - g_prof_cpu0) / (double) (g_prof_gpu1 - g_prof_gpu0); // both in ns
+        if (g_prof_last_gpu > 0 && g_prof_last_counter > 0) {
+            ns_per_tick /= (double) g_prof_last_counter / (double) g_prof_last_gpu;
+        }
+    }
+    qsort(g_prof, g_prof_n, sizeof(g_prof[0]), ggml_metal_prof_cmp);
+    size_t off = 0;
+    if (buf && size > 0) {
+        buf[0] = 0;
+        for (int i = 0; i < g_prof_n && off + 1 < size; i++) {
+            const int w = snprintf(buf + off, size - off, "%.4f\t%lld\t%s\n",
+                    g_prof[i].ticks * ns_per_tick / 1e6, (long long) g_prof[i].count, g_prof[i].key);
+            if (w < 0) {
+                break;
+            }
+            off += (size_t) w;
+        }
+    }
+    const int n = g_prof_buffers;
+    if (reset) {
+        g_prof_n = 0;
+        g_prof_buffers = 0;
+        g_prof_cpu0 = g_prof_gpu0 = g_prof_cpu1 = g_prof_gpu1 = 0;
+        g_prof_last_counter = g_prof_last_gpu = 0;
+    }
+    pthread_mutex_unlock(&g_prof_mtx);
+    return n;
+}
+
+uint64_t ggml_metal_device_host_values_reserve(ggml_metal_device_t dev, uint64_t n) {
+    return atomic_fetch_add(&dev->host_value, n) + 1;
+}
+
+void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value, void (*fn)(void *), void * data, bool wait) {
+    GGML_ASSERT(dev->props.use_host_ops);
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    id<MTLSharedEvent>   event   = dev->host_event;
+
+    // read on every call so it can be switched between graphs (never while a graph is in flight)
+    const char * poll = getenv("GGML_METAL_HOST_OPS_POLL");
+    if (poll != NULL && atoi(poll) != 0) {
+        ggml_metal_host_worker_push(dev->host_worker, value, fn, data);
+    } else {
+        [event notifyListener:dev->host_listener atValue:value block:^(id<MTLSharedEvent> ev, uint64_t v) {
+            GGML_UNUSED(v);
+            fn(data);
+            // publish the CPU writes before the GPU resumes
+            atomic_thread_fence(memory_order_release);
+            ev.signaledValue = value + 1;
+        }];
+    }
+
+    [cmd_buf encodeSignalEvent:event value:value];
+    if (wait) {
+        [cmd_buf encodeWaitForEvent:event value:value + 1];
+    }
+}
+
+void ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, uint64_t hi, void (*free_fn)(void *)) {
+    struct ggml_metal_host_worker * w = dev->host_worker;
+    if (w == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&w->mtx);
+    for (int i = 0; i < w->n_calls; ) {
+        if (w->calls[i].value >= lo && w->calls[i].value < hi) {
+            free_fn(w->calls[i].data);
+            w->calls[i] = w->calls[--w->n_calls];
+        } else {
+            i++;
+        }
+    }
+    pthread_mutex_unlock(&w->mtx);
+}
+
+void ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value) {
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    [cmd_buf encodeWaitForEvent:dev->host_event value:value + 1];
 }
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
@@ -1720,6 +2109,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LEAKY_RELU:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM:
+            return dev->props.use_host_ops;
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_ARANGE:

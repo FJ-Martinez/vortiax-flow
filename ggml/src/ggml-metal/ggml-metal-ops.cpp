@@ -11,6 +11,7 @@
 #include "ggml-metal-tuning.h"
 
 #include <cassert>
+#include <string>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -43,6 +44,7 @@ struct ggml_metal_op {
         bool use_capture,
         int  debug_graph) {
         this->dev             = dev;
+        this->cmd_buf         = cmd_buf;
         this->lib             = ggml_metal_device_get_library(dev);
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
@@ -64,13 +66,55 @@ struct ggml_metal_op {
                 idxs.push_back(i);
             }
         }
+
+        // host op overlap (GGML_METAL_HOST_OPS_OVERLAP): the GPU signals the CPU at a host op and only
+        //   waits for it at the first later node that reads its output or touches its memory
+        const char * ovl = getenv("GGML_METAL_HOST_OPS_OVERLAP");
+        host_overlap = ovl == nullptr || atoi(ovl) != 0;
+        host_debug   = ovl != nullptr && atoi(ovl) > 1;
+        host_ranges  = host_overlap ? ggml_mem_ranges_init(0) : nullptr;
+
+        // per-op GPU timing, read for every graph so it can be switched on for a few tokens
+        const char * prof = getenv("GGML_METAL_PROFILE_OPS");
+        prof_on = prof != nullptr && atoi(prof) != 0 && !idxs.empty();
+    }
+
+    // a new encoder after a host op or a host wait
+    ggml_metal_encoder_t new_enc() {
+        return ggml_metal_encoder_init(cmd_buf, use_concurrency);
     }
 
     ~ggml_metal_op() {
         ggml_metal_encoder_end_encoding(this->enc);
         ggml_metal_encoder_free(this->enc);
         ggml_mem_ranges_free(this->mem_ranges);
+        if (host_pending) {
+            // the command buffer ends before anything depended on the op: wait for it here
+            ggml_metal_device_encode_host_wait(dev, cmd_buf, host_value);
+            host_pending = false;
+        }
+        if (host_ranges) {
+            ggml_mem_ranges_free(host_ranges);
+        }
+
+        // one completion per sample buffer, with the keys of its nodes
+        for (size_t b = 0; b < prof_sbs.size(); b++) {
+            const size_t first = b * prof_pairs_per_sb;
+            const int n = (int) std::min(prof_pairs_per_sb, prof_keys.size() - first);
+            char ** keys = (char **) malloc(sizeof(char *) * (n > 0 ? n : 1));
+            for (int i = 0; i < n; i++) {
+                keys[i] = strdup(prof_keys[first + i].c_str());
+            }
+            ggml_metal_profile_add_completion(cmd_buf, prof_sbs[b], n, keys);
+        }
     }
+
+    // per-op GPU timing (GGML_METAL_PROFILE_OPS): sample buffers (Metal caps one at 32 KB = 4096
+    //   samples) and the key of each timed node ("op | name without layer | src0 type")
+    static constexpr size_t prof_pairs_per_sb = 2048;
+    bool prof_on = false;
+    std::vector<void *> prof_sbs;
+    std::vector<std::string> prof_keys;
 
     int n_nodes() const {
         return idxs.size();
@@ -102,8 +146,25 @@ struct ggml_metal_op {
     }
 
     ggml_metal_device_t  dev;
+    ggml_metal_cmd_buf_t cmd_buf;
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
+
+    // first host-op event value of this graph (ggml_metal_device_host_values_reserve)
+    uint64_t host_base = 0;
+
+    // host op overlap - the signaled op not yet waited for (its event value and memory ranges)
+    bool              host_overlap = false;
+    bool              host_pending = false;
+    uint64_t          host_value   = 0;
+    int               host_nodes   = 0; // nodes encoded between the signal and the wait
+    bool              host_debug   = false;
+    ggml_mem_ranges_t host_ranges  = nullptr;
+
+    // graph index of the i-th non-empty node
+    int graph_idx(int i) const {
+        return idxs[i];
+    }
     ggml_mem_ranges_t    mem_ranges;
 
     // shared fusion debugging context
@@ -184,6 +245,53 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+static bool ggml_metal_op_is_host(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// host op overlap - make the GPU wait for the pending host op before a node that needs it: the node
+//   (or any node fused with it) reads the op's output, writes memory the op reads or writes, or is another
+//   host op. Every other node runs while the CPU works; the results are the same, only the timing moves.
+static void ggml_metal_op_host_flush(ggml_metal_op_t ctx, int idx) {
+    if (!ctx->host_pending) {
+        return;
+    }
+    const ggml_tensor * node = ctx->node(idx);
+    bool conflict = ggml_metal_op_is_host(node) || !ggml_mem_ranges_check(ctx->host_ranges, node);
+    if (!conflict && ctx->use_fusion()) {
+        int n_fuse = 1;
+        if (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse)) {
+            for (int i = idx + 1; i < idx + n_fuse && !conflict; i++) {
+                conflict = !ggml_mem_ranges_check(ctx->host_ranges, ctx->node(i));
+            }
+        }
+    }
+    if (!conflict) {
+        ctx->host_nodes++;
+        return;
+    }
+    if (ctx->host_debug) {
+        GGML_LOG_INFO("%s: host op overlapped %d nodes, waits before %s (%s)\n", __func__, ctx->host_nodes,
+                ggml_get_name(node), ggml_op_desc(node));
+    }
+    ggml_metal_encoder_end_encoding(ctx->enc);
+    ggml_metal_encoder_free(ctx->enc);
+    ggml_metal_device_encode_host_wait(ctx->dev, ctx->cmd_buf, ctx->host_value);
+    ctx->enc = ctx->new_enc();
+    if (ctx->mem_ranges) {
+        ggml_mem_ranges_reset(ctx->mem_ranges);
+    }
+    ctx->host_pending = false;
+}
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -218,6 +326,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 1;
     }
+
+    ggml_metal_op_host_flush(ctx, idx);
 
     int n_fuse = 1;
 
@@ -298,6 +408,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_ADD_ID:
             {
                 n_fuse = ggml_metal_op_add_id(ctx, idx);
+            } break;
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM:
+            {
+                n_fuse = ggml_metal_op_host(ctx, idx);
             } break;
         case GGML_OP_REPEAT:
             {
@@ -543,7 +660,154 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+void ggml_metal_op_set_host_base(ggml_metal_op_t ctx, uint64_t host_base) {
+    ctx->host_base = host_base;
+}
+
+// the call runs asynchronously, when the GPU reaches it - possibly after the caller already built the
+//   next graph in the same memory (llama_decode does not wait between ubatches/calls), so the node and
+//   its sources are copied at encode time. Only the metadata is copied: the data lives in device buffers
+//   whose contents belong to this graph until the GPU (and this call) have moved past it.
+struct ggml_metal_host_call {
+    ggml_tensor node;
+    ggml_tensor srcs[GGML_MAX_SRC];
+
+    explicit ggml_metal_host_call(const ggml_tensor * op) : node(*op) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (op->src[i]) {
+                srcs[i]     = *op->src[i];
+                node.src[i] = &srcs[i];
+            }
+        }
+    }
+};
+
+static void ggml_metal_host_call_run(void * data) {
+    ggml_metal_host_call * call = (ggml_metal_host_call *) data;
+    ggml_tensor * node = &call->node;
+
+    switch (node->op) {
+        case GGML_OP_MAP_CUSTOM1:
+            {
+                ggml_map_custom1_op_params p;
+                memcpy(&p, node->op_params, sizeof(p));
+                const int nth = p.n_tasks == GGML_N_TASKS_MAX ? 1 : std::max(p.n_tasks, 1);
+                for (int ith = 0; ith < nth; ith++) {
+                    p.fun(node, node->src[0], ith, nth, p.userdata);
+                }
+            } break;
+        case GGML_OP_MAP_CUSTOM2:
+            {
+                ggml_map_custom2_op_params p;
+                memcpy(&p, node->op_params, sizeof(p));
+                const int nth = p.n_tasks == GGML_N_TASKS_MAX ? 1 : std::max(p.n_tasks, 1);
+                for (int ith = 0; ith < nth; ith++) {
+                    p.fun(node, node->src[0], node->src[1], ith, nth, p.userdata);
+                }
+            } break;
+        case GGML_OP_MAP_CUSTOM3:
+            {
+                ggml_map_custom3_op_params p;
+                memcpy(&p, node->op_params, sizeof(p));
+                const int nth = p.n_tasks == GGML_N_TASKS_MAX ? 1 : std::max(p.n_tasks, 1);
+                for (int ith = 0; ith < nth; ith++) {
+                    p.fun(node, node->src[0], node->src[1], node->src[2], ith, nth, p.userdata);
+                }
+            } break;
+        case GGML_OP_CUSTOM:
+            {
+                ggml_custom_op_params p;
+                memcpy(&p, node->op_params, sizeof(p));
+                const int nth = p.n_tasks == GGML_N_TASKS_MAX ? 1 : std::max(p.n_tasks, 1);
+                for (int ith = 0; ith < nth; ith++) {
+                    p.fun(node, ith, nth, p.userdata);
+                }
+            } break;
+        default:
+            GGML_ABORT("unexpected host op %s", ggml_op_name(node->op));
+    }
+
+    delete call;
+}
+
+void ggml_metal_host_call_free(void * data) {
+    delete (ggml_metal_host_call *) data;
+}
+
+static bool ggml_metal_host_visible(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return true;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf != nullptr && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context);
+}
+
+// a custom op run by the CPU inline in the command stream: end the current encoder, let the GPU signal
+// that it reached this node, run the op on a listener thread once every previous node completed, and
+// resume the GPU when it is done - no graph split, no command buffer round trip
+int ggml_metal_op_host(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    GGML_ASSERT(ggml_metal_host_visible(op) && "host op needs a shared (host-visible) Metal buffer");
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        GGML_ASSERT(ggml_metal_host_visible(op->src[i]) && "host op needs shared (host-visible) Metal buffers");
+    }
+
+    ggml_metal_encoder_end_encoding(ctx->enc);
+    ggml_metal_encoder_free(ctx->enc);
+
+    const uint64_t value = ctx->host_base + 2*(uint64_t) ctx->graph_idx(idx);
+    ggml_metal_device_encode_host_call(ctx->dev, ctx->cmd_buf, value, ggml_metal_host_call_run, new ggml_metal_host_call(op),
+            /*wait =*/ !ctx->host_overlap);
+    if (ctx->host_overlap) {
+        ctx->host_pending = true;
+        ctx->host_value   = value;
+        ctx->host_nodes   = 0;
+        ggml_mem_ranges_reset(ctx->host_ranges);
+        ggml_mem_ranges_add(ctx->host_ranges, op);
+    }
+
+    ctx->enc = ctx->new_enc();
+    if (ctx->mem_ranges) {
+        ggml_mem_ranges_reset(ctx->mem_ranges);
+    }
+
+    return 1;
+}
+
+static std::string ggml_metal_prof_key(const ggml_tensor * t) {
+    std::string name = ggml_get_name(t);
+    // "ffn_moe_down-12" -> "ffn_moe_down", "node_634" -> "node"
+    size_t cut = name.find_last_of("-_");
+    if (cut != std::string::npos && cut + 1 < name.size() &&
+            name.find_first_not_of("0123456789", cut + 1) == std::string::npos) {
+        name = name.substr(0, cut);
+    }
+    const char * type = t->src[0] ? ggml_type_name(t->src[0]->type) : "-";
+    return std::string(ggml_op_desc(t)) + " | " + name + " | " + type;
+}
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+    if (ctx->prof_on && ctx->prof_keys.size() % ggml_metal_op::prof_pairs_per_sb == 0) {
+        void * sb = ggml_metal_profile_sample_buffer_new(ctx->dev, 2*(int) ggml_metal_op::prof_pairs_per_sb);
+        if (sb) {
+            ctx->prof_sbs.push_back(sb);
+        } else {
+            ctx->prof_on = false;
+        }
+    }
+    if (ctx->prof_on) {
+        // every node in its own encoder, with GPU timestamps at its start and end
+        const int k = (int) (ctx->prof_keys.size() % ggml_metal_op::prof_pairs_per_sb);
+        ggml_metal_encoder_end_encoding(ctx->enc);
+        ggml_metal_encoder_free(ctx->enc);
+        ctx->enc = ggml_metal_encoder_init_timed(ctx->cmd_buf, ctx->use_concurrency, ctx->prof_sbs.back(), 2*k);
+        if (ctx->mem_ranges) {
+            ggml_mem_ranges_reset(ctx->mem_ranges);
+        }
+        ctx->prof_keys.push_back(ggml_metal_prof_key(ctx->node(idx)));
+    }
+
     if (ctx->use_capture) {
         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
     }
@@ -818,7 +1082,146 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// fused UNARY + MUL (n = 2) or ADD + UNARY + MUL (n = 3), validated by the fusion table: one kernel writes the MUL
+static int ggml_metal_op_fused_unary_mul(ggml_metal_op_t ctx, int idx, int n) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * add = n == 3 ? ctx->node(idx) : nullptr;
+    const ggml_tensor * un  = ctx->node(idx + n - 2);
+    ggml_tensor *       mul = ctx->node(idx + n - 1);
+    const ggml_tensor * x   = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    const ggml_tensor * g   = add ? add->src[0] : un->src[0];
+    const ggml_tensor * b   = add ? add->src[1] : g;
+
+    for (int i = 1; i < n; ++i) {
+        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+            ggml_metal_op_concurrency_reset(ctx);
+            break;
+        }
+    }
+
+    int32_t op = OP_UNARY_NUM_SIGMOID;
+    switch (ggml_get_unary_op(un)) {
+        case GGML_UNARY_OP_SILU:     op = OP_UNARY_NUM_SILU;     break;
+        case GGML_UNARY_OP_SOFTPLUS: op = OP_UNARY_NUM_SOFTPLUS; break;
+        default: break;
+    }
+
+    ggml_metal_kargs_fused_unary_mul args = {
+        (int32_t) mul->ne[0], (int32_t) mul->ne[1], (int32_t) mul->ne[2], (int32_t) mul->ne[3],
+        mul->nb[1], mul->nb[2], mul->nb[3],
+        (int32_t) x->ne[0], (int32_t) x->ne[1], (int32_t) x->ne[2], (int32_t) x->ne[3],
+        x->nb[0], x->nb[1], x->nb[2], x->nb[3],
+        (int32_t) g->ne[0], (int32_t) g->ne[1], (int32_t) g->ne[2], (int32_t) g->ne[3],
+        g->nb[0], g->nb[1], g->nb[2], g->nb[3],
+        (int32_t) b->ne[0], (int32_t) b->ne[1], (int32_t) b->ne[2], (int32_t) b->ne[3],
+        b->nb[0], b->nb[1], b->nb[2], b->nb[3],
+        op,
+        add ? 1 : 0,
+        0u,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_fused_unary_mul(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),   3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul), 4);
+
+    int nth = 32;
+    while (nth < args.ne0 && nth < 256) {
+        nth *= 2;
+    }
+    ggml_metal_encoder_dispatch_threadgroups(enc, args.ne1, args.ne2, args.ne3, nth, 1, 1);
+
+    return n;
+}
+
+// fused ADD (n - 2 of them) + RMS_NORM + MUL, validated by the fusion table. The thread count is the one the plain
+//   RMS_NORM + MUL kernel would get, so the reduction order (and the result) is the same
+static int ggml_metal_op_fused_add_norm(ggml_metal_op_t ctx, int idx, int n) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int na = n - 2;
+    const ggml_tensor * add0 = ctx->node(idx);
+    ggml_tensor *       last = ctx->node(idx + na - 1);
+    ggml_tensor *       norm = ctx->node(idx + n - 2);
+    ggml_tensor *       mul  = ctx->node(idx + n - 1);
+    const ggml_tensor * c    = na == 2 ? (last->src[0] == add0 ? last->src[1] : last->src[0]) : add0->src[1];
+    const ggml_tensor * w    = mul->src[1];
+
+    for (int i = 1; i < n; ++i) {
+        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+            ggml_metal_op_concurrency_reset(ctx);
+            break;
+        }
+    }
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    const int32_t ne00 = (int32_t) norm->ne[0];
+    ggml_metal_kargs_norm args = {
+        /*.ne00   =*/ ne00,
+        /*.ne00_t =*/ ne00/4,
+        /*.nb1    =*/ mul->nb[1],
+        /*.nb2    =*/ mul->nb[2],
+        /*.nb3    =*/ mul->nb[3],
+        /*.eps    =*/ eps,
+        /*.nef1   =*/ { (int32_t) last->ne[1], (int32_t) w->ne[1], 1 },
+        /*.nef2   =*/ { (int32_t) last->ne[2], (int32_t) w->ne[2], 1 },
+        /*.nef3   =*/ { (int32_t) last->ne[3], (int32_t) w->ne[3], 1 },
+        /*.nbf1   =*/ { last->nb[1], w->nb[1], 0 },
+        /*.nbf2   =*/ { last->nb[2], w->nb[2], 0 },
+        /*.nbf3   =*/ { last->nb[3], w->nb[3], 0 },
+        /*.scale  =*/ 1.0f,
+    };
+    ggml_metal_kargs_fused_add_norm zargs = { 0u };
+
+    // thread count of the plain RMS_NORM + MUL pipeline (same reduction tree)
+    auto plain = ggml_metal_library_get_pipeline_norm(lib, norm, 2);
+    int nth = 32;
+    while (nth < args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(plain)) {
+        nth *= 2;
+    }
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(plain));
+    nth = std::min(nth, (args.ne00_t + 31)/32*32);
+
+    auto pipeline = ggml_metal_library_get_pipeline_fused_add_norm(lib, na);
+    GGML_ASSERT(nth <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add0->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add0->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),            3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),            4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(last),         5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),          6);
+    ggml_metal_encoder_set_bytes   (enc, &zargs, sizeof(zargs), 7);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, norm->ne[1], norm->ne[2], norm->ne[3], nth, 1, 1);
+
+    return n;
+}
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_UNARY_MUL) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_fused_unary_mul(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_SIGMOID) {
+            return ggml_metal_op_fused_topk_sigmoid(ctx, idx);
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -4360,6 +4763,18 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
         }
+
+        // ADD (x1-2) + RMS_NORM + MUL
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_NORM) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_fused_add_norm(ctx, idx, n_fuse);
+        }
+
+        // ADD + UNARY + MUL
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_UNARY_MUL) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_fused_unary_mul(ctx, idx, n_fuse);
+        }
     }
 
     ggml_tensor * op = ctx->node(idx);
@@ -6071,6 +6486,57 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: SOFT_MAX + ARGSORT + GET_ROWS\n", __func__);
     }
+
+    return n_fuse;
+}
+
+// fused sigmoid + bias top-k routing (GGML_METAL_FUSION_TOPK_SIGMOID): non-empty nodes UNARY, ADD, ARGSORT,
+//   GET_ROWS, SUM_ROWS, CLAMP, DIV; writes the selected ids (into the ARGSORT buffer, like the view reads them) and the
+//   normalized weights
+int ggml_metal_op_fused_topk_sigmoid(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_TOPK_SIGMOID) {
+        return 1;
+    }
+
+    ggml_tensor * sig      = ctx->node(idx);
+    ggml_tensor * logits   = sig->src[0];
+    ggml_tensor * biased   = ctx->node(idx + 1);
+    ggml_tensor * bias     = biased->src[0] == sig ? biased->src[1] : biased->src[0];
+    ggml_tensor * get_rows = ctx->node(idx + 3);
+    ggml_tensor * ids      = get_rows->src[1];
+    ggml_tensor * clamp    = ctx->node(idx + 5);
+    ggml_tensor * div      = ctx->node(idx + n_fuse - 1);
+
+    const int64_t n_expert      = logits->ne[0];
+    const int64_t n_tokens      = logits->ne[1];
+    const int64_t n_expert_used = ids->ne[0];
+
+    ggml_metal_kargs_fused_topk_sigmoid args = {
+        /*.ne01      =*/ (int32_t) n_tokens,
+        /*.nb01      =*/ logits->nb[1],
+        /*.nb1_ids   =*/ ids->nb[1],
+        /*.clamp_min =*/ ggml_get_op_params_f32(clamp, 0),
+        /*.clamp_max =*/ ggml_get_op_params_f32(clamp, 1),
+        /*.zero      =*/ 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_fused_topk_sigmoid(lib, (int32_t) n_expert, (int32_t) n_expert_used);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(logits), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(div),    3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),    4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+
+    ctx->count_fusions(fusion);
 
     return n_fuse;
 }

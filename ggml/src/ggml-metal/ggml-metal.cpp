@@ -358,6 +358,14 @@ static bool ggml_backend_metal_buffer_type_shared_is_host(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+bool ggml_backend_buffer_is_metal_shared(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || buffer->buft == nullptr ||
+            buffer->buft->iface.is_host != ggml_backend_metal_buffer_type_shared_is_host) {
+        return false;
+    }
+    return ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
+}
+
 static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_shared(int device) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);

@@ -214,6 +214,11 @@ constant short FC_mul_mv_ne12  [[function_constant(FC_MUL_MV + 2)]];
 constant short FC_mul_mv_r2    [[function_constant(FC_MUL_MV + 3)]];
 constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
 constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
+// iq3_xxs mat-vec with balanced lanes for rows of 32*k + 16 blocks (GGML_METAL_IQ3XXS_BALANCED): the last 16 blocks of
+//   each row go to all 32 lanes instead of half of them. Every row is still summed in the same order, so the result is
+//   the same as the original kernel
+constant bool  FC_mul_mv_iq3_bal_raw [[function_constant(FC_MUL_MV + 6)]];
+constant bool  FC_mul_mv_iq3_bal = is_function_constant_defined(FC_mul_mv_iq3_bal_raw) ? FC_mul_mv_iq3_bal_raw : false;
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(
@@ -2250,6 +2255,135 @@ void kernel_mul_mv_iq3_xxs_f32_impl(
     }
 }
 
+// one block of 32 values of an iq3_xxs row against yl: (scale, sum), as in kernel_mul_mv_iq3_xxs_f32_impl
+inline float2 iq3_xxs_block_bal(device const block_iq3_xxs * xr, int ib, thread const float * yl, threadgroup char * shmem) {
+    threadgroup const uint32_t * svalues = (threadgroup const uint32_t *) shmem;
+    threadgroup const uint8_t  * ssigns  = (threadgroup const uint8_t  *)(shmem + 1024);
+
+    device const uint8_t  * q3  = xr->qs + 8 * ib;
+    device const uint16_t * gas = (device const uint16_t *)(xr->qs + QK_K/4) + 2 * ib;
+    const float db = xr->d;
+    const uint32_t aux32 = gas[0] | (gas[1] << 16);
+    const float d = db * (0.5f + (aux32 >> 28));
+
+    float2 sum = {0};
+    for (short l = 0; l < 4; ++l) {
+        const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + q3[2*l+0]);
+        const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + q3[2*l+1]);
+        const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
+        for (short j = 0; j < 4; ++j) {
+            sum[0] += yl[8*l + j + 0] * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
+            sum[1] += yl[8*l + j + 4] * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
+        }
+    }
+    return float2(d, sum[0] + sum[1]);
+}
+
+inline float2 iq3_xxs_block_row_bal(device const char * x, int row, uint64_t nb01, int ib32, thread const float * yl, threadgroup char * shmem) {
+    device const block_iq3_xxs * xr = (device const block_iq3_xxs *)(x + row*nb01) + ib32 / (QK_K / 32);
+    return iq3_xxs_block_bal(xr, ib32 % (QK_K / 32), yl, shmem);
+}
+
+template<int nr0, typename args_t>
+void kernel_mul_mv_iq3_xxs_f32_bal(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    const int nb = args.ne00/QK_K;
+
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const int nb32 = nb * (QK_K / 32);
+
+    // rows of 32*k + 16 blocks: the last 16 blocks go to all the lanes
+    const bool bal   = (nb32 % 32) == 16 && (nr0 % 2) == 0;
+    const int  nfull = bal ? 32*(nb32/32) : nb32;
+
+    const short ix = tiisg;
+
+    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const char  * x = src0 + offset0;
+    device const float * y = (device const float *) (src1 + offset1);
+
+    float yl[32];
+    float sumf[nr0]={0.f};
+
+    // tables: byte grid (1024 bytes, whole words as in the original kernel), then the 128 sign bytes
+    {
+        threadgroup uint32_t * sv = (threadgroup uint32_t *) shmem;
+        constant    uint32_t * gw = (constant uint32_t *) iq3xxs_grid;
+        const ushort tid = 32*sgitg + tiisg;
+        const ushort nth = 32*NSG;
+        for (int i = tid; i < 256; i += nth) sv[i] = gw[i];
+        threadgroup uint8_t * ss = (threadgroup uint8_t *)(shmem + 1024);
+        for (int i = tid; i < 128; i += nth) ss[i] = ksigns_iq2xs[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const float * y4 = y + 32 * ix;
+
+    for (int ib32 = ix; ib32 < nfull; ib32 += 32) {
+        for (short i = 0; i < 32; ++i) {
+            yl[i] = y4[i];
+        }
+
+        for (short row = 0; row < nr0; row++) {
+            const float2 ds = iq3_xxs_block_row_bal(x, row, args.nb01, ib32, yl, shmem);
+            sumf[row] += ds[0] * ds[1];
+        }
+
+        y4 += 32 * 32;
+    }
+
+    if (bal) {
+        // block nfull + (lane % 16) of rows [0, nr0/2) (lanes 0-15) or [nr0/2, nr0) (lanes 16-31)
+        const int   ib32 = nfull + (tiisg & 15);
+        const short rh   = tiisg < 16 ? 0 : nr0/2;
+
+        device const float * yt = y + 32 * ib32;
+        for (short i = 0; i < 32; ++i) {
+            yl[i] = yt[i];
+        }
+
+        float2 ds[nr0/2];
+        for (short k = 0; k < nr0/2; ++k) {
+            ds[k] = iq3_xxs_block_row_bal(x, rh + k, args.nb01, ib32, yl, shmem);
+        }
+        for (short k = 0; k < nr0/2; ++k) {
+            const float2 dr = simd_shuffle_down(ds[k], 16);
+            if (tiisg < 16) {
+                sumf[k]         += ds[k][0] * ds[k][1];
+                sumf[nr0/2 + k] += dr[0]    * dr[1];
+            }
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+        float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = sum_all * 0.5f;
+        }
+    }
+}
+
 template<typename args_t>
 void kernel_mul_mv_iq3_xxs_f32_disp(
         args_t args,
@@ -2262,6 +2396,8 @@ void kernel_mul_mv_iq3_xxs_f32_disp(
         ushort sgitg) {
     if (FC_mul_mv_split) {
         kernel_mul_mv_iq3_xxs_f32_impl<N_R0_IQ3_XXS_SPLIT, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else if (FC_mul_mv_iq3_bal) {
+        kernel_mul_mv_iq3_xxs_f32_bal<N_R0_IQ3_XXS, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
     } else {
         kernel_mul_mv_iq3_xxs_f32_impl<N_R0_IQ3_XXS, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
     }

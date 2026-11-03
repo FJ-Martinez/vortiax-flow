@@ -53,9 +53,30 @@ struct ggml_metal {
 
     // command buffer state
     int n_cb;           // number of extra threads used to submit the command buffers
+
+    uint64_t host_base; // first host-op event value of the graph being encoded
     int n_nodes_0;      // number of nodes submitted by the main thread
     int n_nodes_1;      // remaining number of nodes submitted by the n_cb threads
     int n_nodes_per_cb;
+
+    // GGML_METAL_PREENCODE: the next graph encoded ahead, while the GPU runs the current one, into
+    //   command buffers that are not committed (see ggml_metal_graph_preencode)
+    uint64_t graph_gen;          // bumped whenever the backend scheduler hands over a newly built graph
+    bool     enc_hold;           // encode_async: encode into pre_bufs and do not commit
+    bool     pre_running;        // the background encode has not been waited for yet
+    bool     pre_pending;        // pre_bufs hold an encoded, uncommitted graph
+    dispatch_semaphore_t pre_sem;
+    dispatch_queue_t     pre_queue;
+    struct ggml_cgraph * pre_gf;
+    uint64_t pre_gen;
+    uint64_t pre_sig;
+    int      pre_n_nodes;
+    int      pre_n_cb;
+    uint64_t pre_host_base;
+    id<MTLCommandBuffer> pre_bufs[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    struct ggml_cgraph * last_gf; // graph of the previous graph_compute, to encode ahead only repeated graphs
+    uint64_t last_gen;
+    int      last_n_nodes;
 
     struct ggml_cgraph * gf;
 
@@ -186,14 +207,26 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->cmd_buf_last = nil;
 
+        res->pre_sem   = dispatch_semaphore_create(0);
+        res->pre_queue = dispatch_queue_create("ggml-metal-preencode", DISPATCH_QUEUE_SERIAL);
+
         res->pipelines_ext = ggml_metal_pipelines_init();
 
         return res;
     }
 }
 
+static void ggml_metal_preencode_drop(ggml_metal_t ctx);
+static int64_t g_pre_kicks, g_pre_hits, g_pre_drops;
+
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    ggml_metal_preencode_drop(ctx);
+    if (getenv("GGML_METAL_PREENCODE")) {
+        fprintf(stderr, "ggml_metal_preencode: %lld started, %lld committed, %lld dropped\n",
+                (long long) g_pre_kicks, (long long) g_pre_hits, (long long) g_pre_drops);
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -252,6 +285,13 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    // the graph encoded ahead reads the graph's nodes: llama may rebuild the graph in the same memory once
+    //   synchronized, so the background encode must be over by then
+    if (ctx->pre_running) {
+        dispatch_semaphore_wait(ctx->pre_sem, DISPATCH_TIME_FOREVER);
+        ctx->pre_running = false;
+    }
+
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
@@ -471,6 +511,187 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// how the graph is cut into command buffers (the usual path and the graph encoded ahead cut it the same way)
+static void ggml_metal_graph_plan(ggml_metal_t ctx, struct ggml_cgraph * gf, int n_main) {
+    if (ctx->n_cb == 0) {
+        // single-threaded encoding: the whole graph is encoded by one command buffer
+        ctx->n_nodes_0      = gf->n_nodes;
+        ctx->n_nodes_1      = 0;
+        ctx->n_nodes_per_cb = 0;
+    } else {
+        ctx->n_nodes_0      = MIN(n_main, gf->n_nodes);
+        // the split between the first command buffer and the rest must not separate nodes that
+        //   would fuse (RMS_NORM + MUL, ADD chains...): split, they run unfused and round differently, so the text
+        //   changed with anything that moved the split point (graph optimizer, prediction rows, expert cache size).
+        //   With host ops (expert streaming) the split goes right after the first one at or past n_main: a host op
+        //   never fuses with its neighbours. Graphs without host ops keep the usual split
+        for (int b = ctx->n_nodes_0; b < gf->n_nodes; ++b) {
+            const enum ggml_op op = gf->nodes[b - 1]->op;
+            if (op == GGML_OP_CUSTOM || op == GGML_OP_MAP_CUSTOM1 || op == GGML_OP_MAP_CUSTOM2 || op == GGML_OP_MAP_CUSTOM3) {
+                ctx->n_nodes_0 = b;
+                break;
+            }
+        }
+        ctx->n_nodes_1      = gf->n_nodes - ctx->n_nodes_0;
+
+        ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
+    }
+}
+
+// encoding the next graph ahead (GGML_METAL_PREENCODE=1). During generation every token runs the same
+//   graph (llama.cpp reuses it): only the inputs change (token, position, mask, KV slot), and those are data the kernels
+//   read when they run, not part of the commands. So once a graph is committed, the same graph is encoded again on a
+//   background queue while the GPU runs it, into command buffers that are not committed. When llama.cpp computes the
+//   next token (inputs already written) and it is the same graph, they are committed as they are and the GPU starts
+//   without waiting for the CPU to encode: same kernels, same order, same arguments. If the graph was rebuilt
+//   (graph_gen, bumped by graph_optimize) or anything else is computed, they are dropped without ever running - nothing
+//   reaches the GPU, which matters for in-place recurrent state - and their host calls are withdrawn from the worker.
+//   GGML_METAL_PREENCODE=2 also checks a hash of every node before committing (testing). Needs GGML_METAL_HOST_OPS_POLL
+//   (the listener's host calls cannot be withdrawn)
+static int64_t     g_pre_kicks = 0, g_pre_hits = 0, g_pre_drops = 0;
+static ggml_metal_t g_pre_ctx  = NULL;
+
+static uint64_t ggml_metal_graph_sig(const struct ggml_cgraph * gf) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t) gf->n_nodes;
+#define ZMIX(x) h = (h ^ (uint64_t) (x)) * 1099511628211ull
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        ZMIX((uintptr_t) t); ZMIX(t->op); ZMIX((uintptr_t) t->data);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) { ZMIX(t->ne[d]); ZMIX(t->nb[d]); }
+        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) { ZMIX((uint32_t) t->op_params[k]); }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const struct ggml_tensor * src = t->src[k];
+            ZMIX((uintptr_t) src);
+            if (src) { ZMIX((uintptr_t) src->data); for (int d = 0; d < GGML_MAX_DIMS; ++d) { ZMIX(src->ne[d]); ZMIX(src->nb[d]); } }
+        }
+    }
+#undef ZMIX
+    return h;
+}
+
+static void ggml_metal_preencode_drop(ggml_metal_t ctx) {
+    if (ctx->pre_running) {
+        dispatch_semaphore_wait(ctx->pre_sem, DISPATCH_TIME_FOREVER);
+        ctx->pre_running = false;
+    }
+    if (!ctx->pre_pending) {
+        return;
+    }
+    ctx->pre_pending = false;
+    ggml_metal_device_host_calls_discard(ctx->dev, ctx->pre_host_base, ctx->pre_host_base + 2*(uint64_t) ctx->pre_n_nodes + 2,
+            ggml_metal_host_call_free);
+    for (int i = 0; i <= ctx->pre_n_cb; ++i) {
+        if (ctx->pre_bufs[i]) {
+            [ctx->pre_bufs[i] release];
+            ctx->pre_bufs[i] = nil;
+        }
+    }
+    g_pre_drops++;
+}
+
+// after committing gf: encode it again ahead if it is a repeated graph (the second token of a generation on)
+static void ggml_metal_preencode_maybe(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    const bool repeated = gf == ctx->last_gf && ctx->graph_gen == ctx->last_gen && gf->n_nodes == ctx->last_n_nodes;
+    ctx->last_gf      = gf;
+    ctx->last_gen     = ctx->graph_gen;
+    ctx->last_n_nodes = gf->n_nodes;
+
+    const char * pe   = getenv("GGML_METAL_PREENCODE");
+    const char * poll = getenv("GGML_METAL_HOST_OPS_POLL");
+    if (!pe || atoi(pe) == 0 || !repeated || ctx->capture_compute >= 0 || ctx->n_cb > 2 ||
+        (ggml_metal_device_get_props(ctx->dev)->use_host_ops && !(poll && atoi(poll) != 0))) {
+        return;
+    }
+    const bool verify = atoi(pe) >= 2;
+    const int  n_cb   = ctx->n_cb;
+
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    for (int i = 0; i <= n_cb; ++i) {
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+        ctx->pre_bufs[i] = cmd_buf;
+    }
+    const int n_main = MAX(64, 0.1*gf->n_nodes);
+    ctx->pre_gf      = gf;
+    ctx->pre_gen     = ctx->graph_gen;
+    ctx->pre_n_nodes = gf->n_nodes;
+    ctx->pre_n_cb    = n_cb;
+    ctx->pre_running = true;
+    ctx->pre_pending = true;
+    g_pre_ctx = ctx;
+    g_pre_kicks++;
+
+    dispatch_async(ctx->pre_queue, ^{
+        @autoreleasepool {
+            ctx->gf            = gf;
+            ctx->host_base     = ggml_metal_device_host_values_reserve(ctx->dev, 2*(uint64_t) gf->n_nodes + 2);
+            ctx->pre_host_base = ctx->host_base;
+            ggml_metal_graph_plan(ctx, gf, n_main);
+            ctx->enc_hold = true;
+            ctx->encode_async(n_cb);
+            if (n_cb > 0) {
+                dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+            }
+            ctx->enc_hold = false;
+            if (verify) {
+                ctx->pre_sig = ggml_metal_graph_sig(gf);
+            }
+        }
+        dispatch_semaphore_signal(ctx->pre_sem);
+    });
+}
+
+// the graph about to be computed: commit the copy encoded ahead if it is the same graph (true), drop it otherwise
+static bool ggml_metal_preencode_take(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    if (ctx->pre_running) {
+        dispatch_semaphore_wait(ctx->pre_sem, DISPATCH_TIME_FOREVER);
+        ctx->pre_running = false;
+    }
+    if (!ctx->pre_pending) {
+        return false;
+    }
+    bool ok = gf == ctx->pre_gf && ctx->graph_gen == ctx->pre_gen && gf->n_nodes == ctx->pre_n_nodes &&
+              ctx->n_cb == ctx->pre_n_cb && ctx->capture_compute < 0;
+    const char * pe = getenv("GGML_METAL_PREENCODE");
+    if (ok && pe && atoi(pe) >= 2 && ggml_metal_graph_sig(gf) != ctx->pre_sig) {
+        GGML_LOG_WARN("%s: graph encoded ahead does not match the graph to compute: dropped\n", __func__);
+        ok = false;
+    }
+    if (!ok) {
+        ggml_metal_preencode_drop(ctx);
+        return false;
+    }
+    ctx->pre_pending = false;
+    ggml_metal_device_rsets_keep_alive(ctx->dev);
+    // same order as the usual path: the main thread's buffer first
+    const int n_cb = ctx->n_cb;
+    for (int k = 0; k <= n_cb; ++k) {
+        const int i = k == 0 ? n_cb : k - 1;
+        if (ctx->cmd_bufs[i].obj) {
+            [ctx->cmd_bufs[i].obj release];
+        }
+        ctx->cmd_bufs[i].obj = ctx->pre_bufs[i];
+        ctx->pre_bufs[i] = nil;
+        [ctx->cmd_bufs[i].obj commit];
+        ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
+    }
+    g_pre_hits++;
+    return true;
+}
+
+void ggml_backend_metal_preencode_report(int64_t out[3], bool reset) {
+    out[0] = g_pre_kicks; out[1] = g_pre_hits; out[2] = g_pre_drops;
+    if (reset) {
+        g_pre_kicks = g_pre_hits = g_pre_drops = 0;
+    }
+}
+
+void ggml_backend_metal_preencode_drop_all(void) {
+    if (g_pre_ctx) {
+        ggml_metal_preencode_drop(g_pre_ctx);
+    }
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -478,6 +699,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     }
 
     if (gf->n_nodes == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // the graph encoded ahead, if it is this one
+    if (ggml_metal_preencode_take(ctx, gf)) {
+        ggml_metal_preencode_maybe(ctx, gf);
         return GGML_STATUS_SUCCESS;
     }
 
@@ -500,17 +727,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
-        if (ctx->n_cb == 0) {
-            // single-threaded encoding: the whole graph is encoded by one command buffer
-            ctx->n_nodes_0      = gf->n_nodes;
-            ctx->n_nodes_1      = 0;
-            ctx->n_nodes_per_cb = 0;
-        } else {
-            ctx->n_nodes_0      = MIN(n_main, gf->n_nodes);
-            ctx->n_nodes_1      = gf->n_nodes - ctx->n_nodes_0;
+        // two host-op event values per node (only host ops use theirs)
+        ctx->host_base = ggml_metal_device_host_values_reserve(ctx->dev, 2*(uint64_t) gf->n_nodes + 2);
 
-            ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
-        }
+        ggml_metal_graph_plan(ctx, gf, n_main);
 
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
@@ -672,11 +892,16 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
     }
 
+    ggml_metal_preencode_maybe(ctx, gf);
+
     return GGML_STATUS_SUCCESS;
 }
 
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
+
+    // called by the scheduler for every newly built split graph: a graph encoded ahead is stale from now on
+    ctx->graph_gen++;
 
     if (ctx->use_graph_optimize) {
         ggml_graph_optimize(gf);
@@ -757,7 +982,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end   = n_nodes_0 + (MIN((cb_idx == n_cb_l - 1) ? n_nodes_1 : (cb_idx + 1) * n_nodes_per_cb, n_nodes_1));
         }
 
-        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+        id<MTLCommandBuffer> cmd_buf = ctx->enc_hold ? ctx->pre_bufs[cb_idx] : ctx->cmd_bufs[cb_idx].obj;
 
         ggml_metal_op_t ctx_op = ggml_metal_op_init(
             ctx->dev,
@@ -770,6 +995,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
+        ggml_metal_op_set_host_base(ctx_op, ctx->host_base);
+
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
             if (res == 0) {
@@ -781,7 +1008,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         ggml_metal_op_free(ctx_op);
 
-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
+        if (!ctx->enc_hold && (cb_idx < 2 || ctx->abort_callback == NULL)) {
             [cmd_buf commit];
         }
     });
