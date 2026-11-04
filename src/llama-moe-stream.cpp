@@ -18,6 +18,7 @@
 #else
 #include <fcntl.h>
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #endif
@@ -1126,6 +1127,24 @@ bool llama_moe_stream::read_disk_rows(const int32_t * rows, size_t n, uint8_t * 
     };
 
     bool ok = true;
+#ifdef __APPLE__
+    // all rows at once on GCD's pool: a decode step reads 16 rows scattered over tens of GB, and one after another each
+    //   waits a full disk round trip (~0.2 ms on the M1 Pro); the prefill reads its thousands of rows in chunks of 64
+    const size_t chunk    = n <= 64 ? 1 : 64;
+    const size_t n_chunks = (n + chunk - 1)/chunk;
+    if (n_chunks <= 1) {
+        ok = read_range(0, n);
+    } else {
+        std::atomic<bool> all_ok{true};
+        std::atomic<bool> * all_ok_p = &all_ok;   // blocks copy what they capture
+        dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+            if (!read_range(c*chunk, std::min(n, (c + 1)*chunk))) {
+                all_ok_p->store(false);
+            }
+        });
+        ok = all_ok.load();
+    }
+#else
     const size_t per_thread = 64;
     const size_t n_threads  = std::min<size_t>(8, (n + per_thread - 1)/per_thread);
     if (n_threads <= 1) {
@@ -1145,6 +1164,7 @@ bool llama_moe_stream::read_disk_rows(const int32_t * rows, size_t n, uint8_t * 
             ok = ok && r;
         }
     }
+#endif
 
     disk_rows_stats.n_calls++;
     disk_rows_stats.n_rows += (int64_t) n;
