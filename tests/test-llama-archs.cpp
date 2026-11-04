@@ -237,6 +237,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
+    // VX_TEST_N_LAYER / VX_TEST_N_EXPERT / VX_TEST_N_EXPERT_USED: bigger fixtures for the expert streaming tests
+    if (const char * e = getenv("VX_TEST_N_LAYER")) { n_layer = (uint32_t) atoi(e); }
     if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_MAION_CODER) {
@@ -669,8 +671,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       n_ff);
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         // with more experts than a ubatch uses, the copy of the used experts in host memory skips some of them
-        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
-        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(2));
+        const char * vx_ne = getenv("VX_TEST_N_EXPERT");
+        const char * vx_nu = getenv("VX_TEST_N_EXPERT_USED");
+        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(vx_ne ? atoi(vx_ne) : host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(vx_nu ? atoi(vx_nu) : 2));
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
 
         uint32_t gating_func = 2;
