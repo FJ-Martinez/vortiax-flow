@@ -12773,6 +12773,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // MoE expert mat-vec at Qwen3.8 Flash Next shapes (512 experts, 10 used, 1 token): down 640 -> 2560, gate_up 2560 -> 1280
+    for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 1280, 1, 2560));
+    }
+    // dense mat-vec at Qwen3.8 shapes: z gate 2560 -> 6144 (q3_K), hyper-connection gate 320 -> 10240 (q8_0)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q3_K, GGML_TYPE_F32, 6144, 1, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, 1, 320, {1, 1}, {1, 1}));
+
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));
     }
