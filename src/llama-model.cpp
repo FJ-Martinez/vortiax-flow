@@ -3090,6 +3090,46 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     LLAMA_LOG_INFO("%s: MoE fused prediction covers every layer: separate two/three-ahead copies freed (%.1f MiB)\n",
                             __func__, freed / 1048576.0);
                 }
+                // the one-ahead copy is now read only by the prefill (multi-token batches): LLAMA_MOE_PRED_TYPE_N1_PREFILL
+                //   requantizes it to a smaller type. Done after fusing: the fused rows are built from this copy
+                const ggml_type tp = llama_moe_pred_type("N1_PREFILL", GGML_TYPE_Q8_0);
+                const char * want = getenv("LLAMA_MOE_PRED_TYPE_N1_PREFILL");
+                if (want != nullptr && ms->pred_router_buf && !ms->pred_router.empty()) {
+                    const size_t old_size = ggml_backend_buffer_get_size(ms->pred_router_buf.get());
+                    ggml_init_params ip1 = { ggml_tensor_overhead() * (ms->pred_router.size() + 1), nullptr, true };
+                    ggml_context * nctx = ggml_init(ip1);
+                    std::vector<ggml_tensor *> nr(ms->pred_router.size(), nullptr);
+                    for (size_t il = 0; il < ms->pred_router.size(); ++il) {
+                        if (const ggml_tensor * r = ms->pred_router[il]) {
+                            nr[il] = ggml_new_tensor_2d(nctx, tp, r->ne[0], r->ne[1]);
+                            ggml_set_name(nr[il], r->name);
+                        }
+                    }
+                    ggml_backend_buffer_t nbuf = ggml_backend_alloc_ctx_tensors_from_buft(nctx,
+                            ggml_backend_buffer_get_type(ms->pred_router_buf.get()));
+                    if (nbuf == nullptr) {
+                        ggml_free(nctx);
+                    } else {
+                        std::vector<uint8_t> raw, out;
+                        std::vector<float> f;
+                        for (size_t il = 0; il < nr.size(); ++il) {
+                            const ggml_tensor * r = ms->pred_router[il];
+                            if (r == nullptr) { continue; }
+                            raw.resize(ggml_nbytes(r));
+                            ggml_backend_tensor_get(r, raw.data(), 0, raw.size());
+                            f.resize(ggml_nelements(r));
+                            ggml_get_type_traits(r->type)->to_float(raw.data(), f.data(), (int64_t) f.size());
+                            out.resize(ggml_nbytes(nr[il]));
+                            ggml_quantize_chunk(tp, f.data(), out.data(), 0, r->ne[1], r->ne[0], nullptr);
+                            ggml_backend_tensor_set(nr[il], out.data(), 0, out.size());
+                        }
+                        ms->pred_router = nr;
+                        ms->pred_router_ctx.reset(nctx);
+                        ms->pred_router_buf.reset(nbuf);
+                        LLAMA_LOG_INFO("%s: MoE one-ahead copy (prefill only) in %s: %.1f -> %.1f MiB\n", __func__, ggml_type_name(tp),
+                                old_size / 1048576.0, ggml_backend_buffer_get_size(nbuf) / 1048576.0);
+                    }
+                }
             }
         }
     }
