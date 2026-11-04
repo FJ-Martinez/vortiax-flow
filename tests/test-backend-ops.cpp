@@ -12781,6 +12781,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // dense mat-vec at Qwen3.8 shapes: z gate 2560 -> 6144 (q3_K), hyper-connection gate 320 -> 10240 (q8_0)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q3_K, GGML_TYPE_F32, 6144, 1, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, 1, 320, {1, 1}, {1, 1}));
+    // other Q8_0 mat-vecs in use (rows per threadgroup is shared by all of them): hyper-connection down + inject,
+    //   Unsloth's shared expert gate/up and down, the 35B prediction routers, the hyper-connection head
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{324, 10240}, {640, 2560}, {2560, 640}, {256, 2048}, {512, 2048}, {8, 10240}, {2048, 4096}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
 
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));

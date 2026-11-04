@@ -42,7 +42,7 @@
 #define N_R0_Q5_1 4
 #define N_SG_Q5_1 2
 
-#define N_R0_Q8_0 2
+#define N_R0_Q8_0 4
 #define N_SG_Q8_0 4
 
 #define N_R0_MXFP4 2
