@@ -1081,6 +1081,77 @@ size_t llama_moe_stream::size_bufs() const {
     return size;
 }
 
+void llama_moe_stream::register_disk_rows(const ggml_tensor * meta, uint16_t file_idx, size_t offs) {
+    GGML_ASSERT(ggml_n_dims(meta) <= 2);
+    disk_rows.on       = true;
+    disk_rows.type     = meta->type;
+    disk_rows.ne0      = meta->ne[0];
+    disk_rows.ne1      = meta->ne[1];
+    disk_rows.row_size = ggml_row_size(meta->type, meta->ne[0]);
+    disk_rows.file_idx = file_idx;
+    disk_rows.offs     = offs;
+    LLAMA_LOG_INFO("%s: %s kept on disk (%.2f MiB, %" PRId64 " rows of %zu bytes), rows read with pread per ubatch\n",
+            __func__, ggml_get_name(meta), ggml_nbytes(meta)/1024.0/1024.0, meta->ne[1], disk_rows.row_size);
+}
+
+bool llama_moe_stream::read_disk_rows(const int32_t * rows, size_t n, uint8_t * dst) {
+    GGML_ASSERT(disk_rows.on && disk_rows.file_idx < files.size());
+    const int64_t t0 = ggml_time_us();
+    llama_file & file = *files[disk_rows.file_idx];
+    const bool   direct = file.has_direct_io();
+    const size_t rs     = disk_rows.row_size;
+
+    // a ubatch of the prefill asks for thousands of rows: split them over a few threads (positional reads, no shared
+    //   state); a decode step asks for a handful and reads them here
+    auto read_range = [&](size_t i0, size_t i1) -> bool {
+        std::vector<uint8_t> staging_buf;
+        uint8_t * staging = nullptr;
+        if (direct) {
+            staging_buf.resize(rs + 3*MOE_STREAM_DIRECT_ALIGN);
+            staging = (uint8_t *) (((uintptr_t) staging_buf.data() + MOE_STREAM_DIRECT_ALIGN - 1) & ~(uintptr_t) (MOE_STREAM_DIRECT_ALIGN - 1));
+        }
+        for (size_t i = i0; i < i1; ++i) {
+            GGML_ASSERT(rows[i] >= 0 && rows[i] < disk_rows.ne1);
+            const size_t offs = disk_rows.offs + (size_t) rows[i]*rs;
+            uint8_t * out = dst + i*rs;
+            const uint8_t * p = llama_moe_stream_pread(file, direct ? staging : out, rs, offs, direct);
+            if (p == nullptr) {
+                return false;
+            }
+            if (p != out) {
+                memcpy(out, p, rs);
+            }
+        }
+        return true;
+    };
+
+    bool ok = true;
+    const size_t per_thread = 64;
+    const size_t n_threads  = std::min<size_t>(8, (n + per_thread - 1)/per_thread);
+    if (n_threads <= 1) {
+        ok = read_range(0, n);
+    } else {
+        std::vector<std::thread> ths;
+        std::vector<char> res(n_threads, 1);
+        const size_t chunk = (n + n_threads - 1)/n_threads;
+        for (size_t t = 0; t < n_threads; ++t) {
+            const size_t i0 = t*chunk, i1 = std::min(n, i0 + chunk);
+            ths.emplace_back([&, t, i0, i1] { res[t] = read_range(i0, i1); });
+        }
+        for (auto & th : ths) {
+            th.join();
+        }
+        for (char r : res) {
+            ok = ok && r;
+        }
+    }
+
+    disk_rows_stats.n_calls++;
+    disk_rows_stats.n_rows += (int64_t) n;
+    disk_rows_stats.t_us   += ggml_time_us() - t0;
+    return ok;
+}
+
 void llama_moe_stream::print_stats() const {
     std::lock_guard<std::mutex> lock(mtx);
 
@@ -1088,6 +1159,10 @@ void llama_moe_stream::print_stats() const {
     LLAMA_LOG_INFO("%s: moe stream: remap calls = %" PRId64 ", expert hits = %" PRId64 ", misses = %" PRId64 " (%" PRId64 " cold), hit rate = %.2f%%\n",
             __func__, stats.n_calls, stats.n_hit, stats.n_miss, stats.n_miss_cold,
             n_touched > 0 ? 100.0*stats.n_hit/n_touched : 0.0);
+    if (disk_rows.on && disk_rows_stats.n_calls > 0) {
+        LLAMA_LOG_INFO("%s: moe stream: disk rows = %" PRId64 " in %" PRId64 " ubatches, %.3f ms per ubatch\n", __func__,
+                disk_rows_stats.n_rows.load(), disk_rows_stats.n_calls.load(), disk_rows_stats.t_us.load()/1000.0/disk_rows_stats.n_calls.load());
+    }
     LLAMA_LOG_INFO("%s: moe stream: load stall = %.2f ms total (%.3f ms per remap call)\n",
             __func__, stats.t_stall_us/1000.0, stats.n_calls > 0 ? stats.t_stall_us/1000.0/stats.n_calls : 0.0);
     LLAMA_LOG_INFO("%s: moe stream: in remap = %.3f ms/call, between remaps = %.3f ms/gap (%" PRId64 " gaps)\n",

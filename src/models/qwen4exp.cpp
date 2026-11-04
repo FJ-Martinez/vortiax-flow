@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-stream.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -190,7 +191,18 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids), as in qwen35moe: with expert
+    //   streaming only those rows are resident and the full head (outside the mapped prefix) is never loaded
+    const auto * w_kept = ml.get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), { n_embd, w_kept->tensor->ne[1] }, 0);
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_SKIP);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), { n_embd, w_kept->tensor->ne[1] }, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    }
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
@@ -572,7 +584,24 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    // pruned head (output.kept), as in qwen35moe: logits of the kept tokens scattered over a -inf vector of the full
+    //   vocabulary, or compact logits mapped to token ids by the sampler; at most one output per ubatch otherwise
+    const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
+    if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact)) {
+        const int64_t n_keep = mstream->vocab_head->ne[1];
+        ggml_tensor * lk = build_lora_mm(mstream->vocab_head, cur);   // [n_keep, n_out]
+        if (params.vocab_compact) {
+            cur = lk;
+        } else {
+            ggml_tensor * full = ggml_set_rows(ctx0, mstream->vocab_full, ggml_reshape_2d(ctx0, lk, 1, n_keep), mstream->vocab_ids);
+            cur = ggml_reshape_2d(ctx0, full, mstream->vocab_full->ne[1], 1);
+        }
+    } else {
+        if (kept_only && cur->ne[1] > 1) {
+            GGML_ABORT("pruned LM head (output.kept): at most one output per ubatch");
+        }
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1310,6 +1339,10 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * data = nullptr;   // table rows read from disk [ple_head_dim, ple_n_heads * n_tokens], expert streaming only
+
+    // scratch for the rows read from disk
+    std::vector<uint8_t> row_bytes;
 
     const llama_model & model;
 
@@ -1381,7 +1414,19 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
+    if (data != nullptr) {
+        // the table is on disk (expert streaming): read these rows into the input and gather them in order
+        llama_moe_stream * ms = model.moe_stream();
+        GGML_ASSERT(ms != nullptr && ms->disk_rows.on);
+        row_bytes.resize(idx.size()*ms->disk_rows.row_size);
+        if (!ms->read_disk_rows(idx.data(), idx.size(), row_bytes.data())) {
+            GGML_ABORT("PLE n-gram table: failed to read %zu rows from disk", idx.size());
+        }
+        ggml_backend_tensor_set(data, row_bytes.data(), 0, row_bytes.size());
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = (int32_t) i;
+        }
+    } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
@@ -1459,10 +1504,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    // with expert streaming the table may stay on disk: its rows come in as an input, gathered with the same op
+    ggml_tensor * table = model.per_layer_tok_embd;
+    if (table == nullptr) {
+        llama_moe_stream * ms = model.moe_stream();
+        GGML_ASSERT(ms != nullptr && ms->disk_rows.on && ms->disk_rows.ne0 == hparams.ple_head_dim);
+        ple_inp->data = ggml_new_tensor_2d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens);
+        ggml_set_input(ple_inp->data);
+        ggml_set_name(ple_inp->data, "ple_disk_rows");
+        table = ple_inp->data;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 

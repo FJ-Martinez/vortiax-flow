@@ -3483,6 +3483,21 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
 
+    // qwen4exp PLE n-gram table (tens of GB): with expert streaming it stays on disk and the graph reads only the rows
+    //   each ubatch needs (llama_moe_stream::read_disk_rows); returns nullptr, the graph checks for it
+    if (pimpl->moe_stream && arch == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD &&
+            (flags & TENSOR_READ_LAZY) && !ml.no_alloc) {
+        const char * env = getenv("LLAMA_MOE_STREAM_DISK_ROWS");
+        const auto * w = ml.get_weight(tn.str().c_str());
+        if ((env == nullptr || atoi(env) != 0) && w != nullptr) {
+            ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn, ne, (flags & ~TENSOR_READ_LAZY) | TENSOR_STREAMED);
+            pimpl->moe_stream->register_disk_rows(w->tensor, w->idx, w->offs);
+            return nullptr;
+        }
+    }
+
     // route MoE routed-expert weights to the streaming expert cache instead of materializing them
     if (pimpl->moe_stream && tn.bid >= 0 && buft_list_layer != nullptr &&
         (flags & (TENSOR_DUPLICATED | TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL)) == 0 &&

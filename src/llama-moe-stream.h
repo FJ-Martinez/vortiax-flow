@@ -232,6 +232,25 @@ struct llama_moe_stream {
     // reopen the GGUF files for streaming reads
     void open_files(const std::vector<std::string> & paths);
 
+    // A row table left on disk instead of mapped (qwen4exp PLE n-gram embeddings, tens of GB): every ubatch knows on
+    //   the CPU which rows it needs, so only those are read with pread into a graph input (see read_rows). Same bytes,
+    //   same get_rows as the mapped table; LLAMA_MOE_STREAM_DISK_ROWS=0 keeps the stock lazy mapping.
+    struct row_table {
+        bool      on       = false;
+        ggml_type type     = GGML_TYPE_F32;
+        int64_t   ne0      = 0; // row length
+        int64_t   ne1      = 0; // rows
+        size_t    row_size = 0; // bytes per row
+        uint16_t  file_idx = 0;
+        size_t    offs     = 0; // file offset of row 0
+    } disk_rows;
+    void register_disk_rows(const ggml_tensor * meta, uint16_t file_idx, size_t offs);
+    // reads rows[0..n) of the table into dst (n*row_size bytes, row i at i*row_size); false on a read error
+    bool read_disk_rows(const int32_t * rows, size_t n, uint8_t * dst);
+    struct {
+        std::atomic<int64_t> n_calls{0}, n_rows{0}, t_us{0};
+    } disk_rows_stats;
+
     size_t size_bufs() const;
 
     void print_stats() const;
