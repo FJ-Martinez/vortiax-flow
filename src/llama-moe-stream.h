@@ -114,6 +114,16 @@ struct llama_moe_stream_layer {
     int64_t              last_cand_step = -1;
     int64_t use_counter = 0;
 
+    // ranking quality of each prediction kind (LLAMA_MOE_PRED_RECALL, diagnostics): the latest prediction of each kind
+    //   for this layer's next decode remap (sorted by score) and, at that remap, how many selected experts it ranked in
+    //   its top n_used / top 2*n_used
+    int32_t rc_ids[5][32];
+    int32_t rc_n[5]     = {0, 0, 0, 0, 0};
+    int64_t rc_top1[5]  = {0, 0, 0, 0, 0};
+    int64_t rc_top2[5]  = {0, 0, 0, 0, 0};
+    int64_t rc_sel[5]   = {0, 0, 0, 0, 0};
+    int64_t rc_count[5] = {0, 0, 0, 0, 0};
+
     // probabilistic prefetch: remap steps on this layer and the step each expert was last selected
     int64_t              step = 0;
     std::vector<int64_t> last_use_step; // [n_expert]
@@ -344,6 +354,12 @@ struct llama_moe_stream {
     //   (LLAMA_MOE_STREAM_XTOK_COLD): otherwise its reservations evict experts those layers are still using
     int32_t xtok_cold_steps = 8;
     int32_t cold_guard = 0; // set by the caller for one pass
+    // prediction kinds for the ranking diagnostics (LLAMA_MOE_PRED_RECALL=1 prints a table when the model is freed)
+    enum { PK_N1 = 0, PK_N2, PK_N3, PK_X, PK_T, PK_COUNT };
+    bool pred_recall = false;
+    void note_pred_locked(llama_moe_stream_layer & tgt, int kind, const int32_t * ids, int32_t n);
+    void recall_remap_locked(llama_moe_stream_layer & sl);
+    void recall_report() const;
     int32_t ahead2_k_for(int32_t il) const {
         if (pass3) {
             return il >= 0 && (size_t) il < ahead3_k_layer.size() && ahead3_k_layer[il] >= 0 ? ahead3_k_layer[il] : 0;

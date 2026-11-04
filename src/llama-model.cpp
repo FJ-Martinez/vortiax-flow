@@ -1816,6 +1816,22 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
     return out;
 }
 
+// type of one kind of prediction-matrix copy (diagnostics / tuning): LLAMA_MOE_PRED_TYPE_<KIND> = a ggml type name (f16,
+//   bf16, q8_0, q6_K, q5_K, q4_K, q3_K, q2_K); otherwise `def`. Kinds: N1, N2, N3, X (next-token rows), FUSED
+static ggml_type llama_moe_pred_type(const char * kind, ggml_type def) {
+    const std::string key = std::string("LLAMA_MOE_PRED_TYPE_") + kind;
+    const char * v = getenv(key.c_str());
+    if (v == nullptr || def == GGML_TYPE_COUNT) { return def; }
+    for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name != nullptr && strcmp(name, v) == 0 && ggml_get_type_traits((ggml_type) t)->from_float_ref != nullptr) {
+            return (ggml_type) t;
+        }
+    }
+    LLAMA_LOG_WARN("%s: %s=%s is not a usable type, keeping %s\n", __func__, key.c_str(), v, ggml_type_name(def));
+    return def;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2364,7 +2380,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (pimpl->moe_stream && !ml.no_alloc) {
         const char * env = getenv("LLAMA_MOE_PRED_ROUTER");
         const std::string fmt = env ? env : "f16";
-        const ggml_type type = fmt == "q8_0" ? GGML_TYPE_Q8_0 : fmt == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+        const ggml_type type = llama_moe_pred_type("N1", fmt == "q8_0" ? GGML_TYPE_Q8_0 : fmt == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT);
         if (type != GGML_TYPE_COUNT) {
             ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
             ggml_context * pctx = ggml_init(ip);
@@ -2590,7 +2606,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // same format as the one-layer-ahead copy (LLAMA_MOE_PRED_ROUTER: f16 by default)
         const char * env2 = getenv("LLAMA_MOE_PRED_ROUTER");
         const std::string fmt2 = env2 ? env2 : "f16";
-        const ggml_type type2 = fmt2 == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        const ggml_type type2 = llama_moe_pred_type("N2", fmt2 == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
         ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
         ggml_context * pctx = ggml_init(ip);
         auto & routers = pimpl->moe_stream->pred_router2;
@@ -2687,7 +2703,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             std::any_of(pimpl->moe_stream->ahead3_listed.begin(), pimpl->moe_stream->ahead3_listed.end(), [](uint8_t v) { return v != 0; })) {
         auto & ms = *pimpl->moe_stream;
         const char * env3 = getenv("LLAMA_MOE_PRED_ROUTER");
-        const ggml_type type3 = env3 && std::string(env3) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        const ggml_type type3 = llama_moe_pred_type("N3", env3 && std::string(env3) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
         // first pass: where each listed layer's matrix is in the file (no data read); second pass: one layer at a time through
         //   a single buffer. Reading the whole file first (37 MB plus conversions) at the peak of the model load made iOS kill
         //   the app
@@ -2765,7 +2781,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER0_FILE")) {
             const ggml_tensor * w = layers[0].ffn_gate_inp;
             const char * env0 = getenv("LLAMA_MOE_PRED_ROUTER");
-            const ggml_type type0 = env0 && std::string(env0) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const ggml_type type0 = llama_moe_pred_type("X", env0 && std::string(env0) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
             std::vector<ggml_fp16_t> raw;
             FILE * f = fopen(path, "rb");
             int32_t hdr[4] = {0, 0, 0, 0};
@@ -2991,7 +3007,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
             three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
                         pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
-            ms->pred_fused[il] = ggml_new_tensor_2d(pctx, r1->type, r1->ne[0], r1->ne[1] * (1 + two[il] + three[il]));
+            ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0], r1->ne[1] * (1 + two[il] + three[il]));
             ggml_format_name(ms->pred_fused[il], "pred_fused-%d", il);
             if (with_bias) {
                 ms->pred_fused_bias[il] = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, r1->ne[1] * (1 + two[il] + three[il]));
@@ -3057,6 +3073,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ms->pred_fused_buf.reset(pbuf);
             LLAMA_LOG_INFO("%s: MoE fused prediction: %d layers with the two-ahead rows, %.1f MiB\n", __func__, n_two,
                     ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+            // qwen35moe: when every streamed layer's prediction is fused, the decode graph never reads the separate
+            //   two/three-ahead copies (they are decode-only; the prefill reads only the one-ahead copy, which stays):
+            //   their memory goes back to the budget (the expert cache)
+            bool covered = arch == LLM_ARCH_QWEN35MOE;
+            for (int il = 0; covered && il + 1 < n_l; ++il) {
+                if (ms->layer(il + 1) != nullptr && ms->pred_fused[il] == nullptr) { covered = false; }
+            }
+            if (covered) {
+                size_t freed = 0;
+                if (ms->pred_router2_buf) { freed += ggml_backend_buffer_get_size(ms->pred_router2_buf.get()); }
+                if (ms->pred_router3_buf) { freed += ggml_backend_buffer_get_size(ms->pred_router3_buf.get()); }
+                ms->pred_router2.clear(); ms->pred_router2_buf.reset(); ms->pred_router2_ctx.reset();
+                ms->pred_router3.clear(); ms->pred_router3_buf.reset(); ms->pred_router3_ctx.reset();
+                if (freed > 0) {
+                    LLAMA_LOG_INFO("%s: MoE fused prediction covers every layer: separate two/three-ahead copies freed (%.1f MiB)\n",
+                            __func__, freed / 1048576.0);
+                }
+            }
         }
     }
 
@@ -3907,6 +3941,7 @@ bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
         std::partial_sort(idx, idx + k, idx + ne, [&](int32_t a, int32_t b) { return l[a] > l[b]; });
         for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(l[idx[q]] - mx) / sum; }
         // a one-ahead-like pass (horizon 1): its threshold and cap, and it may cancel what the layer-38 pass queued
+        mgr->note_pred_locked(*nl, llama_moe_stream::PK_T, ids, k);
         mgr->prefetch_prob_locked(*nl, ids, pr, k, false);
     }
     return true;

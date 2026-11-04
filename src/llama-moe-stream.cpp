@@ -183,6 +183,7 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
         const char * th = std::getenv("LLAMA_MOE_STREAM_TOKEN_HINT");
         pf_active_max = std::clamp(pf ? std::atoi(pf) : n, 1, n);
         evict_reuse   = er == nullptr || std::atoi(er) != 0;
+        pred_recall   = std::getenv("LLAMA_MOE_PRED_RECALL") != nullptr && std::atoi(std::getenv("LLAMA_MOE_PRED_RECALL")) != 0;
         tok_hint      = th == nullptr || std::atoi(th) != 0;
         slot_limits   = pf_active_max < n;
         if (evict_reuse) {
@@ -313,6 +314,7 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
 
 // stop and join the I/O workers before the cache buffers and files they use are destroyed
 llama_moe_stream::~llama_moe_stream() {
+    if (pred_recall) { recall_report(); }
     {
         std::lock_guard<std::mutex> lock(mtx);
         shutting_down = true;
@@ -837,6 +839,54 @@ void llama_moe_stream::ev_add(const char * fmt, ...) {
     ev_lines.emplace_back(buf);
 }
 
+void llama_moe_stream::note_pred_locked(llama_moe_stream_layer & tgt, int kind, const int32_t * ids, int32_t n) {
+    if (!pred_recall || kind < 0 || kind >= PK_COUNT) { return; }
+    n = std::min<int32_t>(n, 32);
+    std::copy(ids, ids + n, tgt.rc_ids[kind]);
+    tgt.rc_n[kind] = n;
+}
+
+// at a decode remap (step already advanced, sl.uniq = the selected experts): score the pending predictions of this layer
+void llama_moe_stream::recall_remap_locked(llama_moe_stream_layer & sl) {
+    if (!pred_recall) { return; }
+    const int32_t nu = (int32_t) sl.uniq.size();
+    if (nu == 0) { return; }
+    for (int k = 0; k < PK_COUNT; k++) {
+        const int32_t n = sl.rc_n[k];
+        if (n == 0) { continue; }
+        int64_t h1 = 0, h2 = 0;
+        for (const int32_t e : sl.uniq) {
+            for (int32_t i = 0; i < std::min(n, 2*nu); i++) {
+                if (sl.rc_ids[k][i] == e) { h2++; if (i < nu) { h1++; } break; }
+            }
+        }
+        sl.rc_top1[k] += h1; sl.rc_top2[k] += h2; sl.rc_sel[k] += nu; sl.rc_count[k]++;
+        sl.rc_n[k] = 0;
+    }
+}
+
+void llama_moe_stream::recall_report() const {
+    static const char * names[PK_COUNT] = { "n-1", "n-2", "n-3", "next-token", "sampled-token" };
+    int64_t t1[PK_COUNT] = {0}, t2[PK_COUNT] = {0}, ts[PK_COUNT] = {0}, tc[PK_COUNT] = {0};
+    for (const auto & sl : layers) {
+        if (!sl) { continue; }
+        std::string line;
+        for (int k = 0; k < PK_COUNT; k++) {
+            if (sl->rc_count[k] == 0) { continue; }
+            t1[k] += sl->rc_top1[k]; t2[k] += sl->rc_top2[k]; ts[k] += sl->rc_sel[k]; tc[k] += sl->rc_count[k];
+            char b[96];
+            std::snprintf(b, sizeof(b), " %s %.1f/%.1f", names[k], 100.0*sl->rc_top1[k]/sl->rc_sel[k], 100.0*sl->rc_top2[k]/sl->rc_sel[k]);
+            line += b;
+        }
+        if (!line.empty()) { LLAMA_LOG_INFO("pred_recall layer %d:%s\n", sl->il, line.c_str()); }
+    }
+    for (int k = 0; k < PK_COUNT; k++) {
+        if (tc[k] == 0) { continue; }
+        LLAMA_LOG_INFO("pred_recall total %s: top-n %.2f %% top-2n %.2f %% (%lld predictions)\n", names[k],
+                100.0*t1[k]/ts[k], 100.0*t2[k]/ts[k], (long long) tc[k]);
+    }
+}
+
 void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
     const int32_t max_issue = 16;
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
@@ -1078,7 +1128,9 @@ static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il
         if (tgt == nullptr || k <= 0) { continue; }
         const float * sc = (const float *) pred->data + r * ne;
         for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
-        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return sc[x] > sc[y]; });
+        const int32_t kn = mgr->pred_recall ? std::min<int32_t>(32, ne) : k;
+        std::partial_sort(idx, idx + std::max(k, kn), idx + ne, [&](int32_t x, int32_t y) { return sc[x] > sc[y]; });
+        if (mgr->pred_recall) { mgr->note_pred_locked(*tgt, r == 0 ? llama_moe_stream::PK_N1 : r == 1 ? llama_moe_stream::PK_N2 : llama_moe_stream::PK_N3, idx, kn); }
         mgr->prefetch_locked(*tgt, idx, k);
     }
 }
@@ -1121,12 +1173,14 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             }
             const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
             topk(lg, k);
+            if (decode1) { mgr->note_pred_locked(*next, llama_moe_stream::PK_N1, ids, k); }
             mgr->prefetch_prob_locked(*next, ids, pr, k);
         }
         if (pred->ne[0] >= 2*ne && mgr->ahead2_k > 0) {
             if (auto * next2 = mgr->layer(sl->il + 2)) {
                 const int32_t k2 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
                 topk(lg + ne, k2);
+                if (decode1) { mgr->note_pred_locked(*next2, llama_moe_stream::PK_N2, ids, k2); }
                 mgr->prefetch_prob_locked(*next2, ids, pr, k2, true);
             }
         }
@@ -1135,6 +1189,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             if (auto * next3 = mgr->layer(sl->il + 3)) {
                 const int32_t k3 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
                 topk(lg + 2*ne, k3);
+                if (decode1) { mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, ids, k3); }
                 mgr->pass3 = true;
                 mgr->prefetch_prob_locked(*next3, ids, pr, k3, true);
                 mgr->pass3 = false;
@@ -1154,6 +1209,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             const int64_t n_tok      = ggml_nrows(pred);
             if (pred_p != nullptr && n_tok == 1 && mgr->prob_policy) {
                 GGML_ASSERT(pred_p->type == GGML_TYPE_F32 && ggml_is_contiguous(pred_p) && ggml_nelements(pred_p) == n_pred_tok);
+                if (decode1) { mgr->note_pred_locked(*next, llama_moe_stream::PK_N1, (const int32_t *) pred->data, (int32_t) n_pred_tok); }
                 mgr->prefetch_prob_locked(*next, (const int32_t *) pred->data, (const float *) pred_p->data, n_pred_tok);
             } else {
                 const int64_t k = std::min<int64_t>(n_pred_tok, mgr->n_prefetch);
@@ -1186,11 +1242,13 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
         if (auto * next2 = mgr->layer(tgt2)) {
             topk2(lg2);
+            mgr->note_pred_locked(*next2, llama_moe_stream::PK_N2, ids2, k2);
             mgr->prefetch_prob_locked(*next2, ids2, pr2, k2, true);
         }
         if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
             if (auto * next3 = mgr->layer(sl->il + 3)) {
                 topk2(lg2 + ne);
+                mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, ids2, k2);
                 mgr->pass3 = true;
                 mgr->prefetch_prob_locked(*next3, ids2, pr2, k2, true);
                 mgr->pass3 = false;
@@ -1207,10 +1265,12 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         // past the last layer the target is layer 0 of the next token (layer-0 prediction from l0_from)
         const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
         if (auto * next2 = mgr->layer(tgt2)) {
+            mgr->note_pred_locked(*next2, llama_moe_stream::PK_N2, (const int32_t *) pred2->data, (int32_t) pred2->ne[0]);
             mgr->prefetch_prob_locked(*next2, (const int32_t *) pred2->data, (const float *) pred2_p->data, pred2->ne[0], true);
         }
         if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
             if (auto * next3 = mgr->layer(sl->il + 3)) {
+                mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, (const int32_t *) pred2->data + pred2->ne[0], (int32_t) pred2->ne[0]);
                 mgr->pass3 = true;
                 mgr->prefetch_prob_locked(*next3, (const int32_t *) pred2->data + pred2->ne[0],
                                           (const float *) pred2_p->data + pred2->ne[0], pred2->ne[0], true);
@@ -1248,6 +1308,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
             std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
             for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(l[idx[q]] - mx) / sum; }
+            mgr->note_pred_locked(*nl, llama_moe_stream::PK_X, ids, k);
             mgr->cold_guard = tgt >= 1 ? mgr->xtok_cold_steps : 0;
             mgr->prefetch_prob_locked(*nl, ids, pr, k, true);
             mgr->cold_guard = 0;
@@ -1439,6 +1500,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         sl->last_use_step[e] = sl->step;
     }
     sl->step++;
+    if (decode1) { mgr->recall_remap_locked(*sl); }
     if (mgr->hot_decay_interval > 0 && mgr->stats.n_calls % mgr->hot_decay_interval == 0) {
         for (auto & sl2 : mgr->layers) {
             if (sl2) {
