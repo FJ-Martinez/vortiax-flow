@@ -1200,7 +1200,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    // single-token decode with the sequence state already in its own cell: hand the gated delta net op a view of the
+    //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
+    //   thread's state row before writing that same row back, so reading and writing in place gives the same result.
+    //   Prefill keeps the copy.
+    llm_graph_get_rows_fn state_in_place = nullptr;
+    if (inp->main_in_place && n_seq_tokens == 1 && !cparams.n_rs_seq) {
+        const uint32_t head = inp->mctx->get_head();
+        state_in_place = [head, n_seqs](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
+            GGML_UNUSED(ids);
+            return ggml_view_2d(ctx, states, states->ne[0], n_seqs, states->nb[1], head*states->nb[1]);
+        };
+    }
+    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, state_in_place);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
