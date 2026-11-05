@@ -941,12 +941,14 @@ struct ggml_metal_device {
 
     // host ops (see ggml_metal_device_encode_host_call)
     id<MTLSharedEvent>       host_event;
+    id<MTLBuffer>            host_flag;      // GGML_METAL_HOST_SPIN: the CPU writes low32(value + 1) at the end of each host op
     MTLSharedEventListener * host_listener; // default: notify via a dispatch queue
     atomic_uint_fast64_t     host_value;
     struct ggml_metal_host_worker * host_worker; // GGML_METAL_HOST_OPS_POLL: a polling thread instead
 };
 
 static struct ggml_metal_host_worker * ggml_metal_host_worker_init(id<MTLSharedEvent> event);
+static void ggml_metal_host_worker_set_flag(struct ggml_metal_host_worker * w, volatile uint32_t * flag);
 static void ggml_metal_host_worker_free(struct ggml_metal_host_worker * w);
 
 //
@@ -1316,6 +1318,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.use_host_ops = dev->props.use_shared_buffers && getenv("GGML_METAL_HOST_OPS_DISABLE") == NULL;
                 if (dev->props.use_host_ops) {
                     dev->host_event = [dev->mtl_device newSharedEvent];
+                    dev->host_flag  = [dev->mtl_device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
                     atomic_store(&dev->host_value, 0);
                     // both mechanisms are created so the mode can be switched at run time (between
                     // graphs) with GGML_METAL_HOST_OPS_POLL; the idle worker just sleeps on its condvar
@@ -1324,6 +1327,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->host_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
                     dispatch_release(q);
                     dev->host_worker = ggml_metal_host_worker_init(dev->host_event);
+                    ggml_metal_host_worker_set_flag(dev->host_worker, (volatile uint32_t *) dev->host_flag.contents);
                 }
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
@@ -1424,6 +1428,10 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         if (dev->host_worker) {
             ggml_metal_host_worker_free(dev->host_worker);
             dev->host_worker = NULL;
+        }
+        if (dev->host_flag) {
+            [dev->host_flag release];
+            dev->host_flag = nil;
         }
         if (dev->host_event) {
             [dev->host_event release];
@@ -1543,6 +1551,7 @@ struct ggml_metal_host_worker {
     pthread_cond_t  cv;
     bool            stop;
     id<MTLSharedEvent> event;
+    volatile uint32_t * flag;
 
     struct ggml_metal_host_call_entry * calls;
     int n_calls;
@@ -1550,6 +1559,10 @@ struct ggml_metal_host_worker {
 };
 
 static int ggml_metal_host_worker_min_locked(struct ggml_metal_host_worker * w);
+
+static void ggml_metal_host_worker_set_flag(struct ggml_metal_host_worker * w, volatile uint32_t * flag) {
+    w->flag = flag;
+}
 
 // wait until the GPU signals `value`: spin 64 reads, then sleep 10 us between reads. Returns false when a call with a
 //   smaller value shows up meanwhile, or this one is withdrawn (ggml_metal_device_host_calls_discard)
@@ -1613,6 +1626,7 @@ static void * ggml_metal_host_worker_main(void * arg) {
 
         call.fn(call.data);
         atomic_thread_fence(memory_order_release);
+        if (w->flag) { __atomic_store_n(w->flag, (uint32_t) (call.value + 1), __ATOMIC_RELEASE); }
         w->event.signaledValue = call.value + 1;
 
         pthread_mutex_lock(&w->mtx);
@@ -1812,6 +1826,7 @@ void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
     id<MTLSharedEvent>   event   = dev->host_event;
+    volatile uint32_t *  flag    = (volatile uint32_t *) dev->host_flag.contents;
 
     // read on every call so it can be switched between graphs (never while a graph is in flight)
     const char * poll = getenv("GGML_METAL_HOST_OPS_POLL");
@@ -1823,6 +1838,7 @@ void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_
             fn(data);
             // publish the CPU writes before the GPU resumes
             atomic_thread_fence(memory_order_release);
+            __atomic_store_n(flag, (uint32_t) (value + 1), __ATOMIC_RELEASE);
             ev.signaledValue = value + 1;
         }];
     }
@@ -1848,6 +1864,66 @@ void ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, 
         }
     }
     pthread_mutex_unlock(&w->mtx);
+}
+
+// rounds per us of kernel_host_spin on this GPU at full clock, measured once (GPU timestamps of a few warm runs; the
+//   kernel source is the same as in misc.metal); 0 if it cannot be measured
+float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev) {
+    static float rpu = -1.0f;
+    static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mtx);
+    if (rpu < 0.0f) {
+        rpu = 0.0f;
+        @autoreleasepool {
+            static const char * src =
+                "#include <metal_stdlib>\nusing namespace metal;\n"
+                "kernel void kernel_host_spin(constant uint2 & args, device atomic_uint * flag, device float * sink, uint tid [[thread_position_in_grid]]) {\n"
+                "  float acc = (float) tid;\n"
+                "  for (uint i = 0; i < args.y; ++i) { if (atomic_load_explicit(flag, memory_order_relaxed) == args.x) break; for (int j = 0; j < 64; ++j) acc = fma(acc, 1.0001f, 0.5f); }\n"
+                "  if (acc == -1.0f) sink[tid] = acc; }\n";
+            NSError * err = nil;
+            id<MTLLibrary> lib = [dev->mtl_device newLibraryWithSource:@(src) options:nil error:&err];
+            id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"kernel_host_spin"] : nil;
+            id<MTLComputePipelineState> ps = fn ? [dev->mtl_device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            // its own queue: the model's queue may hold enqueued command buffers that wait for host ops
+            id<MTLCommandQueue> q = [dev->mtl_device newCommandQueue];
+            if (ps && buf && q) {
+                const uint32_t rounds = 20000;
+                double best = 1e30;
+                for (int rep = 0; rep < 6; rep++) {   // the first runs ramp the clock up: keep the fastest
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                    uint32_t args[2] = { 0xFFFFFFFFu, rounds };
+                    [en setComputePipelineState:ps];
+                    [en setBytes:args length:sizeof(args) atIndex:0];
+                    [en setBuffer:buf offset:0 atIndex:1];
+                    [en setBuffer:buf offset:64 atIndex:2];
+                    [en dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [en endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+                    if (us > 0.0 && us < best) { best = us; }
+                }
+                if (best < 1e29) { rpu = (float) (rounds / best); }
+            }
+            [ps release]; [fn release]; [lib release]; [buf release]; [q release];
+        }
+        GGML_LOG_INFO("%s: host-op GPU filler: %.2f rounds per us\n", __func__, rpu);
+    }
+    const float r = rpu;
+    pthread_mutex_unlock(&mtx);
+    return r;
+}
+
+bool ggml_metal_device_host_flag(ggml_metal_device_t dev, struct ggml_metal_buffer_id * out) {
+    if (dev->host_flag == nil) {
+        return false;
+    }
+    out->metal = (__bridge void *) dev->host_flag;
+    out->offs  = 0;
+    return true;
 }
 
 void ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value) {

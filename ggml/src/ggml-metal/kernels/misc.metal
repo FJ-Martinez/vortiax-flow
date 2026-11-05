@@ -1043,3 +1043,25 @@ typedef decltype(kernel_top_k_mask<float, float4>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half,  half4>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float, float4>;
+
+// GPU filler for a host-op stop (GGML_METAL_HOST_SPIN): spins until the CPU publishes the end of the host op in a shared
+//   flag (args.x = expected value) or args.y rounds pass, so the GPU keeps its clock instead of idling while the CPU works.
+//   Touches no model data: results do not change.
+kernel void kernel_host_spin(
+        constant uint2 & args,
+        device atomic_uint * flag,
+        device float * sink,
+        uint tid [[thread_position_in_grid]]) {
+    float acc = (float) tid;
+    for (uint i = 0; i < args.y; ++i) {
+        if (atomic_load_explicit(flag, memory_order_relaxed) == args.x) {
+            break;
+        }
+        for (int j = 0; j < 64; ++j) {
+            acc = fma(acc, 1.0001f, 0.5f);
+        }
+    }
+    if (acc == -1.0f) {
+        sink[tid] = acc; // never taken: keeps the loop
+    }
+}

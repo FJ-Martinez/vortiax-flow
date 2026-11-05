@@ -1,4 +1,10 @@
 #include "ggml-metal-ops.h"
+#include <atomic>
+
+// per graph position, how long the CPU spent in the host op (us, EMA over tokens): sizes the adaptive GPU filler
+static constexpr int GGML_METAL_HOST_EMA_N = 16384;
+static std::atomic<float> g_host_ema_us[GGML_METAL_HOST_EMA_N];
+
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -72,6 +78,18 @@ struct ggml_metal_op {
         const char * ovl = getenv("GGML_METAL_HOST_OPS_OVERLAP");
         host_overlap = ovl == nullptr || atoi(ovl) != 0;
         host_debug   = ovl != nullptr && atoi(ovl) > 1;
+        // GGML_METAL_HOST_SPIN="threadgroups,rounds": GPU filler before waiting for a host op (off by default)
+        //   "threadgroups,cap,frac": adaptive, frac x the EMA of this stop's CPU time, at most cap rounds;
+        //   GGML_METAL_HOST_SPIN_RPU = rounds per us of the filler on this GPU (default 5.4, M1 Pro)
+        if (const char * sp = getenv("GGML_METAL_HOST_SPIN")) {
+            if (sscanf(sp, "%d,%d,%f", &host_spin_tg, &host_spin_rounds, &host_spin_frac) < 2) { host_spin_tg = 0; host_spin_frac = 0.0f; }
+        }
+        if (const char * r = getenv("GGML_METAL_HOST_SPIN_RPU")) {
+            host_spin_rpu = (float) atof(r);
+        } else if (host_spin_frac > 0.0f) {
+            const float m = ggml_metal_device_host_spin_rpu(dev);   // measured on this GPU
+            if (m > 0.0f) { host_spin_rpu = m; }
+        }
         host_ranges  = host_overlap ? ggml_mem_ranges_init(0) : nullptr;
 
         // per-op GPU timing, read for every graph so it can be switched on for a few tokens
@@ -156,6 +174,11 @@ struct ggml_metal_op {
     // host op overlap - the signaled op not yet waited for (its event value and memory ranges)
     bool              host_overlap = false;
     bool              host_pending = false;
+    int               host_spin_tg = 0;
+    int               host_spin_rounds = 0;   // fixed rounds, or the cap with the adaptive mode
+    float             host_spin_frac = 0.0f;  // > 0: rounds = frac x (CPU time of this stop in recent tokens) x rounds per us
+    float             host_spin_rpu = 5.4f;   // filler rounds per us at full clock: measured at start (M1 Pro ~5.4), or GGML_METAL_HOST_SPIN_RPU
+    int               host_slot = -1;
     uint64_t          host_value   = 0;
     int               host_nodes   = 0; // nodes encoded between the signal and the wait
     bool              host_debug   = false;
@@ -284,6 +307,32 @@ static void ggml_metal_op_host_flush(ggml_metal_op_t ctx, int idx) {
     }
     ggml_metal_encoder_end_encoding(ctx->enc);
     ggml_metal_encoder_free(ctx->enc);
+    ggml_metal_buffer_id flag;
+    if (ctx->host_spin_tg > 0 && ggml_metal_device_host_flag(ctx->dev, &flag) &&
+            (ctx->host_spin_frac <= 0.0f || (ctx->host_slot >= 0 &&
+             ctx->host_spin_frac * g_host_ema_us[ctx->host_slot].load(std::memory_order_relaxed) * ctx->host_spin_rpu >= 50.0f))) {
+        // filler: keeps the GPU busy (and clocked) until the CPU flags the end of the host op, or the round cap
+        auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, "kernel_host_spin");
+        if (!pipeline.pipeline) {
+            pipeline = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_host_spin", "kernel_host_spin", nullptr);
+        }
+        int rounds = ctx->host_spin_rounds;
+        if (ctx->host_spin_frac > 0.0f && ctx->host_slot >= 0) {
+            const float ema = g_host_ema_us[ctx->host_slot].load(std::memory_order_relaxed);
+            rounds = std::min(rounds, (int) (ctx->host_spin_frac * ema * ctx->host_spin_rpu));
+        }
+        uint32_t args[2] = { (uint32_t) (ctx->host_value + 1), (uint32_t) std::max(rounds, 0) };
+        ggml_metal_buffer_id sink = flag;
+        sink.offs = 64;
+        ctx->enc = ctx->new_enc();
+        ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+        ggml_metal_encoder_set_bytes(ctx->enc, args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(ctx->enc, flag, 1);
+        ggml_metal_encoder_set_buffer(ctx->enc, sink, 2);
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, ctx->host_spin_tg, 1, 1, 32, 1, 1);
+        ggml_metal_encoder_end_encoding(ctx->enc);
+        ggml_metal_encoder_free(ctx->enc);
+    }
     ggml_metal_device_encode_host_wait(ctx->dev, ctx->cmd_buf, ctx->host_value);
     ctx->enc = ctx->new_enc();
     if (ctx->mem_ranges) {
@@ -671,6 +720,7 @@ void ggml_metal_op_set_host_base(ggml_metal_op_t ctx, uint64_t host_base) {
 struct ggml_metal_host_call {
     ggml_tensor node;
     ggml_tensor srcs[GGML_MAX_SRC];
+    int slot = -1;
 
     explicit ggml_metal_host_call(const ggml_tensor * op) : node(*op) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -682,8 +732,21 @@ struct ggml_metal_host_call {
     }
 };
 
+static void ggml_metal_host_call_run_impl(ggml_metal_host_call * call);
+
 static void ggml_metal_host_call_run(void * data) {
     ggml_metal_host_call * call = (ggml_metal_host_call *) data;
+    const int slot = call->slot;
+    const int64_t t0 = slot >= 0 ? ggml_time_us() : 0;
+    ggml_metal_host_call_run_impl(call);   // frees call
+    if (slot >= 0) {
+        const float dt = (float) (ggml_time_us() - t0);
+        const float old = g_host_ema_us[slot].load(std::memory_order_relaxed);
+        g_host_ema_us[slot].store(old == 0.0f ? dt : 0.7f*old + 0.3f*dt, std::memory_order_relaxed);
+    }
+}
+
+static void ggml_metal_host_call_run_impl(ggml_metal_host_call * call) {
     ggml_tensor * node = &call->node;
 
     switch (node->op) {
@@ -757,7 +820,10 @@ int ggml_metal_op_host(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_free(ctx->enc);
 
     const uint64_t value = ctx->host_base + 2*(uint64_t) ctx->graph_idx(idx);
-    ggml_metal_device_encode_host_call(ctx->dev, ctx->cmd_buf, value, ggml_metal_host_call_run, new ggml_metal_host_call(op),
+    ggml_metal_host_call * call = new ggml_metal_host_call(op);
+    call->slot = ctx->host_spin_frac > 0.0f ? ctx->graph_idx(idx) % GGML_METAL_HOST_EMA_N : -1;
+    ctx->host_slot = call->slot;
+    ggml_metal_device_encode_host_call(ctx->dev, ctx->cmd_buf, value, ggml_metal_host_call_run, call,
             /*wait =*/ !ctx->host_overlap);
     if (ctx->host_overlap) {
         ctx->host_pending = true;

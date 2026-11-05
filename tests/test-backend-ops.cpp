@@ -5727,6 +5727,40 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT_ID over n_layers layers in one graph (perf only): with distinct = true every layer has its own expert tensor and
+//   fresh random ids per run, so the weights come from memory (cold) as in a streaming model; distinct = false reuses one
+//   tensor and the same ids (warm). Time per run covers all layers (+ n_layers - 1 small adds that join the outputs).
+struct test_mul_mat_id_layers : public test_case {
+    const ggml_type type_a;
+    const int n_mats, n_used;
+    const int64_t m, k;
+    const int n_layers;
+    const bool distinct;
+    const int idle_us; // GPU idle before each run (outside the timed region), like a streaming stop
+    std::string vars() override { return VARS_TO_STR8(type_a, n_mats, n_used, m, k, n_layers, distinct, idle_us); }
+    test_mul_mat_id_layers(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t k, int n_layers, bool distinct, int idle_us = 0)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), k(k), n_layers(n_layers), distinct(distinct), idle_us(idle_us) {}
+    size_t op_size(ggml_tensor * t) override { GGML_UNUSED(t); return (size_t) 1 << 50; }   // one copy of the graph per run
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, 1);
+        ggml_tensor * as0 = nullptr, * ids0 = nullptr, * out = nullptr;
+        for (int l = 0; l < n_layers; l++) {
+            ggml_tensor * as = distinct || as0 == nullptr ? ggml_new_tensor_3d(ctx, type_a, k, m, n_mats) : as0;
+            ggml_tensor * ids = distinct || ids0 == nullptr ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1) : ids0;
+            as0 = as; ids0 = ids;
+            ggml_tensor * idv = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0);
+            ggml_tensor * y = ggml_mul_mat_id(ctx, as, b, idv);
+            out = out ? ggml_add(ctx, out, y) : y;
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_mats); }
+    void reinit_perf_iter(ggml_context * ctx) override {
+        if (distinct) { init_mul_mat_id_ids(ctx, n_mats); }
+        if (idle_us > 0) { std::this_thread::sleep_for(std::chrono::microseconds(idle_us)); }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -12777,6 +12811,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 1280, 1, 2560));
+    }
+    // the same expert mat-vecs over 16 layers, cold (own tensor + new ids per run) and warm (one tensor, same ids)
+    for (bool distinct : {true, false}) {
+        test_cases.emplace_back(new test_mul_mat_id_layers(GGML_TYPE_Q2_0,    512, 10, 2560, 640,  16, distinct));
+        test_cases.emplace_back(new test_mul_mat_id_layers(GGML_TYPE_IQ2_XXS, 512, 10, 1280, 2560, 16, distinct));
+    }
+    // one layer per run (one command buffer), back to back or after the GPU idles 1 ms / 3 ms as at a stop
+    for (int idle : {0, 1000, 3000}) {
+        test_cases.emplace_back(new test_mul_mat_id_layers(GGML_TYPE_Q2_0, 512, 10, 2560, 640, 1, false, idle));
     }
     // dense mat-vec at Qwen3.8 shapes: z gate 2560 -> 6144 (q3_K), hyper-connection gate 320 -> 10240 (q8_0)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q3_K, GGML_TYPE_F32, 6144, 1, 2560, {1, 1}, {1, 1}));
