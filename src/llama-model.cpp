@@ -2547,6 +2547,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // routers kept in bf16 in the GGUF from exact weights (see llama_moe_stream::router_bf16_exact)
+    if (pimpl->moe_stream) {
+        const int kid = gguf_find_key(ml.metadata, "vortiax.router_bf16");
+        pimpl->moe_stream->router_bf16_exact = kid >= 0 && gguf_get_kv_type(ml.metadata, kid) == GGUF_TYPE_BOOL &&
+                gguf_get_val_bool(ml.metadata, kid);
+    }
+
     // f16 copies of the real routers (see llama_moe_stream::router_f16)
     if (pimpl->moe_stream && !ml.no_alloc) {
         // LLAMA_MOE_ROUTER_F16: "bf16" (or 1) = bf16, exact for these weights (the model was trained in bf16: 0 of 20.9M weights

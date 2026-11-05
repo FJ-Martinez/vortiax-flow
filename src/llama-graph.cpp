@@ -2274,7 +2274,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+        // qwen4exp: router in bf16 (stored so by the repacker from exact weights, or the 16-bit copy of an f32 router):
+        //   bf16 in decode (the mat-vec kernel sums as the f32 one), cast to f32 in the prefill (the matrix-matrix bf16
+        //   kernel would round the activations), so the logits are those of the f32 router
+        ggml_tensor * gi = gate_inp;
+        if (mstream && arch == LLM_ARCH_QWEN4EXP && gate_inp != nullptr) {
+            ggml_tensor * w16 = nullptr;
+            if (gate_inp->type == GGML_TYPE_BF16 && mstream->router_bf16_exact) {
+                w16 = gate_inp;
+            } else if (ggml_tensor * r16 = mstream->router_f16_for(il);
+                    r16 != nullptr && r16->type == GGML_TYPE_BF16 && r16->ne[0] == gate_inp->ne[0] && r16->ne[1] == gate_inp->ne[1]) {
+                w16 = r16;
+            }
+            if (w16 != nullptr) {
+                gi = n_tokens == 1 ? w16 : ggml_cast(ctx0, w16, GGML_TYPE_F32);
+            }
+        }
+        logits = build_lora_mm(gi, cur); // [n_expert, n_tokens]
         if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
             ggml_prec_set_acc(logits, GGML_PREC_F32);
         }

@@ -424,6 +424,10 @@ struct llama_moe_stream {
     // f16 copies of the REAL routers (LLAMA_MOE_ROUTER_F16=1). The GGUF keeps them in f32 (80 MiB read every
     //   token); in f16 they are 40 MiB and, for these weights, the conversion is lossless (only the accumulation order of
     //   the matmul can differ)
+    // routers stored in bf16 by the repacker from weights that are exact in bf16 (GGUF key vortiax.router_bf16, qwen4exp):
+    //   the decode multiplies them in bf16 (same sums as f32 in the mat-vec kernel), the prefill casts them to f32 first
+    //   (the matrix-matrix bf16 kernel would round the activations), so the result is the f32 one
+    bool router_bf16_exact = false;
     std::vector<ggml_tensor *> router_f16;
     ggml_context_ptr           router_f16_ctx;
     ggml_backend_buffer_ptr    router_f16_buf;
