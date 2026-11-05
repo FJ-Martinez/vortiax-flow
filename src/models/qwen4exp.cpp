@@ -554,6 +554,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
+        cb(cur, "ffn_router_inp", il);   // router input of the layer (the hyper-connection mix): the predictor traces read it
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
