@@ -1048,7 +1048,7 @@ template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t ker
 //   flag (args.x = expected value) or args.y rounds pass, so the GPU keeps its clock instead of idling while the CPU works.
 //   Touches no model data: results do not change.
 kernel void kernel_host_spin(
-        constant uint2 & args,
+        constant uint4 & args,   // x = expected flag, y = rounds, z = fma per round (fewer = mostly waiting on the load)
         device atomic_uint * flag,
         device float * sink,
         uint tid [[thread_position_in_grid]]) {
@@ -1057,7 +1057,7 @@ kernel void kernel_host_spin(
         if (atomic_load_explicit(flag, memory_order_relaxed) == args.x) {
             break;
         }
-        for (int j = 0; j < 64; ++j) {
+        for (uint j = 0; j < args.z; ++j) {
             acc = fma(acc, 1.0001f, 0.5f);
         }
     }

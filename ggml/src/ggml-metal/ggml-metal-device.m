@@ -1868,8 +1868,8 @@ void ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, 
 
 // rounds per us of kernel_host_spin on this GPU at full clock, measured once (GPU timestamps of a few warm runs; the
 //   kernel source is the same as in misc.metal); 0 if it cannot be measured
-float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev) {
-    static float rpu = -1.0f;
+float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev, int tg, int inner) {
+    static float rpu = -1.0f;   // measured for the first (tg, inner) asked: they do not change within a process
     static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mtx);
     if (rpu < 0.0f) {
@@ -1877,9 +1877,9 @@ float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev) {
         @autoreleasepool {
             static const char * src =
                 "#include <metal_stdlib>\nusing namespace metal;\n"
-                "kernel void kernel_host_spin(constant uint2 & args, device atomic_uint * flag, device float * sink, uint tid [[thread_position_in_grid]]) {\n"
+                "kernel void kernel_host_spin(constant uint4 & args, device atomic_uint * flag, device float * sink, uint tid [[thread_position_in_grid]]) {\n"
                 "  float acc = (float) tid;\n"
-                "  for (uint i = 0; i < args.y; ++i) { if (atomic_load_explicit(flag, memory_order_relaxed) == args.x) break; for (int j = 0; j < 64; ++j) acc = fma(acc, 1.0001f, 0.5f); }\n"
+                "  for (uint i = 0; i < args.y; ++i) { if (atomic_load_explicit(flag, memory_order_relaxed) == args.x) break; for (uint j = 0; j < args.z; ++j) acc = fma(acc, 1.0001f, 0.5f); }\n"
                 "  if (acc == -1.0f) sink[tid] = acc; }\n";
             NSError * err = nil;
             id<MTLLibrary> lib = [dev->mtl_device newLibraryWithSource:@(src) options:nil error:&err];
@@ -1894,12 +1894,12 @@ float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev) {
                 for (int rep = 0; rep < 6; rep++) {   // the first runs ramp the clock up: keep the fastest
                     id<MTLCommandBuffer> cb = [q commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
-                    uint32_t args[2] = { 0xFFFFFFFFu, rounds };
+                    uint32_t args[4] = { 0xFFFFFFFFu, rounds, (uint32_t) inner, 0 };
                     [en setComputePipelineState:ps];
                     [en setBytes:args length:sizeof(args) atIndex:0];
                     [en setBuffer:buf offset:0 atIndex:1];
                     [en setBuffer:buf offset:64 atIndex:2];
-                    [en dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [en dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     [en endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
@@ -1910,7 +1910,7 @@ float ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev) {
             }
             [ps release]; [fn release]; [lib release]; [buf release]; [q release];
         }
-        GGML_LOG_INFO("%s: host-op GPU filler: %.2f rounds per us\n", __func__, rpu);
+        GGML_LOG_INFO("%s: host-op GPU filler (%d threadgroups, %d fma per round): %.2f rounds per us\n", __func__, tg, inner, rpu);
     }
     const float r = rpu;
     pthread_mutex_unlock(&mtx);

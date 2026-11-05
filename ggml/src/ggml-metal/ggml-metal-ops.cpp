@@ -79,15 +79,15 @@ struct ggml_metal_op {
         host_overlap = ovl == nullptr || atoi(ovl) != 0;
         host_debug   = ovl != nullptr && atoi(ovl) > 1;
         // GGML_METAL_HOST_SPIN="threadgroups,rounds": GPU filler before waiting for a host op (off by default)
-        //   "threadgroups,cap,frac": adaptive, frac x the EMA of this stop's CPU time, at most cap rounds;
+        //   "threadgroups,cap,frac[,fma per round]": adaptive, frac x the EMA of this stop's CPU time, at most cap rounds;
         //   GGML_METAL_HOST_SPIN_RPU = rounds per us of the filler on this GPU (default 5.4, M1 Pro)
         if (const char * sp = getenv("GGML_METAL_HOST_SPIN")) {
-            if (sscanf(sp, "%d,%d,%f", &host_spin_tg, &host_spin_rounds, &host_spin_frac) < 2) { host_spin_tg = 0; host_spin_frac = 0.0f; }
+            if (sscanf(sp, "%d,%d,%f,%d", &host_spin_tg, &host_spin_rounds, &host_spin_frac, &host_spin_inner) < 2) { host_spin_tg = 0; host_spin_frac = 0.0f; }
         }
         if (const char * r = getenv("GGML_METAL_HOST_SPIN_RPU")) {
             host_spin_rpu = (float) atof(r);
         } else if (host_spin_frac > 0.0f) {
-            const float m = ggml_metal_device_host_spin_rpu(dev);   // measured on this GPU
+            const float m = ggml_metal_device_host_spin_rpu(dev, host_spin_tg, host_spin_inner);   // measured on this GPU
             if (m > 0.0f) { host_spin_rpu = m; }
         }
         host_ranges  = host_overlap ? ggml_mem_ranges_init(0) : nullptr;
@@ -179,6 +179,7 @@ struct ggml_metal_op {
     float             host_spin_frac = 0.0f;  // > 0: rounds = frac x (CPU time of this stop in recent tokens) x rounds per us
     float             host_spin_rpu = 5.4f;   // filler rounds per us at full clock: measured at start (M1 Pro ~5.4), or GGML_METAL_HOST_SPIN_RPU
     int               host_slot = -1;
+    int               host_spin_inner = 64;   // fma per round (4th field): fewer keeps fewer ALUs busy
     uint64_t          host_value   = 0;
     int               host_nodes   = 0; // nodes encoded between the signal and the wait
     bool              host_debug   = false;
@@ -321,7 +322,7 @@ static void ggml_metal_op_host_flush(ggml_metal_op_t ctx, int idx) {
             const float ema = g_host_ema_us[ctx->host_slot].load(std::memory_order_relaxed);
             rounds = std::min(rounds, (int) (ctx->host_spin_frac * ema * ctx->host_spin_rpu));
         }
-        uint32_t args[2] = { (uint32_t) (ctx->host_value + 1), (uint32_t) std::max(rounds, 0) };
+        uint32_t args[4] = { (uint32_t) (ctx->host_value + 1), (uint32_t) std::max(rounds, 0), (uint32_t) ctx->host_spin_inner, 0 };
         ggml_metal_buffer_id sink = flag;
         sink.offs = 64;
         ctx->enc = ctx->new_enc();

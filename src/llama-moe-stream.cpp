@@ -1214,9 +1214,9 @@ static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il
     //   rows are loaded if not resident, nearest layer first
     GGML_ASSERT(ggml_is_contiguous(pred));
     const int32_t ne = tgt0_ne;
-    GGML_ASSERT(ne <= 256 && pred->ne[0] % ne == 0);
+    GGML_ASSERT(ne <= 1024 && pred->ne[0] % ne == 0);
     const int64_t rows = pred->ne[0] / ne;
-    int32_t idx[256];
+    int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
     for (int64_t r = 0; r < rows && r < 4; r++) {
         auto * tgt = mgr->layer(il + 1 + (int32_t) r);
         const int32_t k = (int32_t) std::min<int64_t>(r == 0 ? mgr->n_prefetch : mgr->ahead2_k, ne);
@@ -1246,7 +1246,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         // one column per token of a small batch: the same passes for each, in order
         for (int64_t col = 0; col < ggml_nrows(pred); col++) {
         const float * lg = (const float *) pred->data + col * pred->ne[0];
-        int32_t idx[256];
+        int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids[llama_moe_stream::prob_candidates];
         float   pr [llama_moe_stream::prob_candidates];
         auto topk = [&](const float * l, int32_t k) {
@@ -1258,7 +1258,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
             for (int32_t j = 0; j < k; j++) { ids[j] = idx[j]; pr[j] = expf(l[idx[j]] - mx) / sum; }
         };
-        GGML_ASSERT(ne <= 256);
+        GGML_ASSERT(ne <= 1024);
         if (auto * next = mgr->layer(sl->il + 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
             if (decode1) {
                 for (const auto & w : mgr->q_prefetch) {
@@ -1319,10 +1319,10 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
         GGML_ASSERT(ggml_is_contiguous(pred2));
         const int32_t ne = (int32_t) sl->n_expert;
-        GGML_ASSERT(ne <= 256 && pred2->ne[0] == ne);
+        GGML_ASSERT(ne <= 1024 && pred2->ne[0] == ne);
         const int64_t rows2 = ggml_nrows(pred2);
         const int32_t k2 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
-        int32_t idx[256];
+        int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids2[llama_moe_stream::prob_candidates];
         float   pr2 [llama_moe_stream::prob_candidates];
         auto topk2 = [&](const float * l) {
@@ -1379,13 +1379,13 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     if (xtok != nullptr && a_ne1 == 1 && mgr->prob_policy) {
         GGML_ASSERT(xtok->type == GGML_TYPE_F32 && ggml_is_contiguous(xtok));
         const int32_t ne = (int32_t) sl->n_expert;
-        GGML_ASSERT(ne <= 256 && xtok->ne[0] == ne * (int64_t) (mgr->xtok_targets.size() + mgr->tok_targets.size()));
+        GGML_ASSERT(ne <= 1024 && xtok->ne[0] == ne * (int64_t) (mgr->xtok_targets.size() + mgr->tok_targets.size()));
         if (!mgr->tok_targets.empty()) {
             const float * xt = (const float *) xtok->data + ne * (int64_t) mgr->xtok_targets.size();
             mgr->tok_x38.assign(xt, xt + ne * (int64_t) mgr->tok_targets.size());
             mgr->tok_x38_valid = true;
         }
-        int32_t idx[256];
+        int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids[llama_moe_stream::prob_candidates];
         float   pr [llama_moe_stream::prob_candidates];
         for (size_t j = 0; j < mgr->xtok_targets.size(); j++) {

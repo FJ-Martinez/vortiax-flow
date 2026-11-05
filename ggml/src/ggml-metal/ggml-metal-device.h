@@ -364,7 +364,7 @@ void     ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_
 // shared flag the CPU sets to low32(value + 1) at the end of each host op (GPU filler during the stop)
 bool     ggml_metal_device_host_flag(ggml_metal_device_t dev, struct ggml_metal_buffer_id * out);
 // rounds per us of the GPU filler at full clock on this device (measured once)
-float    ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev);
+float    ggml_metal_device_host_spin_rpu(ggml_metal_device_t dev, int tg, int inner);
 // drop the pending host calls with lo <= value < hi (a graph encoded ahead and never committed),
 //   freeing their data with free_fn. Only with GGML_METAL_HOST_OPS_POLL (the listener's calls cannot be withdrawn)
 void     ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, uint64_t hi, void (*free_fn)(void *));

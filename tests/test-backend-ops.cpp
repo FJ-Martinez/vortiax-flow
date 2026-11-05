@@ -12821,6 +12821,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int idle : {0, 1000, 3000}) {
         test_cases.emplace_back(new test_mul_mat_id_layers(GGML_TYPE_Q2_0, 512, 10, 2560, 640, 1, false, idle));
     }
+    // Unsloth UD-IQ1_S dense mat-vecs (rows per threadgroup is exact): DeltaNet qkv 2560 -> 10240 and out 6144 -> 2560 (q5_K);
+    //   z 2560 -> 6144, Q 2560 -> 12288, merged Q+K+V 2560 -> 13312, attention out 6144 -> 2560 (q6_K)
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{10240, 2560}, {2560, 6144}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{6144, 2560}, {12288, 2560}, {13312, 2560}, {2560, 6144}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
     // dense mat-vec at Qwen3.8 shapes: z gate 2560 -> 6144 (q3_K), hyper-connection gate 320 -> 10240 (q8_0)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q3_K, GGML_TYPE_F32, 6144, 1, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, 1, 320, {1, 1}, {1, 1}));

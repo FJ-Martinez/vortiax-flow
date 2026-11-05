@@ -1341,6 +1341,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         }
         cb(mstream_pred, "ffn_moe_pred_next", il);
 
+        // early layers of the NEXT token from this router input at layer l0_from (LLAMA_MOE_STREAM_L0_FROM,
+        //   LLAMA_MOE_PRED_ROUTER0_FILE): layer 0 has no previous layer to predict it from
+        if (il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+            mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, cur);
+            cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+        }
+
         // staircase, as in qwen35moe: layer il+2 (and il+3 when AHEAD3_LAYERS lists it, stacked as a second row) guessed
         //   from this same router input with routers fitted for that distance; targets 0-2 come from the previous token
         if (il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
