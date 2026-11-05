@@ -534,7 +534,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        // LLAMA_MOE_TRACE_LAST_LAYER=1: the last layer keeps every token (crop right before the head instead), so the
+        //   predictor traces get its router input and logits per token; same output (rows are independent)
+        static const bool trace_last = getenv("LLAMA_MOE_TRACE_LAST_LAYER") != nullptr;
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !trace_last) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -570,7 +573,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    if (crop_after_nextn(inp_out_ids)) {
+    static const bool trace_last_head = getenv("LLAMA_MOE_TRACE_LAST_LAYER") != nullptr;
+    if (crop_after_nextn(inp_out_ids) || (trace_last_head && crop_before_nextn(inp_out_ids))) {
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
         res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
