@@ -1134,6 +1134,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+                // GGML_METAL_Q5K_NR0_1=1: the 1-row kernel (A/B of N_R0_Q5_K on other GPUs, same results)
+                static const bool q5k_nr1 = getenv("GGML_METAL_Q5K_NR0_1") != nullptr && atoi(getenv("GGML_METAL_Q5K_NR0_1")) != 0;
+                if (q5k_nr1) { nr0 = 1; suffix = "_nr1"; }
             } break;
         case GGML_TYPE_Q6_K:
             {

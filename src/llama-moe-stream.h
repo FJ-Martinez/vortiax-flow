@@ -334,6 +334,8 @@ struct llama_moe_stream {
     std::vector<float>      tok_x38;     // [targets][n_expert], saved at l0_from of the current token
     bool                    tok_x38_valid = false;
     bool                    tok_hint = true;
+    std::atomic<int>        hint_inflight{0};   // asynchronous token hints running (LLAMA_MOE_STREAM_HINT_ASYNC)
+    int64_t                 hint_late = 0;      //   of them, targets skipped because the layer already ran
     const ggml_tensor *     tok_embd = nullptr;
     ggml_context_ptr        pred_router0_ctx;
     ggml_backend_buffer_ptr pred_router0_buf;

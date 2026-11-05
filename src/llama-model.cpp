@@ -1,5 +1,9 @@
 #include "llama-model.h"
 
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -3947,20 +3951,15 @@ void llama_moe_stream_set_compact_logits(const llama_model * model, bool on) {
     }
 }
 
-bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
-    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
-    if (!mgr || mgr->tok_targets.empty() || !mgr->tok_x38_valid || mgr->tok_embd == nullptr) {
-        return false;
-    }
+// the work of llama_moe_stream_hint_token: the embedding row and the logits are computed without the manager lock (the
+//   host ops need it); the lock is only taken to read the layer-l0_from part and to issue the prefetches. step0: the steps of
+//   the target layers when the hint was asked (asynchronous mode), a target that ran since then is skipped (too late)
+static bool llama_moe_stream_hint_token_impl(llama_moe_stream * mgr, llama_token token, const std::vector<int64_t> & step0) {
     const ggml_tensor * te = mgr->tok_embd;
-    if (token < 0 || token >= te->ne[1] || te->buffer == nullptr || !ggml_backend_buffer_is_host(te->buffer)) {
-        return false;
-    }
     const int64_t n_embd = te->ne[0];
     std::vector<float> x(n_embd);
     const auto * tr = ggml_get_type_traits(te->type);
     const char * row = (const char *) te->data + (size_t) token * te->nb[1];
-    const int64_t t_row0 = ggml_time_us();
     if (te->type == GGML_TYPE_F32) {
         memcpy(x.data(), row, n_embd * sizeof(float));
     } else if (tr->to_float) {
@@ -3968,36 +3967,28 @@ bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
     } else {
         return false;
     }
-    const int64_t t_row1 = ggml_time_us();
     double ss = 0.0;
     for (float v : x) { ss += (double) v * v; }
     const float sc = 1.0f / sqrtf((float) (ss / n_embd) + 1e-6f);
     for (float & v : x) { v *= sc; }
-    const int32_t ne = (int32_t) (mgr->tok_x38.size() / mgr->tok_targets.size());
-    const int64_t t_lock0 = ggml_time_us();
-    std::lock_guard<std::mutex> lk(mgr->mtx);
-    const int64_t t_lock1 = ggml_time_us();
-    struct ev_on_exit {   // timing line of the hint in the event log: row read, wait for the manager lock, computation
-        llama_moe_stream * m; int64_t r0, r1, l0, l1;
-        ~ev_on_exit() { if (m->ev_active() && m->ev_t0 != 0) { m->ev_add("H t=%.3f tok=%lld row=%.3f mlock=%.3f lock=%.3f calc=%.3f", m->ev_ms(r0),
-            (long long) m->ev_tok, (r1 - r0) / 1000.0, (l0 - r1) / 1000.0, (l1 - l0) / 1000.0, (ggml_time_us() - l1) / 1000.0); } }
-    } ev_exit { mgr, t_row0, t_row1, t_lock0, t_lock1 };
-    if (!mgr->tok_x38_valid || !mgr->tok_hint) { mgr->tok_x38_valid = false; return false; }
-    mgr->tok_x38_valid = false;
-    std::vector<float> l(ne);
-    int32_t idx[256];
-    int32_t ids[llama_moe_stream::prob_candidates];
-    float   pr [llama_moe_stream::prob_candidates];
-    for (size_t j = 0; j < mgr->tok_targets.size(); j++) {
-        auto * nl = mgr->layer(mgr->tok_targets[j]);
-        if (nl == nullptr) { continue; }
+    std::vector<float> x38;
+    {
+        std::lock_guard<std::mutex> lk(mgr->mtx);
+        if (!mgr->tok_x38_valid || !mgr->tok_hint) { mgr->tok_x38_valid = false; return false; }
+        mgr->tok_x38_valid = false;
+        x38 = mgr->tok_x38;
+    }
+    const size_t n_tg = mgr->tok_targets.size();
+    const int32_t ne = (int32_t) (x38.size() / n_tg);
+    GGML_ASSERT(ne <= 1024);
+    std::vector<float> l((size_t) ne * n_tg);
+    for (size_t j = 0; j < n_tg; j++) {
         const float * be = mgr->tok_be.data() + j * (size_t) ne * n_embd;
-        float mx = -INFINITY;
         for (int32_t e = 0; e < ne; e++) {
             const float * w = be + (size_t) e * n_embd;
             float acc = 0.0f;
 #if defined(__ARM_NEON)
-            // NEON with 4 independent accumulators: the scalar loop cost ~3.5 ms/token on the Mac (blocking before the decode)
+            // NEON with 4 independent accumulators: the scalar loop cost ~3.5 ms/token on the Mac
             float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
             int64_t i = 0;
             for (; i + 16 <= n_embd; i += 16) {
@@ -4011,18 +4002,70 @@ bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
 #else
             for (int64_t i = 0; i < n_embd; i++) { acc += w[i] * x[i]; }
 #endif
-            l[e] = mgr->tok_x38[j * ne + e] + acc;
-            mx = std::max(mx, l[e]);
+            l[j * ne + e] = x38[j * ne + e] + acc;
         }
+    }
+    int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
+    int32_t ids[llama_moe_stream::prob_candidates];
+    float   pr [llama_moe_stream::prob_candidates];
+    std::lock_guard<std::mutex> lk(mgr->mtx);
+    for (size_t j = 0; j < n_tg; j++) {
+        auto * nl = mgr->layer(mgr->tok_targets[j]);
+        if (nl == nullptr) { continue; }
+        if (j < step0.size() && step0[j] >= 0 && nl->step != step0[j]) {
+            mgr->hint_late++;   // the target layer already ran for this token
+            continue;
+        }
+        const float * lj = l.data() + j * ne;
+        float mx = -INFINITY;
+        for (int32_t e = 0; e < ne; e++) { mx = std::max(mx, lj[e]); }
         float sum = 0.0f;
-        for (int32_t e = 0; e < ne; e++) { sum += expf(l[e] - mx); idx[e] = e; }
+        for (int32_t e = 0; e < ne; e++) { sum += expf(lj[e] - mx); idx[e] = e; }
         const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
-        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t a, int32_t b) { return l[a] > l[b]; });
-        for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(l[idx[q]] - mx) / sum; }
-        // a one-ahead-like pass (horizon 1): its threshold and cap, and it may cancel what the layer-38 pass queued
+        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t a, int32_t b) { return lj[a] > lj[b]; });
+        for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(lj[idx[q]] - mx) / sum; }
+        // a one-ahead-like pass (horizon 1): its threshold and cap, and it may cancel what the layer-l0_from pass queued
         mgr->note_pred_locked(*nl, llama_moe_stream::PK_T, ids, k);
         mgr->prefetch_prob_locked(*nl, ids, pr, k, false);
     }
+    return true;
+}
+
+bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    if (!mgr || mgr->tok_targets.empty() || !mgr->tok_x38_valid || mgr->tok_embd == nullptr) {
+        return false;
+    }
+    const ggml_tensor * te = mgr->tok_embd;
+    if (token < 0 || token >= te->ne[1] || te->buffer == nullptr || !ggml_backend_buffer_is_host(te->buffer)) {
+        return false;
+    }
+    // LLAMA_MOE_STREAM_HINT_ASYNC=1: computed on another thread while the next token starts (the caller does not wait);
+    //   targets reached before it finishes are skipped
+    static const bool async = getenv("LLAMA_MOE_STREAM_HINT_ASYNC") != nullptr && atoi(getenv("LLAMA_MOE_STREAM_HINT_ASYNC")) != 0;
+    if (!async) {
+        return llama_moe_stream_hint_token_impl(mgr, token, {});
+    }
+    std::vector<int64_t> step0;
+    {
+        std::lock_guard<std::mutex> lk(mgr->mtx);
+        for (int32_t t : mgr->tok_targets) {
+            auto * nl = mgr->layer(t);
+            step0.push_back(nl ? nl->step : -1);
+        }
+    }
+    mgr->hint_inflight.fetch_add(1);
+#if defined(__APPLE__)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        llama_moe_stream_hint_token_impl(mgr, token, step0);
+        mgr->hint_inflight.fetch_sub(1);
+    });
+#else
+    std::thread([mgr, token, step0]() {
+        llama_moe_stream_hint_token_impl(mgr, token, step0);
+        mgr->hint_inflight.fetch_sub(1);
+    }).detach();
+#endif
     return true;
 }
 

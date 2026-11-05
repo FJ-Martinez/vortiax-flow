@@ -315,6 +315,8 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
 
 // stop and join the I/O workers before the cache buffers and files they use are destroyed
 llama_moe_stream::~llama_moe_stream() {
+    while (hint_inflight.load() > 0) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }   // async token hints
+    if (hint_late > 0) { LLAMA_LOG_INFO("%s: token hints too late for %lld targets\n", __func__, (long long) hint_late); }
     if (pred_recall) { recall_report(); }
     {
         std::lock_guard<std::mutex> lock(mtx);
