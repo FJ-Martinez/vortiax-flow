@@ -1818,6 +1818,23 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
 
 // type of one kind of prediction-matrix copy (diagnostics / tuning): LLAMA_MOE_PRED_TYPE_<KIND> = a ggml type name (f16,
 //   bf16, q8_0, q6_K, q5_K, q4_K, q3_K, q2_K); otherwise `def`. Kinds: N1, N2, N3, X (next-token rows), FUSED
+// router weights as f32: the GGUF keeps them in f32, or in bf16 when the repacker stored weights that are exact in bf16
+//   (vortiax.router_bf16); bf16 -> f32 is exact either way
+static bool llama_router_type_ok(const ggml_tensor * w) {
+    return w != nullptr && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16);
+}
+static void llama_router_get_f32(const ggml_tensor * w, std::vector<float> & dst) {
+    dst.resize(ggml_nelements(w));
+    if (w->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(w, dst.data(), 0, ggml_nbytes(w));
+        return;
+    }
+    GGML_ASSERT(w->type == GGML_TYPE_BF16);
+    std::vector<ggml_bf16_t> tmp(dst.size());
+    ggml_backend_tensor_get(w, tmp.data(), 0, ggml_nbytes(w));
+    ggml_bf16_to_fp32_row(tmp.data(), dst.data(), (int64_t) dst.size());
+}
+
 static ggml_type llama_moe_pred_type(const char * kind, ggml_type def) {
     const std::string key = std::string("LLAMA_MOE_PRED_TYPE_") + kind;
     const char * v = getenv(key.c_str());
@@ -2389,7 +2406,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ggml_backend_dev_t dev = nullptr;
             for (int il = 0; il < (int) layers.size(); ++il) {
                 const ggml_tensor * w = layers[il].ffn_gate_inp;
-                if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0) {
+                if (!llama_router_type_ok(w) || w->ne[0] % 32 != 0) {
                     continue;
                 }
                 routers[il] = ggml_new_tensor_2d(pctx, type, w->ne[0], w->ne[1]);
@@ -2447,7 +2464,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (learned[il].size() == ggml_row_size(learned_type, w->ne[0])*w->ne[1]) {
                         ggml_get_type_traits(learned_type)->to_float(learned[il].data(), src.data(), (int64_t) src.size());
                     } else {
-                        ggml_backend_tensor_get(w, src.data(), 0, ggml_nbytes(w));
+                        llama_router_get_f32(w, src);
                     }
                     dst.resize(ggml_nbytes(r));
                     if (type == GGML_TYPE_F16) {
@@ -2512,7 +2529,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (ggml_tensor * a = alias({ ly.wq, ly.wk, ly.wv }, "attn_qkv_merged", il)) { ly.wqkv = a; n_qkv++; }
                 }
                 // router + shared expert gate (both f32)
-                if (router_merge && ly.ffn_gate_inp && ly.ffn_gate_inp_shexp && ly.ffn_gate_inp->type == GGML_TYPE_F32) {
+                if (router_merge && ly.ffn_gate_inp && ly.ffn_gate_inp_shexp && llama_router_type_ok(ly.ffn_gate_inp)) {
                     if (ggml_tensor * a = alias({ ly.ffn_gate_inp, ly.ffn_gate_inp_shexp }, "router_shgate", il)) { rs[il] = a; n_rs++; }
                 }
                 // DeltaNet: alpha and beta (f32)
@@ -2621,7 +2638,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_t dev = nullptr;
         for (int il = 0; il < (int) layers.size(); ++il) {
             const ggml_tensor * w = layers[il].ffn_gate_inp;
-            if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0 ||
+            if (!llama_router_type_ok(w) || w->ne[0] % 32 != 0 ||
                     (hparams.is_recr(il) && !(il < (int) pimpl->moe_stream->ahead2_listed.size() && pimpl->moe_stream->ahead2_listed[il]))) {
                 continue;
             }
@@ -2684,7 +2701,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (learned[il].size() == ggml_row_size(learned_type, w->ne[0])*w->ne[1]) {
                     ggml_get_type_traits(learned_type)->to_float(learned[il].data(), src.data(), (int64_t) src.size());
                 } else {
-                    ggml_backend_tensor_get(w, src.data(), 0, ggml_nbytes(w));
+                    llama_router_get_f32(w, src);
                 }
                 dst.resize(ggml_nbytes(r));
                 if (type2 == GGML_TYPE_F16) {
@@ -2739,7 +2756,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_t dev = nullptr;
         for (int il = 0; il < (int) layers.size(); ++il) {
             const ggml_tensor * w = layers[il].ffn_gate_inp;
-            if (w == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] % 32 != 0 || !ms.ahead3_graph(il) || offs[il] < 0 ||
+            if (!llama_router_type_ok(w) || w->ne[0] % 32 != 0 || !ms.ahead3_graph(il) || offs[il] < 0 ||
                     hdr[2] != w->ne[0] || hdr[3] != w->ne[1]) {
                 continue;
             }

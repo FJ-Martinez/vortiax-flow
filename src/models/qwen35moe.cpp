@@ -705,7 +705,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
         if (rsg != nullptr) {
             shared_gate = ggml_view_2d(ctx0, rsg, 1, 1, rsg->nb[1], ggml_row_size(rsg->type, n_expert));   // last row
         } else {
-            shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            // in bf16 (repacker, vortiax.router_bf16) the prefill casts it to f32 first, as the router (see build_moe_ffn)
+            ggml_tensor * sg = model.layers[il].ffn_gate_inp_shexp;
+            if (sg->type == GGML_TYPE_BF16 && cur->ne[1] > 1) {
+                sg = ggml_cast(ctx0, sg, GGML_TYPE_F32);
+            }
+            shared_gate = build_lora_mm(sg, cur);
         }
         cb(shared_gate, "shared_expert_gate", il);
 
