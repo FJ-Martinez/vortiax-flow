@@ -1286,6 +1286,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    // MoE streaming prefetch: the router input of this layer (the hyper-connection mix, already normalized) through the
+    //   NEXT layer's router guesses its experts one layer ahead; it only decides what is read early, not what is computed
+    mstream_pred = nullptr;
+    mstream_pred_p = nullptr;
+    mstream_pred2 = nullptr;
+    mstream_pred2_p = nullptr;
+    mstream_pred_logits = nullptr;
+    mstream_xtok_logits = nullptr;
+    if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
+            model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] == 1) {
+        // the prediction copy of the router (f16 or q8_0) if there is one, else the router itself
+        ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
+        ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, 1]
+        cb(logits, "ffn_moe_pred_logits", il);
+        if (mstream->prob_policy && mstream->cpu_topk) {
+            mstream_pred = logits;   // softmax and top-k in the host op
+        } else if (mstream->prob_policy) {
+            const int64_t n_cand = std::min<int64_t>(llama_moe_stream::prob_candidates, logits->ne[0]);
+            mstream_pred = ggml_argsort_top_k(ctx0, logits, n_cand);
+            ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+            mstream_pred_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, probs->ne[0], probs->ne[1]), mstream_pred);
+            mstream_pred_p = ggml_reshape_2d(ctx0, mstream_pred_p, n_cand, 1);
+        } else {
+            mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+        }
+        cb(mstream_pred, "ffn_moe_pred_next", il);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
