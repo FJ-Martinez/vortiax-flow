@@ -197,6 +197,8 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
     if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
+    if (const char * ip = std::getenv("LLAMA_MOE_STREAM_IDLE_P")) { idle_p = (float) std::atof(ip); }
+    if (const char * ib = std::getenv("LLAMA_MOE_STREAM_IDLE_BUSY")) { idle_busy_max = std::atoi(ib); }
     if (const char * pw = std::getenv("LLAMA_MOE_STREAM_PROB_W")) {
         float w[6];
         if (std::sscanf(pw, "%f,%f,%f,%f,%f,%f", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]) == 6) {
@@ -398,6 +400,8 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_issue_us  .resize(n_slots, 0);
         sl->slot_origin    .resize(n_slots, 0);
         sl->slot_issue_p   .resize(n_slots, 0.0f);
+        sl->pass_p         .assign(sl->n_expert, 0.0f);
+        sl->pass_step      .assign(sl->n_expert, -1000000);
         sl->purge_step     .assign(sl->n_expert, -1000000);
         sl->purge_o        .assign(sl->n_expert, 0);
         sl->purge_c        .assign(sl->n_expert, 0);
@@ -541,11 +545,15 @@ void llama_moe_stream::worker_loop() {
     while (true) {
         auto demand_ok = [&]{ return !q_demand.empty(); };
         auto has_work = [&]{
-            return shutting_down || demand_ok() || prefetch_pick_locked() != q_prefetch.end();
+            return shutting_down || demand_ok() || prefetch_pick_locked() != q_prefetch.end() || idle_ready_locked();
         };
         cv_work.wait(lk, has_work);
         if (shutting_down) {
             break;
+        }
+        if (!demand_ok() && prefetch_pick_locked() == q_prefetch.end()) {
+            idle_promote_locked();   // the disk is free: one item of the idle queue takes a slot (or is discarded)
+            continue;
         }
 
         // demand loads stall the GPU right now; prefetches only when none is waiting
@@ -896,6 +904,50 @@ void llama_moe_stream::recall_report() const {
     }
 }
 
+bool llama_moe_stream::idle_ready_locked() const {
+    return !q_idle.empty() && q_demand.empty() && q_prefetch.empty() && n_busy < idle_busy_max;
+}
+
+void llama_moe_stream::idle_promote_locked() {
+    if (!idle_ready_locked()) { return; }
+    // the nearest layer first (deadline as in the prefetch queue), the most probable inside it
+    size_t bi = 0;
+    for (size_t i = 1; i < q_idle.size(); i++) {
+        const int32_t n = (int32_t) layers.size();
+        const int32_t da = ((int32_t) q_idle[i].sl->il - cur_il + n) % n, db = ((int32_t) q_idle[bi].sl->il - cur_il + n) % n;
+        if (da < db || (da == db && q_idle[i].p > q_idle[bi].p)) { bi = i; }
+    }
+    const idle_item w = q_idle[bi];
+    q_idle.erase(q_idle.begin() + bi);
+    auto & sl = *w.sl;
+    if (sl.expert_slot.count(w.expert)) { return; }   // already resident or loading
+    // the slot worth least: empty, else the resident with the lowest value of reuse; loading ones are never taken
+    int32_t v = -1; float vv = INFINITY;
+    for (uint32_t s = 0; s < sl.n_slots; s++) {
+        float val;
+        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { val = -1.0f; }
+        else if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { continue; }
+        else {
+            const int32_t e = sl.slot_expert[s];
+            const float rec = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
+            // as in the passes: what a pass of this token predicted is worth its P
+            const float pnow = sl.pass_step[e] == sl.step ? sl.pass_p[e] : 0.0f;
+            val = std::max(pnow, 0.5f * sigmoidf_(k_reuse_w[0]*log1pf((float) sl.route_hotness[e]) + k_reuse_w[1]*log1pf(rec) + k_reuse_w[2]));
+        }
+        if (val < vv) { vv = val; v = (int32_t) s; }
+    }
+    if (v < 0 || vv >= w.p) { n_idle_rejected++; return; }   // nothing here is worth less than this candidate
+    reserve_slot_locked(sl, w.expert, v);
+    sl.slot_origin[v] = w.horizon;
+    sl.slot_issue_p[v] = w.p;
+    sl.slot_prefetched[v] = 1;
+    sl.lst.cls_issued[std::min<int>(w.horizon, 3)][w.p >= 0.5f ? 0 : (w.p >= 0.15f ? 1 : 2)]++;
+    push_prefetch_locked({ &sl, w.expert, v, sl.slot_gen[v], -1, true });
+    stats.n_prefetch++;
+    sl.lst.prefetch++;
+    n_idle_issued++;
+}
+
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
 void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
@@ -922,6 +974,8 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
                       + k_prob_w[4]*prev + k_prob_w[5];
         cand_e[nc] = e;
         cand_p[nc] = sigmoidf_(z);
+        sl.pass_p[e] = cand_p[nc];
+        sl.pass_step[e] = sl.step;
         nc++;
     }
     // sort candidates by probability, descending (n <= 32: insertion sort)
@@ -989,6 +1043,9 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         val[s] = std::max(pnow, 0.5f*reuse);
     }
 
+    if (idle_p > 0.0f) {   // this pass (nearer, or the same distance with fresher data) replaces what was waiting for the layer
+        q_idle.erase(std::remove_if(q_idle.begin(), q_idle.end(), [&](const idle_item & w) { return w.sl == &sl; }), q_idle.end());
+    }
     int32_t issued = 0;
     // event log: what became of each candidate (I issued, R already resident/loading, T below the threshold,
     //   X over the per-pass cap, V no slot to take)
@@ -1001,6 +1058,16 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
     for (int32_t i = 0; i < nc && i < issue_max && issued < max_issue; i++) {
         if (cand_p[i] < tau) {
             for (int32_t j = i; j < nc; j++) { disp[j] = 'T'; }
+            if (idle_p > 0.0f && tau >= 0.0f) {
+                bool any = false;
+                for (int32_t j = i; j < nc && cand_p[j] >= idle_p; j++) {
+                    if (sl.expert_slot.count(cand_e[j])) { continue; }
+                    q_idle.push_back({ &sl, cand_e[j], cand_p[j], (uint8_t) horizon });
+                    n_idle_queued++;
+                    any = true;
+                }
+                if (any) { (work_epoch.fetch_add(1), cv_work.notify_one()); }
+            }
             break;
         }
         const int32_t e = cand_e[i];
@@ -1247,6 +1314,7 @@ void llama_moe_stream::print_stats() const {
                         iss[o][c], usd[o][c], 100.0*usd[o][c]/iss[o][c], pur[o][c], reg[o][c]);
             }
         } }
+        if (idle_p > 0.0f) { LLAMA_LOG_INFO("%s: moe stream: idle queue: queued %" PRId64 ", read %" PRId64 ", rejected %" PRId64 "\n", __func__, n_idle_queued, n_idle_issued, n_idle_rejected); }
         if (drop_passed) { LLAMA_LOG_INFO("%s: moe stream: dropped once their layer was decided = %" PRId64 "\n", __func__, dp); }
     }
     if (purge_p > 0.0f) {
@@ -1755,6 +1823,10 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         }
     }
 
+    if (mgr->idle_p > 0.0f) {   // this layer is decided: nothing waits for it any more
+        auto & qi = mgr->q_idle;
+        qi.erase(std::remove_if(qi.begin(), qi.end(), [&](const llama_moe_stream::idle_item & w) { return w.sl == sl; }), qi.end());
+    }
     // LLAMA_MOE_STREAM_DROP_PASSED: this layer is decided; what is still queued for it and was not selected only takes disk
     //   from the next layers (otherwise it stays at the back of the queue, for the next token)
     if (mgr->drop_passed && decode1) {

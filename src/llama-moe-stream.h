@@ -97,6 +97,8 @@ struct llama_moe_stream_layer {
     // event log (LLAMA_MOE_STREAM_EVLOG): who asked for the slot (0 demand, 1 one-layer-ahead, 2 two-layers-ahead)
     //   and when its read started / finished
     std::vector<uint8_t>                 slot_origin;
+    std::vector<float>                   pass_p;       // [n_expert] P of the latest pass that had it as a candidate
+    std::vector<int64_t>                 pass_step;    // [n_expert] step of that pass
     std::vector<float>                   slot_issue_p; // [n_slots] P(selected) when the prefetch was issued
     std::vector<int64_t>                 purge_step;   // [n_expert] step of its last purge
     std::vector<uint8_t>                 purge_o, purge_c; // [n_expert] pass and class of that purge
@@ -384,6 +386,16 @@ struct llama_moe_stream {
     // the next-token prediction of layers >= 1 only takes free slots or experts not used in the last xtok_cold_steps tokens
     //   (LLAMA_MOE_STREAM_XTOK_COLD): otherwise its reservations evict experts those layers are still using
     int32_t xtok_cold_steps = 8;
+    // idle queue (LLAMA_MOE_STREAM_IDLE_P = p, 0 = off): candidates between p and the pass threshold wait here without a
+    //   slot; the slot is taken only when the disk is free (other queues empty and at most idle_busy_max reads in flight), so
+    //   what waits evicts nothing. Each pass replaces the entries of its target layer; they die when the layer is decided
+    struct idle_item { llama_moe_stream_layer * sl; int32_t expert; float p; uint8_t horizon; };
+    std::vector<idle_item> q_idle;
+    float   idle_p = 0.0f;
+    int32_t idle_busy_max = 3;
+    int64_t n_idle_queued = 0, n_idle_issued = 0, n_idle_rejected = 0;
+    bool    idle_ready_locked() const;
+    void    idle_promote_locked();
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
     int32_t cold_guard = 0; // set by the caller for one pass
