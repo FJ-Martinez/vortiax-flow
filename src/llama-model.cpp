@@ -2630,7 +2630,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // routers of the two-layers-ahead prediction (LLAMA_MOE_STREAM_AHEAD2): only the full-attention layers, fitted
     //   offline on the state two layers earlier (same file format as LLAMA_MOE_PRED_ROUTER_FILE, layer index = TARGET
     //   layer, from LLAMA_MOE_PRED_ROUTER2_FILE); without data a layer keeps a plain f16 copy of its router
-    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0) {
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 && !pimpl->moe_stream->pred_cpu) {
         // same format as the one-layer-ahead copy (LLAMA_MOE_PRED_ROUTER: f16 by default)
         const char * env2 = getenv("LLAMA_MOE_PRED_ROUTER");
         const std::string fmt2 = env2 ? env2 : "f16";
@@ -2727,7 +2727,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // three-layers-ahead routers (staircase): only the target layers listed in AHEAD3_LAYERS and present
     //   in LLAMA_MOE_PRED_ROUTER3_FILE (VPR1/VPR2, index = target layer); no plain-router fallback (it predicts badly from
     //   three layers back): a layer without data has no three-ahead pass
-    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 &&
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 && !pimpl->moe_stream->pred_cpu &&
             std::any_of(pimpl->moe_stream->ahead3_listed.begin(), pimpl->moe_stream->ahead3_listed.end(), [](uint8_t v) { return v != 0; })) {
         auto & ms = *pimpl->moe_stream;
         const char * env3 = getenv("LLAMA_MOE_PRED_ROUTER");

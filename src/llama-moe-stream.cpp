@@ -7,6 +7,10 @@
 
 #include "ggml-backend.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
@@ -197,6 +201,8 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
     if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
+    if (const char * pc = std::getenv("LLAMA_MOE_PRED_CPU")) { pred_cpu = std::atoi(pc) != 0; }
+    if (pred_cpu) { pred_cpu_load(); }
     if (const char * ip = std::getenv("LLAMA_MOE_STREAM_IDLE_P")) { idle_p = (float) std::atof(ip); }
     if (const char * ib = std::getenv("LLAMA_MOE_STREAM_IDLE_BUSY")) { idle_busy_max = std::atoi(ib); }
     if (const char * pw = std::getenv("LLAMA_MOE_STREAM_PROB_W")) {
@@ -339,6 +345,17 @@ llama_moe_stream::~llama_moe_stream() {
     cv_pass.notify_all();
     if (pass_thread.joinable()) {
         pass_thread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        pc_stop = true;
+    }
+    pc_cv.notify_all();
+    if (pc_thread.joinable()) {
+        pc_thread.join();
+    }
+    for (auto * f : { &pc_f2, &pc_f3 }) {
+        if (f->map) { munmap(f->map, f->size); }
     }
 }
 
@@ -904,6 +921,96 @@ void llama_moe_stream::recall_report() const {
     }
 }
 
+void llama_moe_stream::pred_cpu_load() {
+    auto load = [&](const char * env, pred_cpu_file & f) {
+        const char * path = std::getenv(env);
+        const int fd = path ? open(path, O_RDONLY) : -1;
+        if (fd < 0) { return; }
+        const off_t sz = lseek(fd, 0, SEEK_END);
+        void * m = mmap(nullptr, (size_t) sz, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) { return; }
+        const char * p = (const char *) m;
+        if (sz < 16 || memcmp(p, "VPR1", 4) != 0) { munmap(m, (size_t) sz); return; }
+        int32_t h[3]; memcpy(h, p + 4, 12);
+        f.map = m; f.size = (size_t) sz; f.rows.assign(layers.size(), nullptr);
+        pc_n_in = h[1]; pc_n_out = h[2];
+        size_t off = 16;
+        for (int32_t l = 0; l < h[0]; l++) {
+            int32_t has = 0; memcpy(&has, p + off, 4); off += 4;
+            if (has) {
+                if ((size_t) l < f.rows.size()) { f.rows[l] = (const uint16_t *) (p + off); }
+                off += (size_t) h[1] * h[2] * 2;
+            }
+        }
+    };
+    load("LLAMA_MOE_PRED_ROUTER2_FILE", pc_f2);
+    load("LLAMA_MOE_PRED_ROUTER3_FILE", pc_f3);
+    LLAMA_LOG_INFO("%s: MoE n-2/n-3 predictions on the CPU (%d x %d, mapped files)\n", __func__, pc_n_out, pc_n_in);
+}
+
+void llama_moe_stream::pred_cpu_main() {
+#if defined(__APPLE__)
+    pthread_setname_np("moe-predcpu");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    const int32_t ne = pc_n_out, nd = pc_n_in;
+    std::vector<float> lg(ne);
+    std::vector<int32_t> idx(ne);
+    int32_t ids[prob_candidates];
+    float   pr [prob_candidates];
+    std::unique_lock<std::mutex> lk(mtx);
+    for (;;) {
+        pc_cv.wait(lk, [&]{ return pc_stop || !pc_q.empty(); });
+        if (pc_q.empty()) { break; }
+        pred_cpu_job j = std::move(pc_q.front());
+        pc_q.pop_front();
+        for (int d = 2; d <= 3; d++) {
+            const int32_t t = j.il + d;
+            const pred_cpu_file & f = d == 2 ? pc_f2 : pc_f3;
+            if ((size_t) t >= layers.size() || (size_t) t >= f.rows.size() || f.rows[t] == nullptr || !layer(t)) { continue; }
+            if (d == 2 ? !(ahead2_on(t) && t >= 3) : !ahead3_graph(t)) { continue; }
+            lk.unlock();
+            const int64_t t0 = ggml_time_us();
+            const uint16_t * m = f.rows[t];
+            for (int32_t r = 0; r < ne; r++) {
+                const uint16_t * p = m + (size_t) r * nd;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+                float32x4_t a = vdupq_n_f32(0), b = a;
+                int32_t c = 0;
+                for (; c + 8 <= nd; c += 8) {
+                    const float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(p + c));
+                    a = vfmaq_f32(a, vcvt_f32_f16(vget_low_f16(v)),  vld1q_f32(j.x.data() + c));
+                    b = vfmaq_f32(b, vcvt_f32_f16(vget_high_f16(v)), vld1q_f32(j.x.data() + c + 4));
+                }
+                lg[r] = vaddvq_f32(vaddq_f32(a, b));
+#else
+                float acc = 0.0f;
+                for (int32_t c = 0; c < nd; c++) { acc += ggml_fp16_to_fp32(p[c]) * j.x[c]; }
+                lg[r] = acc;
+#endif
+            }
+            float mx = lg[0];
+            for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, lg[i]); }
+            float sum = 0.0f;
+            for (int32_t i = 0; i < ne; i++) { sum += expf(lg[i] - mx); idx[i] = i; }
+            const int32_t k = std::min<int32_t>(prob_candidates, ne);
+            std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t x, int32_t y) { return lg[x] > lg[y]; });
+            for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(lg[idx[q]] - mx) / sum; }
+            const int64_t dt = ggml_time_us() - t0;
+            lk.lock();
+            pc_us += dt;
+            auto * nl = layer(t);
+            if (nl->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; continue; }   // its layer was already decided
+            note_pred_locked(*nl, d == 2 ? PK_N2 : PK_N3, ids, k);
+            pass3 = d == 3;
+            prefetch_prob_locked(*nl, ids, pr, k, true);
+            pass3 = false;
+            pc_done++;
+        }
+    }
+}
+
 bool llama_moe_stream::idle_ready_locked() const {
     return !q_idle.empty() && q_demand.empty() && q_prefetch.empty() && n_busy < idle_busy_max;
 }
@@ -1314,6 +1421,7 @@ void llama_moe_stream::print_stats() const {
                         iss[o][c], usd[o][c], 100.0*usd[o][c]/iss[o][c], pur[o][c], reg[o][c]);
             }
         } }
+        if (pred_cpu) { LLAMA_LOG_INFO("%s: moe stream: n-2/n-3 on the CPU: %" PRId64 " passes, %" PRId64 " too late, %.0f us per pass\n", __func__, pc_done, pc_late, (pc_done + pc_late) > 0 ? (double) pc_us / (pc_done + pc_late) : 0.0); }
         if (idle_p > 0.0f) { LLAMA_LOG_INFO("%s: moe stream: idle queue: queued %" PRId64 ", read %" PRId64 ", rejected %" PRId64 "\n", __func__, n_idle_queued, n_idle_issued, n_idle_rejected); }
         if (drop_passed) { LLAMA_LOG_INFO("%s: moe stream: dropped once their layer was decided = %" PRId64 "\n", __func__, dp); }
     }
@@ -1447,7 +1555,14 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     }
 
     // two layers ahead from raw logits (cpu_topk): rows = n-2 target, and the n-3 one when stacked; softmax and top-k here
-    if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
+    if (pred2 != nullptr && mgr->pred_cpu && pred2->type == GGML_TYPE_F32 && a_ne1 == 1 && ggml_nelements(pred2) == mgr->pc_n_in) {
+        // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading
+        const float * x = (const float *) pred2->data;
+        auto * l2 = mgr->layer(sl->il + 2); auto * l3 = mgr->layer(sl->il + 3);
+        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1 });
+        if (!mgr->pc_thread.joinable()) { mgr->pc_thread = std::thread([mgr]{ mgr->pred_cpu_main(); }); }
+        mgr->pc_cv.notify_one();
+    } else if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
         GGML_ASSERT(ggml_is_contiguous(pred2));
         const int32_t ne = (int32_t) sl->n_expert;
         GGML_ASSERT(ne <= 1024 && pred2->ne[0] == ne);

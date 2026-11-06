@@ -396,6 +396,22 @@ struct llama_moe_stream {
     int64_t n_idle_queued = 0, n_idle_issued = 0, n_idle_rejected = 0;
     bool    idle_ready_locked() const;
     void    idle_promote_locked();
+    // LLAMA_MOE_PRED_CPU=1: the n-2 and n-3 predictions run on the CPU instead of the GPU, from the VPR1 files mapped read-only
+    //   (LLAMA_MOE_PRED_ROUTER2_FILE / ROUTER3_FILE, no Metal memory). The stop copies the router input; a thread of its own
+    //   computes the logits without the lock and takes it only to issue the prefetches. Late results are dropped
+    bool    pred_cpu = false;
+    struct pred_cpu_file { void * map = nullptr; size_t size = 0; std::vector<const uint16_t *> rows; };
+    pred_cpu_file pc_f2, pc_f3;
+    int32_t pc_n_in = 0, pc_n_out = 0;
+    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; };
+    std::deque<pred_cpu_job> pc_q;
+    std::thread pc_thread;
+    std::condition_variable pc_cv;
+    bool    pc_stop = false;
+    int64_t pc_done = 0, pc_late = 0;
+    int64_t pc_us = 0;
+    void    pred_cpu_load();
+    void    pred_cpu_main();
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
     int32_t cold_guard = 0; // set by the caller for one pass

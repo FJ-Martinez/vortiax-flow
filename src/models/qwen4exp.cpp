@@ -594,6 +594,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
     if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact)) {
         const int64_t n_keep = mstream->vocab_head->ne[1];
+        cb(cur, "head_input", -1);
         ggml_tensor * lk = build_lora_mm(mstream->vocab_head, cur);   // [n_keep, n_out]
         if (params.vocab_compact) {
             cur = lk;
@@ -1350,7 +1351,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
         // staircase, as in qwen35moe: layer il+2 (and il+3 when AHEAD3_LAYERS lists it, stacked as a second row) guessed
         //   from this same router input with routers fitted for that distance; targets 0-2 come from the previous token
-        if (il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
+        if (mstream->pred_cpu && mstream->cpu_topk && il + 2 < n_layer) {
+            mstream_pred2 = cur;   // LLAMA_MOE_PRED_CPU: the host op hands the router input to the n-2/n-3 thread
+        } else if (il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
                 il + 2 < n_layer && mstream->layer(il + 2) && (!hparams.is_recr(il + 2) || mstream->ahead2_listed[il + 2]) &&
                 model.layers[il + 2].ffn_gate_inp != nullptr) {
             ggml_tensor * w2 = mstream->pred_router2_for(il + 2);
