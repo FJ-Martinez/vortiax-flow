@@ -195,6 +195,8 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
         }
     }
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
+    if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
+    if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
     if (const char * pw = std::getenv("LLAMA_MOE_STREAM_PROB_W")) {
         float w[6];
         if (std::sscanf(pw, "%f,%f,%f,%f,%f,%f", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]) == 6) {
@@ -395,6 +397,10 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_prefetched.resize(n_slots, 0);
         sl->slot_issue_us  .resize(n_slots, 0);
         sl->slot_origin    .resize(n_slots, 0);
+        sl->slot_issue_p   .resize(n_slots, 0.0f);
+        sl->purge_step     .assign(sl->n_expert, -1000000);
+        sl->purge_o        .assign(sl->n_expert, 0);
+        sl->purge_c        .assign(sl->n_expert, 0);
         sl->slot_start_us  .resize(n_slots, 0);
         sl->slot_done_us   .resize(n_slots, 0);
         sl->evict_step     .assign(n_expert, INT64_MIN / 2);
@@ -890,6 +896,8 @@ void llama_moe_stream::recall_report() const {
     }
 }
 
+static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
+
 void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
     const int32_t max_issue = 16;
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
@@ -928,6 +936,33 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         sl.last_cand_e.assign(cand_e, cand_e + nc);
         sl.last_cand_p.assign(cand_p, cand_p + nc);
         sl.last_cand_step = sl.step;
+    }
+
+    // purge (LLAMA_MOE_STREAM_PURGE = p, 0 = off): a prefetch issued by a farther pass (n-3, n-2, next-token) that is still
+    //   queued (no worker has claimed it) and that this nearer pass finds below p is dropped - the disk was going to read an
+    //   expert this layer will likely not use. Its slot becomes empty (the generation bump makes the queued work stale)
+    if (purge_p > 0.0f) {
+        for (uint32_t s = 0; s < sl.n_slots; s++) {
+            if (sl.slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl.slot_claimed[s] || sl.slot_origin[s] <= horizon ||
+                    !sl.slot_prefetched[s]) {
+                continue;
+            }
+            const int32_t e = sl.slot_expert[s];
+            float pnow = 0.0f;
+            for (int32_t i = 0; i < nc; i++) {
+                if (cand_e[i] == e) { pnow = cand_p[i]; break; }
+            }
+            if (pnow >= purge_p) { continue; }
+            const int o = std::min<int>(sl.slot_origin[s], 3), c = moe_p_class(sl.slot_issue_p[s]);
+            sl.lst.cls_purged[o][c]++;
+            sl.purge_step[e] = sl.step; sl.purge_o[e] = (uint8_t) o; sl.purge_c[e] = (uint8_t) c;
+            sl.expert_slot.erase(e);
+            sl.slot_expert[s] = -1;
+            sl.slot_state[s]  = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl.slot_prefetched[s] = 0;
+            sl.slot_gen[s]++;
+            sl.lst.purged++;
+        }
     }
 
     // value of keeping each slot: empty = -1, loading = +inf, resident = max(P now, 0.5*P reuse soon)
@@ -1003,6 +1038,8 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         }
         reserve_slot_locked(sl, e, v);
         sl.slot_origin[v] = (uint8_t) horizon;
+        sl.slot_issue_p[v] = cand_p[i];
+        sl.lst.cls_issued[std::min(horizon, 3)][moe_p_class(cand_p[i])]++;
         if (ahead2) { sl.lst.a2_issued++; }
         sl.slot_prefetched[v] = 1;
         push_prefetch_locked({ &sl, e, v, sl.slot_gen[v], -1, prio_hi > 0.0f && cand_p[i] < prio_hi });
@@ -1054,7 +1091,7 @@ int32_t llama_moe_stream::get_layer_stats(llama_moe_stream_layer_stats * out, in
         if (out && n < n_max) {
             out[n] = { sl->il, sl->n_slots, sl->lst.calls, sl->lst.hit, sl->lst.miss, sl->lst.late, sl->lst.stall_us,
                        sl->lst.prefetch, sl->lst.prefetch_used, sl->lst.ahead_sum, sl->lst.ahead_n,
-                       sl->lst.late_queued, sl->lst.late_age_us, sl->lst.late_other_ahead, sl->lst.miss_not_cand,
+                       /*cancelled (no cancellation since the v0.8 port) =*/ 0, sl->lst.late_queued, sl->lst.late_age_us, sl->lst.late_other_ahead, sl->lst.miss_not_cand,
                        sl->lst.miss_low_p, sl->lst.miss_pref_evicted, sl->lst.miss_evicted_recent, sl->lst.stall_late_us,
                        sl->lst.stale_ahead_sum, sl->lst.stale_ahead_n, sl->lst.late_busy_demand, sl->lst.late_busy_sure,
                        sl->lst.late_busy_low, sl->lst.io_n, sl->lst.io_start_us, sl->lst.io_read_us,
@@ -1193,6 +1230,30 @@ void llama_moe_stream::print_stats() const {
     LLAMA_LOG_INFO("%s: moe stream: prefetch = %" PRId64 " issued, %" PRId64 " used (%.1f%%), read %.1f MiB in %.1f ms of I/O-thread time\n",
             __func__, stats.n_prefetch, stats.n_prefetch_used, stats.n_prefetch > 0 ? 100.0*stats.n_prefetch_used/stats.n_prefetch : 0.0,
             stats.bytes_read/1048576.0, stats.t_io_us/1000.0);
+    {
+        int64_t iss[4][3] = {}, usd[4][3] = {}, pur[4][3] = {}, reg[4][3] = {}, dp = 0;
+        for (const auto & l : layers) {
+            if (!l) { continue; }
+            dp += l->lst.dropped_passed;
+            for (int o = 0; o < 4; o++) { for (int c = 0; c < 3; c++) {
+                iss[o][c] += l->lst.cls_issued[o][c]; usd[o][c] += l->lst.cls_used[o][c];
+                pur[o][c] += l->lst.cls_purged[o][c]; reg[o][c] += l->lst.cls_regret[o][c];
+            } }
+        }
+        static const char * cn[3] = { "P>=0.5", "0.15-0.5", "P<0.15" };
+        for (int o = 1; o < 4; o++) { for (int c = 0; c < 3; c++) {
+            if (iss[o][c] > 0) {
+                LLAMA_LOG_INFO("%s: moe stream: pass n-%d %-8s issued %" PRId64 " used %" PRId64 " (%.1f%%) purged %" PRId64 " (needed after all %" PRId64 ")\n", __func__, o, cn[c],
+                        iss[o][c], usd[o][c], 100.0*usd[o][c]/iss[o][c], pur[o][c], reg[o][c]);
+            }
+        } }
+        if (drop_passed) { LLAMA_LOG_INFO("%s: moe stream: dropped once their layer was decided = %" PRId64 "\n", __func__, dp); }
+    }
+    if (purge_p > 0.0f) {
+        int64_t np = 0;
+        for (const auto & l : layers) { if (l) { np += l->lst.purged; } }
+        LLAMA_LOG_INFO("%s: moe stream: purged = %" PRId64 " queued prefetches dropped by a nearer pass (P < %.3f)\n", __func__, np, purge_p);
+    }
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",
                 __func__, stats.n_wave_calls, stats.n_waves_run, stats.n_preload_issued, stats.n_preload_ready, stats.t_stall_wave_us/1000.0);
@@ -1645,6 +1706,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                     sl->lst.a2_used++;
                     if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { sl->lst.a2_late++; }
                 }
+                if (decode1) { sl->lst.cls_used[std::min<int>(sl->slot_origin[s], 3)][moe_p_class(sl->slot_issue_p[s])]++; }
                 sl->slot_prefetched[s] = 0;
                 mgr->stats.n_prefetch_used++;
                 if (decode1) { sl->lst.prefetch_used++; }
@@ -1669,6 +1731,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                 // the prediction for this layer was made at the previous layer's stop of this token (step - 1:
                 //   this layer's step was already advanced above)
                 const int64_t this_token = sl->step - 1;
+                if (sl->purge_step[e] == this_token) { sl->lst.cls_regret[sl->purge_o[e]][sl->purge_c[e]]++; }
                 if (sl->evict_step[e] >= this_token && sl->evict_was_pref[e]) {
                     sl->lst.miss_pref_evicted++;
                 } else if (sl->evict_step[e] >= this_token - 8) {
@@ -1689,6 +1752,22 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             waited = true;
             sl->keep[v] = 1;
             sl->demand_slots.push_back(v);
+        }
+    }
+
+    // LLAMA_MOE_STREAM_DROP_PASSED: this layer is decided; what is still queued for it and was not selected only takes disk
+    //   from the next layers (otherwise it stays at the back of the queue, for the next token)
+    if (mgr->drop_passed && decode1) {
+        for (uint32_t s = 0; s < sl->n_slots; s++) {
+            if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl->slot_claimed[s] || !sl->slot_prefetched[s]) { continue; }
+            const int32_t e = sl->slot_expert[s];
+            if (sl->touched[e]) { continue; }
+            sl->expert_slot.erase(e);
+            sl->slot_expert[s] = -1;
+            sl->slot_state[s]  = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl->slot_prefetched[s] = 0;
+            sl->slot_gen[s]++;
+            sl->lst.dropped_passed++;
         }
     }
 

@@ -75,6 +75,13 @@ struct llama_moe_stream_layer {
         int64_t io_n = 0, io_start_us = 0, io_read_us = 0, io_demand_n = 0, io_demand_start_us = 0;
         int64_t a2_issued = 0, a2_used = 0, a2_late = 0; // two-layers-ahead prefetch of this layer
         int64_t promoted = 0; // queued doubtful loads made sure by a later pass (deadline queue)
+        int64_t purged   = 0; // queued prefetches of farther passes dropped by a nearer one (LLAMA_MOE_STREAM_PURGE)
+        int64_t dropped_passed = 0; // queued prefetches dropped when their layer was decided (LLAMA_MOE_STREAM_DROP_PASSED)
+        // by pass (index = layers ahead, 1-3) and P at issue (0: P >= 0.5, 1: 0.15-0.5, 2: < 0.15)
+        int64_t cls_issued[4][3] = {};
+        int64_t cls_used[4][3]   = {};
+        int64_t cls_purged[4][3] = {};
+        int64_t cls_regret[4][3] = {}; // purged and then selected by the router in the same token
     } lst;
 
     int32_t  il       = -1;
@@ -90,6 +97,9 @@ struct llama_moe_stream_layer {
     // event log (LLAMA_MOE_STREAM_EVLOG): who asked for the slot (0 demand, 1 one-layer-ahead, 2 two-layers-ahead)
     //   and when its read started / finished
     std::vector<uint8_t>                 slot_origin;
+    std::vector<float>                   slot_issue_p; // [n_slots] P(selected) when the prefetch was issued
+    std::vector<int64_t>                 purge_step;   // [n_expert] step of its last purge
+    std::vector<uint8_t>                 purge_o, purge_c; // [n_expert] pass and class of that purge
     std::vector<int64_t>                 slot_start_us;
     std::vector<int64_t>                 slot_done_us;
     std::vector<uint8_t>                 slot_parts_left; // [n_slots] weights still being read (split loads)
@@ -374,6 +384,8 @@ struct llama_moe_stream {
     // the next-token prediction of layers >= 1 only takes free slots or experts not used in the last xtok_cold_steps tokens
     //   (LLAMA_MOE_STREAM_XTOK_COLD): otherwise its reservations evict experts those layers are still using
     int32_t xtok_cold_steps = 8;
+    bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
+    float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
     int32_t cold_guard = 0; // set by the caller for one pass
     // prediction kinds for the ranking diagnostics (LLAMA_MOE_PRED_RECALL=1 prints a table when the model is freed)
     enum { PK_N1 = 0, PK_N2, PK_N3, PK_X, PK_T, PK_COUNT };
