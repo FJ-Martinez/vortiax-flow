@@ -1784,7 +1784,12 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
     }
     std::vector<uint32_t> out(n_layer, 0);
     if (wsum <= 0.0) { return out; }
-    const uint32_t lo = std::min<uint32_t>(3*hparams.n_expert_used_max(), hparams.n_expert);
+    // smallest layer: 3 x top-k by default, so a multi-pass prefill wave can hold a token's experts. With a
+    // one-token batch there are no waves and LLAMA_MOE_STREAM_LAYER_MIN can go lower (at least top-k + 2)
+    uint32_t lo = std::min<uint32_t>(3*hparams.n_expert_used_max(), hparams.n_expert);
+    if (const char * lm = getenv("LLAMA_MOE_STREAM_LAYER_MIN")) {
+        lo = std::clamp<uint32_t>((uint32_t) std::max(0, atoi(lm)), hparams.n_expert_used_max() + 2, hparams.n_expert);
+    }
     const uint32_t hi = hparams.n_expert;
     auto fill = [&](double scale) {
         double bytes = 0.0;
