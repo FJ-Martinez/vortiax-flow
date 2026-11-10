@@ -970,6 +970,12 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+    // draft head in fewer bits (LLAMA_MTP_DRAFT_HEAD): same rows as the pruned head, only for the draft step
+    if (!layer.nextn.shared_head_head && mstream && mstream->mtp_draft_head &&
+            model.output == mstream->vocab_head) {
+        head_w = mstream->mtp_draft_head;
+        head_s = nullptr;
+    }
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);

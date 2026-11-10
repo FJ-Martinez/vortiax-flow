@@ -34,6 +34,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <thread>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -2940,6 +2941,64 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->moe_stream->vocab_buf.reset(vbuf);
         LLAMA_LOG_INFO("%s: pruned LM head from the GGUF: %lld of %lld tokens, %.1f MiB resident (full head not loaded)\n", __func__,
                 (long long) n_keep, (long long) n_vocab, ggml_nbytes(output) / 1048576.0);
+    }
+
+    // MTP draft head in fewer bits (LLAMA_MTP_DRAFT_HEAD = a ggml type name, e.g. q2_K or q3_K): requantized at load from
+    //   the pruned head, in chunks of rows on several threads (no imatrix: only types that do not require one)
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->vocab_head != nullptr) {
+        if (const char * env = getenv("LLAMA_MTP_DRAFT_HEAD")) {
+            ggml_type dtype = GGML_TYPE_COUNT;
+            for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+                const char * name = ggml_type_name((ggml_type) t);
+                if (name && strcmp(name, env) == 0 && ggml_get_type_traits((ggml_type) t)->from_float_ref != nullptr) { dtype = (ggml_type) t; }
+            }
+            ggml_tensor * src = pimpl->moe_stream->vocab_head;
+            const auto * src_tr = ggml_get_type_traits(src->type);
+            if (dtype == GGML_TYPE_COUNT || ggml_quantize_requires_imatrix(dtype) || src_tr->to_float == nullptr ||
+                    src->ne[0] % ggml_blck_size(dtype) != 0) {
+                LLAMA_LOG_WARN("%s: MTP draft head: unsupported type %s\n", __func__, env);
+            } else {
+                const int64_t t0 = ggml_time_us();
+                const int64_t n_per_row = src->ne[0], n_rows = src->ne[1];
+                ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+                ggml_context * dctx = ggml_init(ip);
+                ggml_tensor * dst = ggml_new_tensor_2d(dctx, dtype, n_per_row, n_rows);
+                ggml_format_name(dst, "output.kept_draft");
+                ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx,
+                        ggml_backend_dev_buffer_type(dev_layer((int) layers.size() - 1)));
+                if (dbuf == nullptr) {
+                    ggml_free(dctx);
+                    LLAMA_LOG_WARN("%s: MTP draft head: cannot allocate %.1f MiB\n", __func__, ggml_nbytes(dst) / 1048576.0);
+                } else {
+                    const int64_t chunk = 4096;
+                    const size_t src_rb = ggml_row_size(src->type, n_per_row), dst_rb = ggml_row_size(dtype, n_per_row);
+                    std::vector<uint8_t> qsrc(chunk * src_rb), qdst(chunk * dst_rb);
+                    std::vector<float> f32(chunk * n_per_row);
+                    const int n_thr = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+                    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk) {
+                        const int64_t nr = std::min(chunk, n_rows - r0);
+                        ggml_backend_tensor_get(src, qsrc.data(), r0 * src_rb, nr * src_rb);
+                        std::vector<std::thread> thr;
+                        const int64_t per = (nr + n_thr - 1) / n_thr;
+                        for (int k = 0; k < n_thr; k++) {
+                            const int64_t a = k * per, b = std::min(nr, a + per);
+                            if (a >= b) { break; }
+                            thr.emplace_back([&, a, b]() {
+                                src_tr->to_float(qsrc.data() + a * src_rb, f32.data() + a * n_per_row, (b - a) * n_per_row);
+                                ggml_quantize_chunk(dtype, f32.data(), qdst.data(), a * n_per_row, b - a, n_per_row, nullptr);
+                            });
+                        }
+                        for (auto & t : thr) { t.join(); }
+                        ggml_backend_tensor_set(dst, qdst.data(), r0 * dst_rb, nr * dst_rb);
+                    }
+                    pimpl->moe_stream->mtp_draft_head = dst;
+                    pimpl->moe_stream->mtp_draft_head_ctx.reset(dctx);
+                    pimpl->moe_stream->mtp_draft_head_buf.reset(dbuf);
+                    LLAMA_LOG_INFO("%s: MTP draft head %s -> %s: %.1f MiB (%.1f s)\n", __func__, ggml_type_name(src->type),
+                            ggml_type_name(dtype), ggml_nbytes(dst) / 1048576.0, (ggml_time_us() - t0) / 1e6);
+                }
+            }
+        }
     }
 
     // fused prediction matrices (LLAMA_MOE_STREAM_FUSED_PRED, see llama_moe_stream::pred_fused): per source layer il,

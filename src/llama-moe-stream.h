@@ -329,6 +329,11 @@ struct llama_moe_stream {
     //   whole per token)
     ggml_tensor *           vocab_head = nullptr;   // [n_embd, n_keep]
     ggml_tensor *           vocab_ids  = nullptr;   // [n_keep] I32
+    // copy of the pruned head in fewer bits for the MTP draft step only (LLAMA_MTP_DRAFT_HEAD=q2_K|q3_K|...): same rows and
+    //   order as vocab_head, so the compact logits map the same way; the verification keeps vocab_head
+    ggml_tensor *           mtp_draft_head = nullptr;
+    ggml_context_ptr        mtp_draft_head_ctx;
+    ggml_backend_buffer_ptr mtp_draft_head_buf;
     ggml_tensor *           vocab_full = nullptr;   // [1, n_vocab] F32, persistent, -inf outside the kept rows
     // compact logits - the graph returns only the n_keep logits of the kept tokens (no scatter into the
     //   full vocabulary, 0.44 ms on the iPhone) and the sampler maps positions to token ids with vocab_ids_host. Set by the
