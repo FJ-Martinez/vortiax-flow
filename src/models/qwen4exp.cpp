@@ -1351,8 +1351,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
         // staircase, as in qwen35moe: layer il+2 (and il+3 when AHEAD3_LAYERS lists it, stacked as a second row) guessed
         //   from this same router input with routers fitted for that distance; targets 0-2 come from the previous token
-        if (mstream->pred_cpu && mstream->cpu_topk && il + 2 < n_layer) {
-            mstream_pred2 = cur;   // LLAMA_MOE_PRED_CPU: the host op hands the router input to the n-2/n-3 thread
+        if (mstream->pred_cpu && mstream->cpu_topk && (il + 2 < n_layer || mstream->pc_reuse_on())) {
+            mstream_pred2 = cur;   // LLAMA_MOE_PRED_CPU: the host op hands the router input to the n-2/n-3 (and reuse) thread
         } else if (il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
                 il + 2 < n_layer && mstream->layer(il + 2) && (!hparams.is_recr(il + 2) || mstream->ahead2_listed[il + 2]) &&
                 model.layers[il + 2].ffn_gate_inp != nullptr) {

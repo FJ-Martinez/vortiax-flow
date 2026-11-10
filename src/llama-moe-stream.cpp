@@ -29,6 +29,20 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/resource.h>
+// libproc.h is not in the iOS SDK; the symbol is in libSystem on both platforms
+extern "C" int proc_pid_rusage(int pid, int flavor, rusage_info_t * buffer);
+#endif
+
+// Bytes this process has read from storage according to the kernel (includes page faults), for the event log.
+static int64_t llama_moe_stream_os_bytes_read() {
+#if defined(__APPLE__)
+    struct rusage_info_v2 ri;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *) &ri) == 0) { return (int64_t) ri.ri_diskio_bytesread; }
+#endif
+    return -1;
+}
 
 static bool moe_cache_cpu_writable(const ggml_tensor * cache); // see below
 
@@ -200,6 +214,23 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     }
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
     if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
+    if (const char * rw = std::getenv("LLAMA_MOE_STREAM_RERANK_W")) {
+        std::vector<float> w;
+        for (const char * q = rw; *q; ) {
+            char * end = nullptr;
+            const float v = std::strtof(q, &end);
+            if (end == q) { break; }
+            w.push_back(v);
+            q = (*end == ',') ? end + 1 : end;
+        }
+        if (w.size() == 24) {
+            rerank_w = w;
+            LLAMA_LOG_INFO("%s: one-layer-ahead P from the second-stage model (LLAMA_MOE_STREAM_RERANK_W)\n", __func__);
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_STREAM_RERANK_W needs 24 weights, got %zu: ignored\n", __func__, w.size());
+        }
+    }
+    if (const char * rf = std::getenv("LLAMA_MOE_STREAM_RERANK_FROM")) { rerank_from = std::max(0, std::atoi(rf)); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
     if (const char * pc = std::getenv("LLAMA_MOE_PRED_CPU")) { pred_cpu = std::atoi(pc) != 0; }
     if (pred_cpu) { pred_cpu_load(); }
@@ -411,6 +442,12 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_last_use.resize(n_slots, 0);
         sl->route_hotness.resize(n_expert, 0);
         sl->last_use_step.assign(n_expert, INT64_MIN / 2);
+        if (!rerank_w.empty()) {
+            sl->rr_p3.assign(n_expert, 0.0f); sl->rr_p2.assign(n_expert, 0.0f);
+            sl->rr_r3.assign(n_expert, 40);   sl->rr_r2.assign(n_expert, 40);
+            sl->rr_s3.assign(n_expert, -1);   sl->rr_s2.assign(n_expert, -1);
+            sl->rr_mstep.assign(n_expert, 0); sl->rr_use.assign(n_expert, 0); sl->rr_hi.assign(n_expert, 0);
+        }
         sl->seen         .resize(n_expert, 0);
         sl->keep         .resize(n_slots, 0);
         sl->slot_prefetched.resize(n_slots, 0);
@@ -712,7 +749,7 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
             const float rec  = (float) std::min<int64_t>(512, std::max<int64_t>(0, (sl.step - 1) - sl.last_use_step[e]));
             const float prev = sl.last_use_step[e] == sl.step - 2 ? 1.0f : 0.0f;
             float z = evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev;
-            if (sl.reuse_tok == decode_tok && (size_t) e < sl.reuse_lp.size()) { z += evict_w[3]*sl.reuse_lp[e]; }
+            if (sl.reuse_tok >= decode_tok && (size_t) e < sl.reuse_lp.size()) { z += evict_w[3]*sl.reuse_lp[e]; }
             if (z < best) { best = z; v = (int32_t) s; }
         }
         return v;
@@ -922,7 +959,7 @@ void llama_moe_stream::recall_report() const {
 }
 
 void llama_moe_stream::pred_cpu_load() {
-    auto load = [&](const char * env, pred_cpu_file & f) {
+    auto load = [&](const char * env, pred_cpu_file & f, int32_t & n_in, int32_t & n_out) {
         const char * path = std::getenv(env);
         const int fd = path ? open(path, O_RDONLY) : -1;
         if (fd < 0) { return; }
@@ -934,7 +971,7 @@ void llama_moe_stream::pred_cpu_load() {
         if (sz < 16 || memcmp(p, "VPR1", 4) != 0) { munmap(m, (size_t) sz); return; }
         int32_t h[3]; memcpy(h, p + 4, 12);
         f.map = m; f.size = (size_t) sz; f.rows.assign(layers.size(), nullptr);
-        pc_n_in = h[1]; pc_n_out = h[2];
+        n_in = h[1]; n_out = h[2];
         size_t off = 16;
         for (int32_t l = 0; l < h[0]; l++) {
             int32_t has = 0; memcpy(&has, p + off, 4); off += 4;
@@ -944,9 +981,22 @@ void llama_moe_stream::pred_cpu_load() {
             }
         }
     };
-    load("LLAMA_MOE_PRED_ROUTER2_FILE", pc_f2);
-    load("LLAMA_MOE_PRED_ROUTER3_FILE", pc_f3);
+    load("LLAMA_MOE_PRED_ROUTER2_FILE", pc_f2, pc_n_in, pc_n_out);
+    load("LLAMA_MOE_PRED_ROUTER3_FILE", pc_f3, pc_n_in, pc_n_out);
     LLAMA_LOG_INFO("%s: MoE n-2/n-3 predictions on the CPU (%d x %d, mapped files)\n", __func__, pc_n_out, pc_n_in);
+    {
+        int32_t r_out = 0;
+        load("LLAMA_MOE_PRED_REUSE_CPU_FILE", pc_fr, pc_r_in, r_out);
+        if (pc_fr.map != nullptr && (pc_n_in == 0 || pc_n_out == 0)) { pc_n_in = pc_r_in - 1; pc_n_out = r_out; }
+        if (pc_fr.map != nullptr && (pc_r_in != pc_n_in + 1 || r_out != pc_n_out)) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_PRED_REUSE_CPU_FILE is %d x %d, expected %d x %d (inputs + bias): ignored\n", __func__,
+                           r_out, pc_r_in, pc_n_out, pc_n_in + 1);
+            munmap(pc_fr.map, pc_fr.size); pc_fr = {};
+        }
+        if (pc_fr.map != nullptr) {
+            LLAMA_LOG_INFO("%s: MoE reuse prediction for the eviction on the CPU (LLAMA_MOE_PRED_REUSE_CPU_FILE)\n", __func__);
+        }
+    }
 }
 
 void llama_moe_stream::pred_cpu_main() {
@@ -959,10 +1009,56 @@ void llama_moe_stream::pred_cpu_main() {
     std::vector<int32_t> idx(ne);
     int32_t ids[prob_candidates];
     float   pr [prob_candidates];
+    // out[r] = row r of m (stride floats per row, f16) . x[0..nd)
+    auto matvec = [&](const uint16_t * m, size_t stride, const float * x, float * out) {
+        for (int32_t r = 0; r < ne; r++) {
+            const uint16_t * p = m + (size_t) r * stride;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+            float32x4_t a = vdupq_n_f32(0), b = a;
+            int32_t c = 0;
+            for (; c + 8 <= nd; c += 8) {
+                const float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(p + c));
+                a = vfmaq_f32(a, vcvt_f32_f16(vget_low_f16(v)),  vld1q_f32(x + c));
+                b = vfmaq_f32(b, vcvt_f32_f16(vget_high_f16(v)), vld1q_f32(x + c + 4));
+            }
+            float acc = vaddvq_f32(vaddq_f32(a, b));
+            for (; c < nd; c++) { acc += ggml_fp16_to_fp32(p[c]) * x[c]; }
+            out[r] = acc;
+#else
+            float acc = 0.0f;
+            for (int32_t c = 0; c < nd; c++) { acc += ggml_fp16_to_fp32(p[c]) * x[c]; }
+            out[r] = acc;
+#endif
+        }
+    };
     std::unique_lock<std::mutex> lk(mtx);
     for (;;) {
-        pc_cv.wait(lk, [&]{ return pc_stop || !pc_q.empty(); });
-        if (pc_q.empty()) { break; }
+        pc_cv.wait(lk, [&]{ return pc_stop || !pc_q.empty() || !pc_rq.empty(); });
+        if (pc_stop && pc_q.empty()) { break; }
+        if (pc_q.empty()) {
+            // nothing urgent: the reuse prediction of the oldest waiting layer (for its evictions until the next token ends)
+            pred_cpu_job j = std::move(pc_rq.front());
+            pc_rq.pop_front();
+            if (j.tok + 1 < decode_tok || (size_t) j.il >= pc_fr.rows.size() || pc_fr.rows[j.il] == nullptr || !layer(j.il)) {
+                pc_reuse_stale++;
+                continue;
+            }
+            lk.unlock();
+            const int64_t t0 = ggml_time_us();
+            const uint16_t * m = pc_fr.rows[j.il];
+            matvec(m, (size_t) pc_r_in, j.x.data(), lg.data());
+            for (int32_t r = 0; r < ne; r++) {
+                lg[r] = logf(std::max(lg[r] + ggml_fp16_to_fp32(m[(size_t) r * pc_r_in + nd]), 1e-3f));
+            }
+            const int64_t dt = ggml_time_us() - t0;
+            lk.lock();
+            auto * rl = layer(j.il);
+            rl->reuse_lp.assign(lg.begin(), lg.end());
+            rl->reuse_tok = j.tok + 1;
+            pc_reuse_done++;
+            pc_reuse_us += dt;
+            continue;
+        }
         pred_cpu_job j = std::move(pc_q.front());
         pc_q.pop_front();
         for (int d = 2; d <= 3; d++) {
@@ -973,23 +1069,7 @@ void llama_moe_stream::pred_cpu_main() {
             lk.unlock();
             const int64_t t0 = ggml_time_us();
             const uint16_t * m = f.rows[t];
-            for (int32_t r = 0; r < ne; r++) {
-                const uint16_t * p = m + (size_t) r * nd;
-#if defined(__ARM_NEON) && defined(__aarch64__)
-                float32x4_t a = vdupq_n_f32(0), b = a;
-                int32_t c = 0;
-                for (; c + 8 <= nd; c += 8) {
-                    const float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(p + c));
-                    a = vfmaq_f32(a, vcvt_f32_f16(vget_low_f16(v)),  vld1q_f32(j.x.data() + c));
-                    b = vfmaq_f32(b, vcvt_f32_f16(vget_high_f16(v)), vld1q_f32(j.x.data() + c + 4));
-                }
-                lg[r] = vaddvq_f32(vaddq_f32(a, b));
-#else
-                float acc = 0.0f;
-                for (int32_t c = 0; c < nd; c++) { acc += ggml_fp16_to_fp32(p[c]) * j.x[c]; }
-                lg[r] = acc;
-#endif
-            }
+            matvec(m, (size_t) nd, j.x.data(), lg.data());
             float mx = lg[0];
             for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, lg[i]); }
             float sum = 0.0f;
@@ -1007,6 +1087,10 @@ void llama_moe_stream::pred_cpu_main() {
             prefetch_prob_locked(*nl, ids, pr, k, true);
             pass3 = false;
             pc_done++;
+        }
+        if (pc_reuse_on()) {
+            if (pc_rq.size() >= 2 * layers.size()) { pc_rq.pop_front(); pc_reuse_stale++; }
+            pc_rq.push_back(std::move(j));
         }
     }
 }
@@ -1057,6 +1141,15 @@ void llama_moe_stream::idle_promote_locked() {
 
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
+// second-stage model: move an expert's history masks to step s (bit 0 = step s)
+static inline void moe_rr_advance(llama_moe_stream_layer & sl, int32_t e, int64_t s) {
+    const int64_t d = s - sl.rr_mstep[e];
+    if (d <= 0) { return; }
+    sl.rr_use[e] = d >= 64 ? 0 : sl.rr_use[e] << d;
+    sl.rr_hi[e]  = d >= 64 ? 0 : sl.rr_hi[e]  << d;
+    sl.rr_mstep[e] = s;
+}
+
 void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
     const int32_t max_issue = 16;
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
@@ -1091,6 +1184,49 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         int32_t j = i - 1;
         while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
         cand_e[j + 1] = e; cand_p[j + 1] = p;
+    }
+
+    // second-stage model (LLAMA_MOE_STREAM_RERANK_W): the farther passes leave what they saw; the nearest one rescores its
+    //   candidates with it and with each expert's recent history (same features as tools/predictor/study_rerank_candidates.py)
+    if (!rerank_w.empty() && !sl.rr_p3.empty() && (int32_t) sl.il >= rerank_from) {
+        for (int32_t i = 0; i < nc; i++) {
+            const int32_t e = cand_e[i];
+            if (horizon == 3) { sl.rr_p3[e] = cand_p[i]; sl.rr_r3[e] = (uint8_t) i; sl.rr_s3[e] = sl.step; }
+            if (horizon == 2) { sl.rr_p2[e] = cand_p[i]; sl.rr_r2[e] = (uint8_t) i; sl.rr_s2[e] = sl.step; }
+            if (cand_p[i] >= 0.3f) { moe_rr_advance(sl, e, sl.step); sl.rr_hi[e] |= 1; }
+        }
+        if (horizon == 1) {
+            const float * w = rerank_w.data();
+            const bool attn = sl.il % 4 == 3;
+            for (int32_t i = 0; i < nc; i++) {
+                const int32_t e = cand_e[i];
+                const bool h3 = sl.rr_s3[e] == sl.step, h2 = sl.rr_s2[e] == sl.step;
+                const float p3 = h3 ? sl.rr_p3[e] : 0.0f, p2 = h2 ? sl.rr_p2[e] : 0.0f, p1 = cand_p[i];
+                const float r3 = h3 ? sl.rr_r3[e] : 40.0f, r2 = h2 ? sl.rr_r2[e] : 40.0f, r1 = (float) i;
+                const int64_t d = sl.step - sl.rr_mstep[e];
+                const uint64_t use = d >= 64 ? 0 : sl.rr_use[e] << d, hi = d >= 64 ? 0 : sl.rr_hi[e] << d;
+                const float since = (float) std::min<int64_t>(99, sl.step - sl.last_use_step[e]);
+                const float fp = (float) __builtin_popcountll(hi & ~use & 0x1FFFFFFFEull);
+                const float tp = (float) __builtin_popcountll(hi & use & 0x1FFFFFFFEull);
+                const float f[23] = {
+                    p3, h3 ? logf(std::max(p3, 1e-3f)) : 0.0f, h3 ? 1.0f : 0.0f, r3 / 40.0f,
+                    p2, h2 ? logf(std::max(p2, 1e-3f)) : 0.0f, h2 ? 1.0f : 0.0f, r2 / 40.0f,
+                    p1, logf(std::max(p1, 1e-3f)), 1.0f, std::min(r1, 40.0f) / 40.0f,
+                    p1 * p3, p1 * p2, p2 * p3, attn ? 1.0f : 0.0f,
+                    since == 1.0f ? 1.0f : 0.0f, (float) __builtin_popcountll(use & 0x1Eull) / 4.0f,
+                    (float) __builtin_popcountll(use & 0x1FFFEull) / 16.0f, log1pf(since), log1pf(fp), log1pf(tp), log1pf(fp) - log1pf(tp) };
+                float z = w[23];
+                for (int k = 0; k < 23; k++) { z += w[k] * f[k]; }
+                cand_p[i] = sigmoidf_(z);
+                sl.pass_p[e] = cand_p[i];
+            }
+            for (int32_t i = 1; i < nc; i++) {   // re-sort by the new P
+                const int32_t e = cand_e[i]; const float p = cand_p[i];
+                int32_t j = i - 1;
+                while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
+                cand_e[j + 1] = e; cand_p[j + 1] = p;
+            }
+        }
     }
 
     if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
@@ -1139,7 +1275,7 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         }
         const float rec   = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
         float reuse;
-        if (evict_w_prob && sl.reuse_tok == decode_tok && (size_t) e < sl.reuse_lp.size()) {
+        if (evict_w_prob && sl.reuse_tok >= decode_tok && (size_t) e < sl.reuse_lp.size()) {
             // the eviction model with this token's reuse prediction (P of use in the next tokens)
             const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
             reuse = sigmoidf_(evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev
@@ -1422,6 +1558,7 @@ void llama_moe_stream::print_stats() const {
             }
         } }
         if (pred_cpu) { LLAMA_LOG_INFO("%s: moe stream: n-2/n-3 on the CPU: %" PRId64 " passes, %" PRId64 " too late, %.0f us per pass\n", __func__, pc_done, pc_late, (pc_done + pc_late) > 0 ? (double) pc_us / (pc_done + pc_late) : 0.0); }
+        if (pc_reuse_on()) { LLAMA_LOG_INFO("%s: moe stream: reuse prediction on the CPU: %" PRId64 " passes, %" PRId64 " dropped, %.0f us per pass\n", __func__, pc_reuse_done, pc_reuse_stale, pc_reuse_done > 0 ? (double) pc_reuse_us / pc_reuse_done : 0.0); }
         if (idle_p > 0.0f) { LLAMA_LOG_INFO("%s: moe stream: idle queue: queued %" PRId64 ", read %" PRId64 ", rejected %" PRId64 "\n", __func__, n_idle_queued, n_idle_issued, n_idle_rejected); }
         if (drop_passed) { LLAMA_LOG_INFO("%s: moe stream: dropped once their layer was decided = %" PRId64 "\n", __func__, dp); }
     }
@@ -1559,7 +1696,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading
         const float * x = (const float *) pred2->data;
         auto * l2 = mgr->layer(sl->il + 2); auto * l3 = mgr->layer(sl->il + 3);
-        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1 });
+        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok });
         if (!mgr->pc_thread.joinable()) { mgr->pc_thread = std::thread([mgr]{ mgr->pred_cpu_main(); }); }
         mgr->pc_cv.notify_one();
     } else if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
@@ -1839,6 +1976,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     for (const int32_t e : sl->uniq) {
         sat_inc(sl->route_hotness[e]);
         sl->last_use_step[e] = sl->step;
+        if (!sl->rr_use.empty()) { moe_rr_advance(*sl, e, sl->step); sl->rr_use[e] |= 1; }
     }
     sl->step++;
     if (decode1) { mgr->recall_remap_locked(*sl); }
@@ -2039,8 +2177,10 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                           mgr->ev_ms(sl->slot_done_us[x.s]));
             xs += b;
         }
-        mgr->ev_add("R t=%.2f tok=%lld L=%d wait=%.2f exit=%.2f q=%zu busy=%d |%s", mgr->ev_ms(ev_enter), (long long) mgr->ev_tok,
-                    (int) sl->il, (double) (t_exit - ev_enter) / 1000.0, mgr->ev_ms(t_exit), ev_q0, ev_busy0, xs.c_str());
+        // rd/os: MiB read so far by the expert I/O threads / by the whole process (kernel counter) at the layer exit
+        mgr->ev_add("R t=%.2f tok=%lld L=%d wait=%.2f exit=%.2f q=%zu busy=%d rd=%.3f os=%.3f |%s", mgr->ev_ms(ev_enter), (long long) mgr->ev_tok,
+                    (int) sl->il, (double) (t_exit - ev_enter) / 1000.0, mgr->ev_ms(t_exit), ev_q0, ev_busy0,
+                    mgr->stats.bytes_read / 1048576.0, llama_moe_stream_os_bytes_read() / 1048576.0, xs.c_str());
         if (mgr->ev_tok == mgr->ev_tok_to && sl->il == mgr->ev_last_il) {
             for (const auto & l : mgr->ev_lines) { std::fprintf(stderr, "[evlog] %s\n", l.c_str()); }
             std::fflush(stderr);

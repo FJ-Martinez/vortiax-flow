@@ -140,6 +140,13 @@ struct llama_moe_stream_layer {
     int64_t              step = 0;
     std::vector<int64_t> last_use_step; // [n_expert]
     std::vector<float>   prob_val;      // scratch: value of keeping each slot
+    // second-stage model of the one-layer-ahead pass (LLAMA_MOE_STREAM_RERANK_W): P and rank the n-3 / n-2 passes gave
+    //   each expert for this layer's next remap (valid while rr_s3/rr_s2 == step), and per expert the steps it was used and
+    //   the steps some pass predicted it with P >= 0.3 (bit k = step rr_mstep - k)
+    std::vector<float>    rr_p3, rr_p2;
+    std::vector<uint8_t>  rr_r3, rr_r2;
+    std::vector<int64_t>  rr_s3, rr_s2, rr_mstep;
+    std::vector<uint64_t> rr_use, rr_hi;
 
     // scratch for the remap callback
     std::vector<int32_t> uniq;
@@ -403,8 +410,17 @@ struct llama_moe_stream {
     struct pred_cpu_file { void * map = nullptr; size_t size = 0; std::vector<const uint16_t *> rows; };
     pred_cpu_file pc_f2, pc_f3;
     int32_t pc_n_in = 0, pc_n_out = 0;
-    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; };
+    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; int64_t tok; };
     std::deque<pred_cpu_job> pc_q;
+    // LLAMA_MOE_PRED_REUSE_CPU_FILE (VPR1, one row per expert: router input weights + one bias column; needs LLAMA_MOE_PRED_CPU):
+    //   per layer, the share of the next tokens in which each expert is used at that same layer, guessed from this token's
+    //   router input. The n-2/n-3 thread computes it when it has nothing more urgent; that layer's evictions use its log
+    //   (reuse_lp, evict_w[3]) for the rest of this token and during the next one
+    pred_cpu_file pc_fr;
+    int32_t pc_r_in = 0;
+    std::deque<pred_cpu_job> pc_rq;   // jobs waiting for their reuse pass
+    int64_t pc_reuse_done = 0, pc_reuse_stale = 0, pc_reuse_us = 0;
+    bool    pc_reuse_on() const { return pc_fr.map != nullptr; }
     std::thread pc_thread;
     std::condition_variable pc_cv;
     bool    pc_stop = false;
@@ -414,6 +430,10 @@ struct llama_moe_stream {
     void    pred_cpu_main();
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
+    // LLAMA_MOE_STREAM_RERANK_W = 24 weights: the one-layer-ahead pass replaces its P(used) with a logistic model over what
+    //   the n-3, n-2 and n-1 passes gave each candidate plus its recent history (layers >= rerank_from); empty = off
+    std::vector<float> rerank_w;
+    int32_t rerank_from = 3;
     int32_t cold_guard = 0; // set by the caller for one pass
     // prediction kinds for the ranking diagnostics (LLAMA_MOE_PRED_RECALL=1 prints a table when the model is freed)
     enum { PK_N1 = 0, PK_N2, PK_N3, PK_X, PK_T, PK_COUNT };

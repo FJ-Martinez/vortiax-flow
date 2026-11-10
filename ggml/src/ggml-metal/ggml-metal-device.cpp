@@ -1025,6 +1025,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 }
 
 
+// kernel experiments (with GGML_METAL_KERNEL_OVERRIDE_DIR): rows per simdgroup of the iq2_xxs / iq2_s mat-vec kernels,
+//   GGML_METAL_IQ2_NR0 (rows of >= 1024 columns) and GGML_METAL_IQ2_NR0_SPLIT; they must match the kernel source in use
+static int ggml_metal_iq2_nr0(bool split, int def) {
+    const char * v = getenv(split ? "GGML_METAL_IQ2_NR0_SPLIT" : "GGML_METAL_IQ2_NR0");
+    const int n = v != nullptr ? atoi(v) : 0;
+    return n > 0 ? n : def;
+}
+
+// GGML_METAL_IQ2XXS_CONST_TABLES=1: the iq2_xxs mat-vec kernels that read their tables from constant memory (suffix _ct,
+//   same results); read when the pipeline is first requested
+static const char * ggml_metal_iq2xxs_suffix() {
+    static const bool ct = getenv("GGML_METAL_IQ2XXS_CONST_TABLES") != nullptr && atoi(getenv("GGML_METAL_IQ2XXS_CONST_TABLES")) != 0;
+    return ct ? "_ct" : "";
+}
+
 // GGML_METAL_IQ3XXS_BALANCED=1: the non-split iq3_xxs mat-vec kernels give the last blocks of rows of 32*k + 16 blocks
 //   to all the lanes (same sums per row, see kernel_mul_mv_iq3_xxs_f32_bal); read when the pipeline is built
 static bool ggml_metal_iq3_balanced(ggml_type t, bool split) {
@@ -1148,12 +1163,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_IQ2_XXS;
                 nr0 = N_R0_IQ2_XXS;
                 smem = 256*8+128;
+                suffix = ggml_metal_iq2xxs_suffix();
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
                     nr0 = N_R0_IQ2_XXS_SPLIT;
                     split = true;
                 }
+                nr0 = ggml_metal_iq2_nr0(split, nr0);
             } break;
         case GGML_TYPE_IQ2_XS:
             {
@@ -1202,6 +1219,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
+                nr0 = ggml_metal_iq2_nr0(split, nr0);
             } break;
         case GGML_TYPE_IQ1_S:
             {
@@ -1446,12 +1464,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_IQ2_XXS;
                 nr0 = N_R0_IQ2_XXS;
                 smem = 256*8+128;
+                suffix = ggml_metal_iq2xxs_suffix();
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
                     nr0 = N_R0_IQ2_XXS_SPLIT;
                     split = true;
                 }
+                nr0 = ggml_metal_iq2_nr0(split, nr0);
             } break;
         case GGML_TYPE_IQ2_XS:
             {
@@ -1500,6 +1520,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                     nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
+                nr0 = ggml_metal_iq2_nr0(split, nr0);
             } break;
         case GGML_TYPE_IQ1_S:
             {
