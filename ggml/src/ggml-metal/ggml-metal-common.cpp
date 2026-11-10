@@ -1,4 +1,3 @@
-#include <cstdlib>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -6,6 +5,8 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -125,8 +126,42 @@ static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type);
 }
 
+// GGML_METAL_MMA_MIN="q5_K:5,q4_K:4" (or ";" between items): per-type override of the fewest src1 rows for the few-row MMA kernels (below that the
+//   small-batch mat-vec kernels are used). On the A20 the q5_K MMA kernel costs 1.5x a single column with 3 columns
+static int64_t ggml_metal_mul_mv_mma_rows_min_env(enum ggml_type type) {
+    static const std::vector<std::pair<int, int64_t>> table = [] {
+        std::vector<std::pair<int, int64_t>> t;
+        const char * v = getenv("GGML_METAL_MMA_MIN");
+        if (v == nullptr) { return t; }
+        std::string str(v);
+        size_t start = 0;
+        while (start < str.size()) {
+            size_t end = str.find_first_of(",;", start);
+            if (end == std::string::npos) { end = str.size(); }
+            const std::string item = str.substr(start, end - start);
+            const size_t colon = item.find(':');
+            if (colon != std::string::npos) {
+                const std::string name = item.substr(0, colon);
+                for (int k = 0; k < GGML_TYPE_COUNT; k++) {
+                    const char * tn = ggml_type_name((enum ggml_type) k);
+                    if (tn && name == tn) { t.push_back({k, atoll(item.c_str() + colon + 1)}); }
+                }
+            }
+            start = end + 1;
+        }
+        return t;
+    }();
+    for (const auto & e : table) {
+        if (e.first == (int) type) { return e.second; }
+    }
+    return 0;
+}
+
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+    if (const int64_t o = ggml_metal_mul_mv_mma_rows_min_env(type)) {
+        return o;
+    }
     switch (type) {
         case GGML_TYPE_F32:
             return 6;
