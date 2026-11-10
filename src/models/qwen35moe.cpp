@@ -243,8 +243,15 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         mstream_pred2_p = nullptr;
         mstream_pred_logits = nullptr;
         mstream_xtok_logits = nullptr;
+        // LLAMA_MOE_PRED_BATCH_MAX=N (speculative verification): the fused prediction also for batches of up to N tokens; the
+        //   host op runs the same probabilistic passes for each token of the batch. Default 1: single-token decode only
+        static const int64_t pred_batch_max = [] {
+            const char * v = getenv("LLAMA_MOE_PRED_BATCH_MAX");
+            const int x = v != nullptr ? atoi(v) : 0;
+            return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+        }();
         ggml_tensor * fused = mstream && mstream->n_prefetch > 0 && mstream->prob_policy &&
-                              n_tokens == 1 &&
+                              n_tokens <= pred_batch_max &&
                               il + 1 < n_layer && mstream->layer(il + 1) ? mstream->pred_fused_for(il) : nullptr;
         if (fused != nullptr) {
             // fused prediction (one-ahead and, in the second half, two-ahead): norm without weight (it is folded

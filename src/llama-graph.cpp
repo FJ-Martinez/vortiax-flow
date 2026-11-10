@@ -2469,7 +2469,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * ids_gemm = selected_experts;
     if (msl && n_stream_waves == 1) {
         ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts); // top_k output is a view
-        if (mstream_pred_logits != nullptr && n_tokens == 1) {
+        if (mstream_pred_logits != nullptr && mstream_pred_logits->ne[1] == n_tokens) {   // decode, or a small batch (LLAMA_MOE_PRED_BATCH_MAX)
             // fused prediction - the host op gets the raw logits (contiguous matmul output) and picks the candidates
             //   (n-1, n-2 and n-3 rows), plus the next-token early layers at l0_from
             const bool xtok = mstream_xtok_logits != nullptr;
