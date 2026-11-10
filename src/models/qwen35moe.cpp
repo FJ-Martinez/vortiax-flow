@@ -595,8 +595,14 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     //   op a view of the cache instead of a gathered copy (~2 MB per layer and token). The decode kernel
     //   (fused with the cache copy) loads each thread's state row into registers before writing that same
     //   row back, so reading and writing in place gives the same result. Prefill keeps the copy.
+    // LLAMA_RS_INPLACE_SNAPSHOTS=1: also with rollback snapshots (speculative verification, n_rs_seq > 0). A single-token
+    //   ubatch writes no snapshot, and main_in_place already requires the state to be in its own cell (no pending rollback)
+    static const bool inplace_with_snapshots = [] {
+        const char * v = getenv("LLAMA_RS_INPLACE_SNAPSHOTS");
+        return v != nullptr && atoi(v) != 0;
+    }();
     llm_graph_get_rows_fn state_in_place = nullptr;
-    if (inp->main_in_place && n_seq_tokens == 1 && !cparams.n_rs_seq) {
+    if (inp->main_in_place && n_seq_tokens == 1 && (!cparams.n_rs_seq || inplace_with_snapshots)) {
         const uint32_t head = inp->mctx->get_head();
         state_in_place = [head, n_seqs](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
             GGML_UNUSED(ids);
