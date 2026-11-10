@@ -1,3 +1,4 @@
+#include <cstring>
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1570,7 +1571,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
 
     const bool iq3_bal = ggml_metal_iq3_balanced(tsrc0, split);
 
-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    // GGML_METAL_MV_ID_GROUP=1: batches of more than one token read each IQ2_XXS / IQ2_S / IQ3_S expert once (kernel_mul_mv_id_grp)
+    //   GGML_METAL_MV_ID_GROUP=2: IQ2_XXS (const tables) and IQ2_S decode each distinct expert once for up to 3 tokens (_mc)
+    static const int mv_id_group = getenv("GGML_METAL_MV_ID_GROUP") != nullptr ? atoi(getenv("GGML_METAL_MV_ID_GROUP")) : 0;
+    const bool multi = op->src[2]->ne[1] > 1;
+    const bool grp = mv_id_group == 1 && multi &&
+        (tsrc0 == GGML_TYPE_IQ2_XXS || tsrc0 == GGML_TYPE_IQ2_S || tsrc0 == GGML_TYPE_IQ3_S);
+    const bool mc = mv_id_group == 2 && multi &&
+        ((tsrc0 == GGML_TYPE_IQ2_XXS && strcmp(suffix, "_ct") == 0) || tsrc0 == GGML_TYPE_IQ2_S);
+    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, grp ? "_grp" : mc ? "_mc" : "");
     snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d", base, nsg, split, iq3_bal);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

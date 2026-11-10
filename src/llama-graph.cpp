@@ -2287,7 +2287,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 w16 = r16;
             }
             if (w16 != nullptr) {
-                gi = n_tokens == 1 ? w16 : ggml_cast(ctx0, w16, GGML_TYPE_F32);
+                // LLAMA_MOE_ROUTER_BF16_MAX=N: up to N tokens per ubatch keep the bf16 router (small-batch mat-vec kernel,
+                //   no per-ubatch cast to f32; speculative verification batches). Default 1: only single-token decode
+                static const int64_t bf16_max = [] {
+                    const char * v = getenv("LLAMA_MOE_ROUTER_BF16_MAX");
+                    const int n = v != nullptr ? atoi(v) : 0;
+                    return (int64_t) (n >= 1 && n <= 8 ? n : 1);
+                }();
+                gi = n_tokens <= bf16_max ? w16 : ggml_cast(ctx0, w16, GGML_TYPE_F32);
             }
         }
         logits = build_lora_mm(gi, cur); // [n_expert, n_tokens]

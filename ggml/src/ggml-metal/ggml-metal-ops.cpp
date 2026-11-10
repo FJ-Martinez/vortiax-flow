@@ -3218,6 +3218,14 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
+    // GGML_METAL_MV_EXT_KQ_MIN=N: smallest batch for which the K-quants use the small-batch kernel (default 4). With 2-3
+    //   columns the plain mat-vec kernel reads the whole matrix once per column (speculative verification batches)
+    static const int64_t mv_ext_kq_min = [] {
+        const char * v = getenv("GGML_METAL_MV_EXT_KQ_MIN");
+        const int n = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (n >= 2 && n <= 8 ? n : 4);
+    }();
+    auto ggml_metal_mv_ext_kq_min = [] { return mv_ext_kq_min; };
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
     if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
@@ -3245,7 +3253,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q6_K ||
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
-           false) && (ne11 >= 4 && ne11 <= 8)
+           false) && (ne11 >= ggml_metal_mv_ext_kq_min() && ne11 <= 8)
          )
         )
        ) {

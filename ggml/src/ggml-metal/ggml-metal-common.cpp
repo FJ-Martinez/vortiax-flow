@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -46,7 +47,14 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    // GGML_METAL_MM_ID_MIN=N: smallest batch for the expert-grouped matrix-matrix kernel (default 32). Below it the mat-vec
+    //   kernel reads an expert once per (token, expert) pair, so experts shared by tokens of a small batch are read again
+    static const int64_t mm_id_min = [] {
+        const char * v = getenv("GGML_METAL_MM_ID_MIN");
+        const int n = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (n >= 2 && n <= 32 ? n : 32);
+    }();
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= mm_id_min;
 }
 
 // the most src1 rows of the few-row MMA kernels

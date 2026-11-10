@@ -1917,6 +1917,20 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     }
 
     mgr->stats.n_calls++;
+    // LLAMA_MOE_ROUTE_DUMP=<file> (analysis, 2026-11-10): every stop appends (layer, n_tokens, n_used, ids[n_used*n_tokens])
+    //   as int32, for offline studies of expert use (e.g. speculative verification batches and the MTP layer)
+    {
+        static FILE * dump = [] {
+            const char * path = std::getenv("LLAMA_MOE_ROUTE_DUMP");
+            return path != nullptr && path[0] ? std::fopen(path, "ab") : (FILE *) nullptr;
+        }();
+        if (dump != nullptr) {
+            const int32_t hdr[3] = { (int32_t) sl->il, (int32_t) a->ne[1], (int32_t) a->ne[0] };
+            std::fwrite(hdr, sizeof(int32_t), 3, dump);
+            std::fwrite(a->data, sizeof(int32_t), (size_t) ggml_nelements(a), dump);
+            std::fflush(dump);
+        }
+    }
     mgr->start_workers_locked();
     const bool decode1 = a->ne[1] == 1; // per-layer counters only for single-token decode
     if (decode1) { sl->lst.calls++; }

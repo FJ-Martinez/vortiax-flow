@@ -3,6 +3,17 @@
 #include "llama-memory-recurrent.h"
 #include "llama-moe-stream.h"
 
+// LLAMA_MOE_SMALL_MERGE_MAX=N (speculative verification batches): up to N tokens per ubatch use the merged matrices of
+//   single-token decode (qkv+z, alpha+beta, router+shared gate), with contiguous copies of the views when N > 1. Default 1
+static int64_t qwen35moe_small_merge_max() {
+    static const int64_t n = [] {
+        const char * v = getenv("LLAMA_MOE_SMALL_MERGE_MAX");
+        const int x = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+    }();
+    return n;
+}
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -396,14 +407,17 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     // single-token decode with qkv and z back to back in the GGUF: one matmul, two contiguous views
-    if (ggml_tensor * qz = mstream && input->ne[1] == 1 ? mstream->qkvz_for(il) : nullptr) {
+    if (ggml_tensor * qz = mstream && input->ne[1] <= qwen35moe_small_merge_max() ? mstream->qkvz_for(il) : nullptr) {
         const int64_t n_qkv = model.layers[il].wqkv->ne[1];
+        const int64_t n_tok = input->ne[1];
         ggml_tensor * m = build_lora_mm(qz, input);
         cb(m, "linear_attn_qkvz", il);
-        ggml_tensor * qkv_mixed = ggml_view_2d(ctx0, m, n_qkv, 1, m->nb[1], 0);
+        ggml_tensor * qkv_mixed = ggml_view_2d(ctx0, m, n_qkv, n_tok, m->nb[1], 0);
+        if (n_tok > 1) { qkv_mixed = ggml_cont(ctx0, qkv_mixed); }
         qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, n_qkv, n_seq_tokens, n_seqs);
         cb(qkv_mixed, "linear_attn_qkv_mixed", il);
-        ggml_tensor * z = ggml_view_2d(ctx0, m, m->ne[0] - n_qkv, 1, m->nb[1], ggml_row_size(m->type, n_qkv));
+        ggml_tensor * z = ggml_view_2d(ctx0, m, m->ne[0] - n_qkv, n_tok, m->nb[1], ggml_row_size(m->type, n_qkv));
+        if (n_tok > 1) { z = ggml_cont(ctx0, z); }
         cb(z, "z", il);
         return { qkv_mixed, z };
     }
@@ -534,18 +548,21 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     ggml_tensor * z         = qkvz.second;
 
     // single-token decode with alpha and beta back to back: one matmul, two contiguous views (alpha first)
-    ggml_tensor * ab = mstream && cur->ne[1] == 1 ? mstream->ssm_ab_for(il) : nullptr;
+    const int64_t n_tok_ab = cur->ne[1];
+    ggml_tensor * ab = mstream && n_tok_ab <= qwen35moe_small_merge_max() ? mstream->ssm_ab_for(il) : nullptr;
     ggml_tensor * ab_out = ab ? build_lora_mm(ab, cur) : nullptr;
-    ggml_tensor * beta = ab_out ? ggml_view_2d(ctx0, ab_out, num_v_heads, 1, ab_out->nb[1], ggml_row_size(ab_out->type, num_v_heads))
+    ggml_tensor * beta = ab_out ? ggml_view_2d(ctx0, ab_out, num_v_heads, n_tok_ab, ab_out->nb[1], ggml_row_size(ab_out->type, num_v_heads))
                                 : build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    if (ab_out && n_tok_ab > 1) { beta = ggml_cont(ctx0, beta); }
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = ab_out ? ggml_view_2d(ctx0, ab_out, num_v_heads, 1, ab_out->nb[1], 0)
+    ggml_tensor * alpha = ab_out ? ggml_view_2d(ctx0, ab_out, num_v_heads, n_tok_ab, ab_out->nb[1], 0)
                                  : build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    if (ab_out && n_tok_ab > 1) { alpha = ggml_cont(ctx0, alpha); }
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
@@ -669,11 +686,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // in decode, the 16-bit copy of the router (bf16: the same weights and, in the matrix-vector kernel, the same
     //   arithmetic as f32; the prefill keeps f32, whose matrix-matrix bf16 kernel would round the activations)
     ggml_tensor * rsg = nullptr;
-    ggml_tensor * r16 = mstream && cur->ne[1] == 1 ? mstream->router_f16_for(il) : nullptr;
+    const int64_t n_tok_r = cur->ne[1];
+    ggml_tensor * r16 = mstream && n_tok_r <= qwen35moe_small_merge_max() ? mstream->router_f16_for(il) : nullptr;
     if (r16 != nullptr && r16->ne[1] > n_expert) {
         rsg = build_lora_mm(r16, cur);
         cb(rsg, "ffn_moe_logits_shgate", il);
-    } else if (ggml_tensor * rs = mstream && cur->ne[1] == 1 && r16 == nullptr ? mstream->router_shgate_for(il) : nullptr) {
+    } else if (ggml_tensor * rs = mstream && n_tok_r <= qwen35moe_small_merge_max() && r16 == nullptr ? mstream->router_shgate_for(il) : nullptr) {
         rsg = build_lora_mm(rs, cur);
         cb(rsg, "ffn_moe_logits_shgate", il);
     }
@@ -703,7 +721,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
         // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
         ggml_tensor * shared_gate = nullptr;
         if (rsg != nullptr) {
-            shared_gate = ggml_view_2d(ctx0, rsg, 1, 1, rsg->nb[1], ggml_row_size(rsg->type, n_expert));   // last row
+            shared_gate = ggml_view_2d(ctx0, rsg, 1, n_tok_r, rsg->nb[1], ggml_row_size(rsg->type, n_expert));   // last row
+            if (n_tok_r > 1) { shared_gate = ggml_cont(ctx0, shared_gate); }
         } else {
             // in bf16 (repacker, vortiax.router_bf16) the prefill casts it to f32 first, as the router (see build_moe_ffn)
             ggml_tensor * sg = model.layers[il].ffn_gate_inp_shexp;
@@ -740,7 +759,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            rsg ? ggml_view_2d(ctx0, rsg, n_expert, 1, rsg->nb[1], 0) : nullptr, model.layers[il].ffn_gate_up_exps,
+            rsg ? (n_tok_r > 1 ? ggml_cont(ctx0, ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0))
+                               : ggml_view_2d(ctx0, rsg, n_expert, 1, rsg->nb[1], 0)) : nullptr, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
