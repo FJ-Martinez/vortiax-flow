@@ -953,10 +953,18 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     GGML_ASSERT(head_norm_w && "QWEN35MOE MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
-    cb(cur, "h_nextn", -1);
-    res->t_h_nextn= cur;
+    // masked nextn rows are read as the first n_outputs rows of t_h_nextn: hand over the output rows, not the first
+    //   tokens of the batch (a catch-up batch whose last token is the first draft step read the state of token 0)
+    if (cparams.embeddings_nextn_masked) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        cb(cur, "h_nextn", -1);
+        res->t_h_nextn = cur;
+    } else {
+        cb(cur, "h_nextn", -1);
+        res->t_h_nextn = cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
