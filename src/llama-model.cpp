@@ -2943,6 +2943,49 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 (long long) n_keep, (long long) n_vocab, ggml_nbytes(output) / 1048576.0);
     }
 
+    // MTP layer prediction from the last trunk layer (LLAMA_MOE_PRED_MTP_FILE, see llama_moe_stream::pred_mtp)
+    if (pimpl->moe_stream && !ml.no_alloc && hparams.n_layer_nextn > 0) {
+        if (const char * path = getenv("LLAMA_MOE_PRED_MTP_FILE")) {
+            const int32_t il_mtp = (int32_t) hparams.n_layer_all - 1;
+            const auto * mtp_layer = pimpl->moe_stream->layer(il_mtp);
+            FILE * f = fopen(path, "rb");
+            int32_t hdr[4] = {0, 0, 0, 0};
+            std::vector<ggml_fp16_t> w;
+            if (f && mtp_layer && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 &&
+                    hdr[2] == (int32_t) hparams.n_embd && hdr[3] == (int32_t) mtp_layer->n_expert) {
+                for (int32_t il = 0; il < hdr[1]; il++) {
+                    int32_t has = 0;
+                    if (fread(&has, sizeof(int32_t), 1, f) != 1) { break; }
+                    if (!has) { continue; }
+                    std::vector<ggml_fp16_t> rows((size_t) hdr[2] * hdr[3]);
+                    if (fread(rows.data(), sizeof(ggml_fp16_t), rows.size(), f) != rows.size()) { break; }
+                    if (il == il_mtp) { w = std::move(rows); break; }
+                }
+            }
+            if (f) { fclose(f); }
+            if (w.empty()) {
+                LLAMA_LOG_WARN("%s: MTP layer prediction: cannot read layer %d from %s\n", __func__, il_mtp, path);
+            } else {
+                ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+                ggml_context * pctx = ggml_init(ip);
+                ggml_tensor * t = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, hdr[2], hdr[3]);
+                ggml_format_name(t, "pred_mtp");
+                ggml_backend_buffer_t pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx,
+                        ggml_backend_dev_buffer_type(dev_layer((int) hparams.n_layer() - 1)));
+                if (pbuf == nullptr) {
+                    ggml_free(pctx);
+                } else {
+                    ggml_backend_tensor_set(t, w.data(), 0, w.size() * sizeof(ggml_fp16_t));
+                    pimpl->moe_stream->pred_mtp = t;
+                    pimpl->moe_stream->pred_mtp_ctx.reset(pctx);
+                    pimpl->moe_stream->pred_mtp_buf.reset(pbuf);
+                    LLAMA_LOG_INFO("%s: MTP layer prediction: layer %d from %s (%.1f MiB)\n", __func__, il_mtp, path,
+                            ggml_nbytes(t) / 1048576.0);
+                }
+            }
+        }
+    }
+
     // MTP draft head in fewer bits (LLAMA_MTP_DRAFT_HEAD = a ggml type name, e.g. q2_K or q3_K): requantized at load from
     //   the pruned head, in chunks of rows on several threads (no imatrix: only types that do not require one)
     if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->vocab_head != nullptr) {

@@ -264,6 +264,13 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
                 mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, x0);
                 cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
             }
+        } else if (mstream && mstream->pred_mtp && mstream->n_prefetch > 0 && mstream->prob_policy && il == n_layer - 1 &&
+                n_tokens <= pred_batch_max && mstream->layer(il + 1)) {
+            // MTP layer from the last trunk layer (LLAMA_MOE_PRED_MTP_FILE): every row of a verification batch is a
+            //   possible start of the next draft; the layer host op prefetches into the nextn layer
+            ggml_tensor * x0 = ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
+            mstream_pred_logits = build_lora_mm(mstream->pred_mtp, x0);
+            cb(mstream_pred_logits, "ffn_moe_pred_mtp", il);
         } else if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
                 model.layers[il + 1].ffn_gate_inp && model.layers[il + 1].attn_post_norm) {
             ggml_tensor * x = build_norm(ffn_residual, model.layers[il + 1].attn_post_norm, nullptr, LLM_NORM_RMS, il);

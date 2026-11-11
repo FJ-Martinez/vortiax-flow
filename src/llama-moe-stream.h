@@ -324,6 +324,12 @@ struct llama_moe_stream {
     //   ridge router (LLAMA_MOE_PRED_ROUTER0_FILE, input = rms_norm without weight). Issued as a two-ahead pass with target
     //   layer 0, so it follows its per-layer policy in AHEAD2_LAYERS ("0:K:tau"); lead time = rest of the token + output head
     ggml_tensor *           pred_router0 = nullptr;
+    // MTP layer prediction (LLAMA_MOE_PRED_MTP_FILE, VPR1, entry = the nextn layer): logits of the nextn layer's router from
+    //   rms(attn_residual) of the last trunk layer, in every row of a verification batch (each row is a possible start of the
+    //   next draft); the layer-39 host op prefetches them into the nextn layer like any one-ahead pass
+    ggml_tensor *           pred_mtp = nullptr;
+    ggml_context_ptr        pred_mtp_ctx;
+    ggml_backend_buffer_ptr pred_mtp_buf;
     // pruned LM head stored in the GGUF (output.kept, the token ids in its metadata): the head keeps only those rows and
     //   decode logits of the other tokens are -inf. Saves the bytes of the pruned rows on every token (the head is read
     //   whole per token)
