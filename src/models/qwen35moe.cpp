@@ -247,6 +247,13 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
             const int x = v != nullptr ? atoi(v) : 0;
             return (int64_t) (x >= 1 && x <= 8 ? x : 1);
         }();
+        // reuse prediction of layer il+1 for its evictions (LLAMA_MOE_PRED_REUSE_FILE): one more matmul on the same
+        //   rms(residual) as the fused prediction; also in small batches (the host op takes the last row)
+        mstream_reuse_logits = nullptr;
+        if (mstream && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
+            mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps));
+            cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);
+        }
         ggml_tensor * fused = mstream && mstream->n_prefetch > 0 && mstream->prob_policy &&
                               n_tokens <= pred_batch_max &&
                               il + 1 < n_layer && mstream->layer(il + 1) ? mstream->pred_fused_for(il) : nullptr;
@@ -359,6 +366,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         mstream_pred2_p = nullptr;
         mstream_pred_logits = nullptr;
         mstream_xtok_logits = nullptr;
+        mstream_reuse_logits = nullptr;
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
         cur = ggml_add(ctx0, cur, ffn_residual);

@@ -3073,17 +3073,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_type typer = envr && std::string(envr) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
             FILE * f = fopen(path, "rb");
             int32_t hdr[4] = {0, 0, 0, 0};
+            // n_embd + 1 columns: the last one is a bias (kept on the host, see llama_moe_stream::pred_reuse_bias)
             const bool ok = f && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 &&
-                            hdr[2] == (int32_t) hparams.n_embd && hdr[3] == (int32_t) hparams.n_expert;
+                            (hdr[2] == (int32_t) hparams.n_embd || hdr[2] == (int32_t) hparams.n_embd + 1) &&
+                            hdr[3] == (int32_t) hparams.n_expert;
+            const bool has_bias = ok && hdr[2] == (int32_t) hparams.n_embd + 1;
             std::vector<std::vector<ggml_fp16_t>> rows(layers.size());
+            auto & rbias = pimpl->moe_stream->pred_reuse_bias;
+            rbias.assign(layers.size(), {});
             for (int32_t l = 0; ok && l < hdr[1] && l < (int32_t) layers.size(); l++) {
                 int32_t has = 0;
                 if (fread(&has, sizeof(int32_t), 1, f) != 1) { break; }
                 if (!has) { continue; }
-                rows[l].resize((size_t) hdr[2] * hdr[3]);
-                if (fread(rows[l].data(), sizeof(ggml_fp16_t), rows[l].size(), f) != rows[l].size()) { rows[l].clear(); break; }
+                std::vector<ggml_fp16_t> raw((size_t) hdr[2] * hdr[3]);
+                if (fread(raw.data(), sizeof(ggml_fp16_t), raw.size(), f) != raw.size()) { break; }
+                if (!has_bias) { rows[l] = std::move(raw); continue; }
+                const size_t ni = (size_t) hdr[2] - 1;
+                rows[l].resize(ni * hdr[3]);
+                rbias[l].resize(hdr[3]);
+                for (int32_t r = 0; r < hdr[3]; r++) {
+                    memcpy(rows[l].data() + r * ni, raw.data() + (size_t) r * hdr[2], ni * sizeof(ggml_fp16_t));
+                    rbias[l][r] = ggml_fp16_to_fp32(raw[(size_t) r * hdr[2] + ni]);
+                }
             }
             if (f) { fclose(f); }
+            if (has_bias) { hdr[2] -= 1; }
             ggml_init_params ip = { ggml_tensor_overhead() * (layers.size() + 1), nullptr, true };
             ggml_context * rctx = ggml_init(ip);
             auto & rr = pimpl->moe_stream->pred_reuse;

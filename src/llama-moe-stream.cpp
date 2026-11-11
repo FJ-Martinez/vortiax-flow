@@ -1872,19 +1872,28 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     }
     // reuse prediction of the NEXT layer (src[7], decode): its log-softmax for that layer's evictions in this
     //   token (graph order puts this stop before that layer's); it expires with the token (decode_tok)
-    if (reuse != nullptr && reuse->type == GGML_TYPE_F32 && a->ne[1] == 1) {
+    if (reuse != nullptr && reuse->type == GGML_TYPE_F32) {
         if (auto * nl = mgr->layer(sl->il + 1)) {
             const int64_t ne = reuse->ne[0];
-            const float * z = (const float *) reuse->data;
-            float mx = -INFINITY;
-            for (int64_t e = 0; e < ne; e++) { mx = std::max(mx, z[e]); }
-            double sum = 0.0;
-            for (int64_t e = 0; e < ne; e++) { sum += std::exp((double) (z[e] - mx)); }
-            const float lse = mx + (float) std::log(sum);
+            // a small batch has one row per token: the last one (the most recent state)
+            const float * z = (const float *) reuse->data + (ggml_nrows(reuse) - 1) * ne;
+            const std::vector<float> * bias = (size_t) (sl->il + 1) < mgr->pred_reuse_bias.size() &&
+                    (int64_t) mgr->pred_reuse_bias[sl->il + 1].size() == ne ? &mgr->pred_reuse_bias[sl->il + 1] : nullptr;
             std::lock_guard<std::mutex> lk(mgr->mtx);
             nl->reuse_lp.resize(ne);
-            for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = z[e] - lse; }
-            nl->reuse_tok = mgr->decode_tok;
+            if (bias != nullptr) {
+                // fraction of the next tokens in which each expert is used (file with a bias column): its log
+                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = logf(std::max(z[e] + (*bias)[e], 1e-3f)); }
+                nl->reuse_tok = INT64_MAX;   // refreshed at every stop of the previous layer, batches included
+            } else {
+                float mx = -INFINITY;
+                for (int64_t e = 0; e < ne; e++) { mx = std::max(mx, z[e]); }
+                double sum = 0.0;
+                for (int64_t e = 0; e < ne; e++) { sum += std::exp((double) (z[e] - mx)); }
+                const float lse = mx + (float) std::log(sum);
+                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = z[e] - lse; }
+                nl->reuse_tok = mgr->decode_tok;
+            }
         }
     }
     struct prof_guard {

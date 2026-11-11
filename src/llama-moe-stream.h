@@ -480,6 +480,8 @@ struct llama_moe_stream {
     // reuse prediction (LLAMA_MOE_PRED_REUSE_FILE, VPR1, index = target layer l): from rms(h) of layer l-1
     //   of this token to the router logits of layer l in the next token, for the eviction (evict_w[3])
     std::vector<ggml_tensor *> pred_reuse;
+    // per-layer bias of a file with n_embd + 1 columns: the prediction is then a fraction of use, not logits
+    std::vector<std::vector<float>> pred_reuse_bias;
     ggml_context_ptr           pred_reuse_ctx;
     ggml_backend_buffer_ptr    pred_reuse_buf;
     ggml_tensor * pred_reuse_for(int32_t il) const {

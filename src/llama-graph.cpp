@@ -2492,7 +2492,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             //   (n-1, n-2 and n-3 rows), plus the next-token early layers at l0_from
             const bool xtok = mstream_xtok_logits != nullptr;
             // src[7] = reuse prediction of the next layer, for its eviction
-            const bool reuse = mstream_reuse_logits != nullptr && n_tokens == 1;
+            const bool reuse = mstream_reuse_logits != nullptr && mstream_reuse_logits->ne[1] == n_tokens;
             ggml_tensor * args[8] = { ids_cont, mstream_pred_logits, nullptr, nullptr, nullptr, nullptr,
                                       xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr };
             ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
@@ -2504,7 +2504,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             const bool ahead2 = mstream_pred2 != nullptr && (mstream_pred2_p != nullptr || pred2_raw) && (mstream_pred_p != nullptr || pred_raw);
             const bool xtok = mstream_xtok_logits != nullptr && n_tokens == 1;
             auto cont_if = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t); };
-            const bool reuse = mstream_reuse_logits != nullptr && n_tokens == 1;   // src[7], see the fused branch
+            const bool reuse = mstream_reuse_logits != nullptr && mstream_reuse_logits->ne[1] == n_tokens;   // src[7], see the fused branch
             ggml_tensor * args[8] = { ids_cont, pred_raw ? cont_if(mstream_pred) : ggml_cont(ctx0, mstream_pred),
                                       mstream_pred_p ? ggml_cont(ctx0, mstream_pred_p) : nullptr, nullptr,
                                       ahead2 ? (pred2_raw ? cont_if(mstream_pred2) : ggml_cont(ctx0, mstream_pred2)) : nullptr,
