@@ -55,9 +55,8 @@ struct ggml_metal {
     int n_cb;           // number of extra threads used to submit the command buffers
 
     uint64_t host_base; // first host-op event value of the graph being encoded
-    int n_nodes_0;      // number of nodes submitted by the main thread
-    int n_nodes_1;      // remaining number of nodes submitted by the n_cb threads
-    int n_nodes_per_cb;
+    // first node of each extra command buffer, then the end of the graph
+    int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
     // GGML_METAL_PREENCODE: the next graph encoded ahead, while the GPU runs the current one, into
     //   command buffers that are not committed (see ggml_metal_graph_preencode)
@@ -511,31 +510,38 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
-// how the graph is cut into command buffers (the usual path and the graph encoded ahead cut it the same way)
+// how the graph is cut into command buffers (the usual path and the graph encoded ahead cut it the same way):
+//   the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
 static void ggml_metal_graph_plan(ggml_metal_t ctx, struct ggml_cgraph * gf, int n_main) {
-    if (ctx->n_cb == 0) {
-        // single-threaded encoding: the whole graph is encoded by one command buffer
-        ctx->n_nodes_0      = gf->n_nodes;
-        ctx->n_nodes_1      = 0;
-        ctx->n_nodes_per_cb = 0;
-    } else {
-        ctx->n_nodes_0      = MIN(n_main, gf->n_nodes);
-        // the split between the first command buffer and the rest must not separate nodes that
-        //   would fuse (RMS_NORM + MUL, ADD chains...): split, they run unfused and round differently, so the text
-        //   changed with anything that moved the split point (graph optimizer, prediction rows, expert cache size).
-        //   With host ops (expert streaming) the split goes right after the first one at or past n_main: a host op
-        //   never fuses with its neighbours. Graphs without host ops keep the usual split
-        for (int b = ctx->n_nodes_0; b < gf->n_nodes; ++b) {
+    const int n_cb = ctx->n_cb;
+
+    // with host ops (expert streaming) the first split goes right after the first one at or past n_main: a host op
+    //   never fuses with its neighbours. Graphs without host ops keep the usual split
+    int n_first = MIN(n_main, gf->n_nodes);
+    if (n_cb > 0) {
+        for (int b = n_first; b < gf->n_nodes; ++b) {
             const enum ggml_op op = gf->nodes[b - 1]->op;
             if (op == GGML_OP_CUSTOM || op == GGML_OP_MAP_CUSTOM1 || op == GGML_OP_MAP_CUSTOM2 || op == GGML_OP_MAP_CUSTOM3) {
-                ctx->n_nodes_0 = b;
+                n_first = b;
                 break;
             }
         }
-        ctx->n_nodes_1      = gf->n_nodes - ctx->n_nodes_0;
-
-        ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
     }
+
+    // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+    // into and the encoders fuse the same nodes as with a single command buffer
+    const int n_rest   = gf->n_nodes - n_first;
+    const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+    int i = 0;
+    for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+        const int target = MIN(n_first + cb_idx*n_per_cb, gf->n_nodes);
+        while (i < target) {
+            i += ggml_metal_fusion_max(gf, i);
+        }
+        ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+    }
+    ctx->cb_start[n_cb] = gf->n_nodes;
 }
 
 // encoding the next graph ahead (GGML_METAL_PREENCODE=1). During generation every token runs the same
@@ -718,7 +724,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     ggml_metal_device_rsets_keep_alive(ctx->dev);
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
-    // the first n_nodes_0 are encoded and submitted for processing directly by the calling thread
+    // the first n_main nodes are encoded and submitted for processing directly by the calling thread
     // while these nodes are processing, we start n_cb threads to enqueue the rest of the nodes
     // each thread creates it's own command buffer and enqueues the ops in parallel
     //
@@ -969,17 +975,12 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         const int cb_idx = iter;
         const int n_cb_l = ctx->n_cb;
 
-        const int n_nodes_0 = ctx->n_nodes_0;
-        const int n_nodes_1 = ctx->n_nodes_1;
-
-        const int n_nodes_per_cb = ctx->n_nodes_per_cb;
-
         int idx_start = 0;
-        int idx_end   = n_nodes_0;
+        int idx_end   = ctx->cb_start[0];
 
         if (cb_idx < n_cb_l) {
-            idx_start = n_nodes_0 + (                                         (cb_idx + 0) * n_nodes_per_cb);
-            idx_end   = n_nodes_0 + (MIN((cb_idx == n_cb_l - 1) ? n_nodes_1 : (cb_idx + 1) * n_nodes_per_cb, n_nodes_1));
+            idx_start = ctx->cb_start[cb_idx];
+            idx_end   = ctx->cb_start[cb_idx + 1];
         }
 
         id<MTLCommandBuffer> cmd_buf = ctx->enc_hold ? ctx->pre_bufs[cb_idx] : ctx->cmd_bufs[cb_idx].obj;
