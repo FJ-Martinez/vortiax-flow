@@ -4134,6 +4134,9 @@ int32_t llama_moe_stream_warm(const llama_model * model, int32_t il, const int32
     int32_t queued = 0;
     {
         std::lock_guard<std::mutex> lk(mgr->mtx);
+        // the I/O threads start with the first host op: without this the warm-up waits for the first decode and
+        //   then reads during the prefill
+        mgr->start_workers_locked();
         uint32_t s = 0;
         for (int32_t i = 0; i < n; i++) {
             const int32_t e = ids[i];
