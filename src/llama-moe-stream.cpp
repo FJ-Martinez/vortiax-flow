@@ -232,6 +232,7 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     }
     if (const char * rf = std::getenv("LLAMA_MOE_STREAM_RERANK_FROM")) { rerank_from = std::max(0, std::atoi(rf)); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
+    if (const char * sb = std::getenv("LLAMA_MOE_STREAM_STATS_BATCH_MAX")) { stats_batch_max = std::max(1, std::min(std::atoi(sb), 8)); }
     if (const char * pc = std::getenv("LLAMA_MOE_PRED_CPU")) { pred_cpu = std::atoi(pc) != 0; }
     if (pred_cpu) { pred_cpu_load(); }
     if (const char * ip = std::getenv("LLAMA_MOE_STREAM_IDLE_P")) { idle_p = (float) std::atof(ip); }
@@ -1230,8 +1231,10 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
     }
 
     if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
-        sl.last_cand_e.assign(cand_e, cand_e + nc);
-        sl.last_cand_p.assign(cand_p, cand_p + nc);
+        // one pass per row of a small batch: the candidates of the step are those of all its rows
+        if (sl.last_cand_step != sl.step) { sl.last_cand_e.clear(); sl.last_cand_p.clear(); }
+        sl.last_cand_e.insert(sl.last_cand_e.end(), cand_e, cand_e + nc);
+        sl.last_cand_p.insert(sl.last_cand_p.end(), cand_p, cand_p + nc);
         sl.last_cand_step = sl.step;
     }
 
@@ -1932,8 +1935,11 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         }
     }
     mgr->start_workers_locked();
-    const bool decode1 = a->ne[1] == 1; // per-layer counters only for single-token decode
-    if (decode1) { sl->lst.calls++; }
+    const bool decode1 = a->ne[1] == 1;
+    // per-layer counters: single-token decode, and small batches up to LLAMA_MOE_STREAM_STATS_BATCH_MAX (speculative
+    //   verification: the caller takes the difference around its decode)
+    const bool cnt = decode1 || a->ne[1] <= mgr->stats_batch_max;
+    if (cnt) { sl->lst.calls++; }
     // deadlines count from the NEXT layer to decide: this layer's router is resolving now, so a prefetch for it that has not
     //   started is either duplicated as a demand load or useless, and must go last, not first
     mgr->cur_il = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
@@ -2016,7 +2022,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             const int32_t s = it->second;
             if (ev) { ev_exs.push_back({ e, sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING ? 'L' : 'H', s, sl->slot_prefetched[s] != 0 }); }
             if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
-                if (decode1) {
+                if (cnt) {
                     sl->lst.late_busy_demand += mgr->n_busy_demand;
                     sl->lst.late_busy_low    += mgr->n_busy_low;
                     sl->lst.late_busy_sure   += mgr->n_busy - mgr->n_busy_demand - mgr->n_busy_low;
@@ -2032,19 +2038,19 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                 mgr->q_demand.push_back({ sl, e, s, sl->slot_gen[s] });
                 (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_one());
                 waited = true;
-                if (decode1) { sl->lst.late++; }
-            } else if (decode1) {
+                if (cnt) { sl->lst.late++; }
+            } else if (cnt) {
                 sl->lst.hit++;
             }
             if (sl->slot_prefetched[s]) {
-                if (decode1 && sl->slot_origin[s] == 2) {
+                if (cnt && sl->slot_origin[s] == 2) {
                     sl->lst.a2_used++;
                     if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { sl->lst.a2_late++; }
                 }
-                if (decode1) { sl->lst.cls_used[std::min<int>(sl->slot_origin[s], 3)][moe_p_class(sl->slot_issue_p[s])]++; }
+                if (cnt) { sl->lst.cls_used[std::min<int>(sl->slot_origin[s], 3)][moe_p_class(sl->slot_issue_p[s])]++; }
                 sl->slot_prefetched[s] = 0;
                 mgr->stats.n_prefetch_used++;
-                if (decode1) { sl->lst.prefetch_used++; }
+                if (cnt) { sl->lst.prefetch_used++; }
             }
             mgr->stats.n_hit++;
             sl->keep[s] = 1;
@@ -2061,7 +2067,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             if (!sl->seen[e]) {
                 mgr->stats.n_miss_cold++;
             }
-            if (decode1) {
+            if (cnt) {
                 had_miss = true;
                 // the prediction for this layer was made at the previous layer's stop of this token (step - 1:
                 //   this layer's step was already advanced above)
@@ -2083,7 +2089,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             mgr->q_demand.push_back({ sl, e, v, sl->slot_gen[v] });
             (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_one());
             mgr->stats.n_miss++;
-            if (decode1) { sl->lst.miss++; }
+            if (cnt) { sl->lst.miss++; }
             waited = true;
             sl->keep[v] = 1;
             sl->demand_slots.push_back(v);
@@ -2137,7 +2143,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
 
     if (waited) {
         const int64_t t0 = ggml_time_us();
-        if (decode1) {
+        if (cnt) {
             sl->lst.ahead_sum += mgr->n_busy + (int64_t) mgr->q_prefetch.size();
             sl->lst.ahead_n++;
         }
@@ -2156,7 +2162,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
         }
         mgr->stats.t_stall_us += ggml_time_us() - t0;
-        if (decode1) {
+        if (cnt) {
             sl->lst.stall_us += ggml_time_us() - t0;
             if (!had_miss) { sl->lst.stall_late_us += ggml_time_us() - t0; }
         }

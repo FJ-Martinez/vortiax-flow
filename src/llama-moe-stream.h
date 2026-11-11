@@ -439,6 +439,7 @@ struct llama_moe_stream {
     int64_t pc_us = 0;
     void    pred_cpu_load();
     void    pred_cpu_main();
+    int64_t stats_batch_max = 1; // LLAMA_MOE_STREAM_STATS_BATCH_MAX=N: the per-layer counters also count ubatches of up to N tokens
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
     // LLAMA_MOE_STREAM_RERANK_W = 24 weights: the one-layer-ahead pass replaces its P(used) with a logistic model over what
