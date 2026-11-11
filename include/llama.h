@@ -1747,6 +1747,16 @@ extern "C" {
     // after sampling `token` and before decoding it, refine the early layers of that next token with its embedding
     //   (LLAMA_MOE_PRED_TOKEN_FILE). Returns false when off or not loaded.
     LLAMA_API bool llama_moe_stream_hint_token(const struct llama_model * model, llama_token token);
+    // cache warm-up across loads: the experts resident in layer `il` (most selected first, with their decayed selection
+    //   counts) are saved when the model is unloaded and loaded back with llama_moe_stream_warm at the next load.
+    //   llama_moe_stream_n_layers: layers of the manager (0 when the model does not stream; includes the nextn layer)
+    LLAMA_API int32_t llama_moe_stream_n_layers(const struct llama_model * model);
+    // up to `cap` experts of layer `il` (resident or loading), most selected first; `hotness` may be NULL. Returns the count
+    LLAMA_API int32_t llama_moe_stream_hot_experts(const struct llama_model * model, int32_t il, int32_t * ids, uint32_t * hotness, int32_t cap);
+    // queue these experts of layer `il` into EMPTY slots as low-priority prefetches (demand loads and sure prefetches go
+    //   first; nothing resident is evicted) and raise their selection counts to `hotness` (may be NULL). Returns how many
+    //   were queued
+    LLAMA_API int32_t llama_moe_stream_warm(const struct llama_model * model, int32_t il, const int32_t * ids, const uint32_t * hotness, int32_t n);
     // token ids kept by the pruned LM head (sorted; *ids stays valid while the model lives). Returns their count, 0 if
     //   the head is not pruned.
     LLAMA_API int32_t llama_moe_stream_vocab_ids(const struct llama_model * model, const int32_t ** ids);

@@ -4095,6 +4095,70 @@ static bool llama_moe_stream_hint_token_impl(llama_moe_stream * mgr, llama_token
     return true;
 }
 
+int32_t llama_moe_stream_n_layers(const llama_model * model) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    return mgr ? (int32_t) mgr->layers.size() : 0;
+}
+
+int32_t llama_moe_stream_hot_experts(const llama_model * model, int32_t il, int32_t * ids, uint32_t * hotness, int32_t cap) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    llama_moe_stream_layer * sl = mgr ? mgr->layer(il) : nullptr;
+    if (sl == nullptr || ids == nullptr || cap <= 0) {
+        return 0;
+    }
+    std::vector<std::pair<uint32_t, int32_t>> v;
+    {
+        std::lock_guard<std::mutex> lk(mgr->mtx);
+        for (uint32_t s = 0; s < sl->n_slots; s++) {
+            const int32_t e = sl->slot_expert[s];
+            if (e >= 0 && sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_EMPTY) {
+                v.push_back({ sl->route_hotness[e], e });
+            }
+        }
+    }
+    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    const int32_t n = std::min<int32_t>(cap, (int32_t) v.size());
+    for (int32_t i = 0; i < n; i++) {
+        ids[i] = v[i].second;
+        if (hotness) { hotness[i] = v[i].first; }
+    }
+    return n;
+}
+
+int32_t llama_moe_stream_warm(const llama_model * model, int32_t il, const int32_t * ids, const uint32_t * hotness, int32_t n) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    llama_moe_stream_layer * sl = mgr ? mgr->layer(il) : nullptr;
+    if (sl == nullptr || ids == nullptr || n <= 0) {
+        return 0;
+    }
+    int32_t queued = 0;
+    {
+        std::lock_guard<std::mutex> lk(mgr->mtx);
+        uint32_t s = 0;
+        for (int32_t i = 0; i < n; i++) {
+            const int32_t e = ids[i];
+            if (e < 0 || (uint32_t) e >= sl->n_expert) { continue; }
+            if (hotness) { sl->route_hotness[e] = std::max(sl->route_hotness[e], hotness[i]); }
+            if (sl->expert_slot.count(e)) { continue; }
+            while (s < sl->n_slots && sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_EMPTY) { s++; }
+            if (s >= sl->n_slots) { break; }
+            mgr->reserve_slot_locked(*sl, e, (int32_t) s);
+            sl->slot_origin[s] = 1;
+            sl->slot_prefetched[s] = 1;
+            if (s < sl->slot_issue_p.size()) { sl->slot_issue_p[s] = 0.0f; }   // not a prediction: out of the P statistics' top class
+            llama_moe_stream_work w;
+            w.sl = sl; w.expert = e; w.slot = (int32_t) s; w.gen = sl->slot_gen[s]; w.low = true;
+            mgr->push_prefetch_locked(w);
+            queued++;
+        }
+    }
+    if (queued > 0) {
+        mgr->work_epoch.fetch_add(1);
+        mgr->cv_work.notify_all();
+    }
+    return queued;
+}
+
 bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
     llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
     if (!mgr || mgr->tok_targets.empty() || !mgr->tok_x38_valid || mgr->tok_embd == nullptr) {
