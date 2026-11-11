@@ -3133,6 +3133,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 pimpl->moe_stream->pred_reuse_ctx.reset(rctx);
                 pimpl->moe_stream->pred_reuse_buf.reset(rbuf);
+                pimpl->moe_stream->pred_reuse_src = std::move(rows);   // for stacking in the fused prediction (f16, not requantized)
                 LLAMA_LOG_INFO("%s: MoE reuse prediction for the eviction: %d layers in %s, %.1f MiB\n", __func__, n_loaded,
                         ggml_type_name(typer), ggml_backend_buffer_get_size(rbuf) / 1048576.0);
             }
@@ -3158,6 +3159,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const float pscale = gemma4 ? 1.0f / sqrtf((float) hparams.n_embd) : 1.0f;
         const bool with_bias = arch == LLM_ARCH_LFM2MOE;
         ms->pred_fused_bias.assign(n_l, nullptr);
+        ms->pred_reuse_stacked.assign(n_l, 0);
+        // reuse prediction rows stacked after the prediction rows (qwen35moe; both read rms(residual) without weight)
+        static const bool reuse_stack = [] {
+            const char * v = getenv("LLAMA_MOE_PRED_REUSE_STACK");
+            return v == nullptr || atoi(v) != 0;
+        }();
         ggml_backend_dev_t dev = nullptr;
         for (int il = 0; il + 1 < n_l; ++il) {
             const ggml_tensor * r1 = ms->pred_router_for(il + 1);
@@ -3174,7 +3181,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
             three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
                         pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
-            ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0], r1->ne[1] * (1 + two[il] + three[il]));
+            const ggml_tensor * rx = reuse_stack && arch == LLM_ARCH_QWEN35MOE ? ms->pred_reuse_for(il + 1) : nullptr;
+            ms->pred_reuse_stacked[il] = rx != nullptr && rx->ne[0] == r1->ne[0] && (size_t) (il + 1) < ms->pred_reuse_src.size() &&
+                    (int64_t) ms->pred_reuse_src[il + 1].size() == rx->ne[0]*rx->ne[1] ? (int32_t) rx->ne[1] : 0;
+            ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0],
+                    r1->ne[1] * (1 + two[il] + three[il]) + ms->pred_reuse_stacked[il]);
             ggml_format_name(ms->pred_fused[il], "pred_fused-%d", il);
             if (with_bias) {
                 ms->pred_fused_bias[il] = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, r1->ne[1] * (1 + two[il] + three[il]));
@@ -3197,10 +3208,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ggml_backend_tensor_get(r, raw.data(), 0, raw.size());
                 f.resize(n0*n1);
                 ggml_get_type_traits(r->type)->to_float(raw.data(), f.data(), n0*n1);
-                gam.resize(n0);
-                ggml_backend_tensor_get(g, gam.data(), 0, n0*sizeof(float));
-                for (int64_t row = 0; row < n1; row++) {
-                    for (int64_t c = 0; c < n0; c++) { f[row*n0 + c] *= gam[c] * pscale; }
+                if (g != nullptr) {
+                    gam.resize(n0);
+                    ggml_backend_tensor_get(g, gam.data(), 0, n0*sizeof(float));
+                    for (int64_t row = 0; row < n1; row++) {
+                        for (int64_t c = 0; c < n0; c++) { f[row*n0 + c] *= gam[c] * pscale; }
+                    }
                 }
                 const ggml_type dt = dst->type;
                 out.resize(ggml_row_size(dt, n0)*n1);
@@ -3226,6 +3239,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (three[il]) {
                     fold(ms->pred_router3_for(il + 3), pnorm(il + 3), dst, 2*r1->ne[1]);
                 }
+                if (ms->pred_reuse_stacked[il] > 0) {
+                    // the reuse matrix from the file's f16 rows, as it is (no norm weight: it reads rms(residual) like the
+                    //   fused rows)
+                    const auto & src = ms->pred_reuse_src[il + 1];
+                    const int64_t n0 = r1->ne[0], n1 = ms->pred_reuse_stacked[il];
+                    f.resize(n0*n1);
+                    ggml_fp16_to_fp32_row(src.data(), f.data(), n0*n1);
+                    const ggml_type dt = dst->type;
+                    out.resize(ggml_row_size(dt, n0)*n1);
+                    if (dt == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *) out.data(), n0*n1);
+                    } else {
+                        ggml_quantize_chunk(dt, f.data(), out.data(), 0, n1, n0, nullptr);
+                    }
+                    ggml_backend_tensor_set(dst, out.data(), (1 + two[il] + three[il])*r1->ne[1]*ggml_row_size(dt, n0), out.size());
+                }
                 if (ggml_tensor * bias = ms->pred_fused_bias[il]) {
                     // the per-expert biases of the targets, in the same row order (sigmoid(logits) + bias ranks like the model)
                     const int64_t ne = r1->ne[1];
@@ -3240,6 +3269,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ms->pred_fused_buf.reset(pbuf);
             LLAMA_LOG_INFO("%s: MoE fused prediction: %d layers with the two-ahead rows, %.1f MiB\n", __func__, n_two,
                     ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+            // stacked reuse rows: the separate copies are read only where a layer is not stacked
+            int n_stacked = 0, n_reuse = 0;
+            for (int il = 0; il + 1 < n_l; ++il) {
+                if (ms->pred_reuse_for(il + 1) != nullptr) { n_reuse++; n_stacked += ms->pred_reuse_stacked[il] > 0; }
+            }
+            if (n_stacked > 0) {
+                const bool all = n_stacked == n_reuse;
+                const size_t freed = all && ms->pred_reuse_buf ? ggml_backend_buffer_get_size(ms->pred_reuse_buf.get()) : 0;
+                if (all) {
+                    // keep the vector (the graph asks pred_reuse_for), drop the tensors and their memory
+                    for (auto & t : ms->pred_reuse) { t = nullptr; }
+                    ms->pred_reuse_buf.reset(); ms->pred_reuse_ctx.reset();
+                }
+                LLAMA_LOG_INFO("%s: MoE reuse prediction stacked in the fused prediction: %d of %d layers%s (%.1f MiB freed)\n",
+                        __func__, n_stacked, n_reuse, all ? ", separate copies freed" : "", freed / 1048576.0);
+            }
+            ms->pred_reuse_src.clear(); ms->pred_reuse_src.shrink_to_fit();
             // qwen35moe: when every streamed layer's prediction is fused, the decode graph never reads the separate
             //   two/three-ahead copies (they are decode-only; the prefill reads only the one-ahead copy, which stays):
             //   their memory goes back to the budget (the expert cache)

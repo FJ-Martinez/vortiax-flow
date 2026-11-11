@@ -320,6 +320,14 @@ struct llama_moe_stream {
     ggml_tensor * pred_fused_for(int32_t il) const {
         return il >= 0 && (size_t) il < pred_fused.size() ? pred_fused[il] : nullptr;
     }
+    // the reuse prediction of il+1 stacked at the end of pred_fused[il] (LLAMA_MOE_PRED_REUSE_STACK, default on with a
+    //   reuse file): n rows per source layer (0 = not stacked, a separate matmul). One matmul per stop instead of two; the
+    //   host op splits each output column (prediction rows first, then the reuse rows). Same type as the fused matrix
+    std::vector<int32_t> pred_reuse_stacked;
+    std::vector<std::vector<ggml_fp16_t>> pred_reuse_src;   // the file's f16 rows per target layer, until the fused build
+    int32_t pred_reuse_stacked_for(int32_t il) const {
+        return il >= 0 && (size_t) il < pred_reuse_stacked.size() ? pred_reuse_stacked[il] : 0;
+    }
     // layer 0 of the NEXT token predicted from the mid-layer state of layer l0_from (LLAMA_MOE_STREAM_L0_FROM, 38) with a
     //   ridge router (LLAMA_MOE_PRED_ROUTER0_FILE, input = rms_norm without weight). Issued as a two-ahead pass with target
     //   layer 0, so it follows its per-layer policy in AHEAD2_LAYERS ("0:K:tau"); lead time = rest of the token + output head

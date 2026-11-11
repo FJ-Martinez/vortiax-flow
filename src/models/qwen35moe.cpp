@@ -251,7 +251,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         //   rms(residual) as the fused prediction; also in small batches (the host op takes the last row)
         mstream_reuse_logits = nullptr;
         ggml_tensor * x0_shared = nullptr;   // rms(residual), shared with the fused prediction (one norm kernel for both)
-        if (mstream && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
+        // stacked at the end of the fused matrix (pred_reuse_stacked): no separate matmul, the host op splits the rows
+        const bool reuse_stacked = mstream && mstream->pred_reuse_stacked_for(il) > 0;
+        if (mstream && !reuse_stacked && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
             x0_shared = ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
             mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), x0_shared);
             cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);

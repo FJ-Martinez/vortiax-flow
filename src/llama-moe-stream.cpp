@@ -1620,11 +1620,11 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     } else if (pred != nullptr && pred->type == GGML_TYPE_F32) {
         // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED): raw router logits of layer il+1 (and of il+2 in the second
         //   half); softmax and top-k here instead of on the GPU, then the same probabilistic passes as before
-        GGML_ASSERT(ggml_is_contiguous(pred));
+        GGML_ASSERT(pred->nb[0] == sizeof(float));   // rows contiguous; columns nb[1] apart (stacked reuse rows after them)
         const int32_t ne = (int32_t) sl->n_expert;
         // one column per token of a small batch: the same passes for each, in order
         for (int64_t col = 0; col < ggml_nrows(pred); col++) {
-        const float * lg = (const float *) pred->data + col * pred->ne[0];
+        const float * lg = (const float *) ((const char *) pred->data + col * pred->nb[1]);
         int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids[llama_moe_stream::prob_candidates];
         float   pr [llama_moe_stream::prob_candidates];
@@ -1864,6 +1864,19 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     auto * sl  = (llama_moe_stream_layer *) userdata;
     auto * mgr = sl->mgr;
     const int64_t t_enter = ggml_time_us();
+    // reuse rows stacked at the end of each column of the fused prediction (llama_moe_stream::pred_reuse_stacked): two
+    //   views over the same output, the prediction rows (the passes read columns with nb[1]) and the reuse rows
+    ggml_tensor pred_v, reuse_v;
+    if (const int32_t nr = mgr->pred_reuse_stacked_for(sl->il); nr > 0 && reuse == nullptr && pred != nullptr &&
+            pred->type == GGML_TYPE_F32 && ggml_is_contiguous(pred) && pred->ne[0] > nr) {
+        pred_v = *pred;
+        pred_v.ne[0] = pred->ne[0] - nr;   // nb[1] stays: a column is still pred->ne[0] floats apart
+        reuse_v = *pred;
+        reuse_v.ne[0] = nr;
+        reuse_v.data = (char *) pred->data + (size_t) pred_v.ne[0]*sizeof(float);
+        pred  = &pred_v;
+        reuse = &reuse_v;
+    }
     if (a->ne[1] == 1) {
         if ((int32_t) sl->il <= mgr->last_il) { // a new decode token starts at the first streamed layer
             mgr->decode_tok++;
@@ -1876,7 +1889,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         if (auto * nl = mgr->layer(sl->il + 1)) {
             const int64_t ne = reuse->ne[0];
             // a small batch has one row per token: the last one (the most recent state)
-            const float * z = (const float *) reuse->data + (ggml_nrows(reuse) - 1) * ne;
+            const float * z = (const float *) ((const char *) reuse->data + (ggml_nrows(reuse) - 1) * reuse->nb[1]);
             const std::vector<float> * bias = (size_t) (sl->il + 1) < mgr->pred_reuse_bias.size() &&
                     (int64_t) mgr->pred_reuse_bias[sl->il + 1].size() == ne ? &mgr->pred_reuse_bias[sl->il + 1] : nullptr;
             std::lock_guard<std::mutex> lk(mgr->mtx);
