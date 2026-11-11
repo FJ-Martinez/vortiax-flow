@@ -250,8 +250,10 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // reuse prediction of layer il+1 for its evictions (LLAMA_MOE_PRED_REUSE_FILE): one more matmul on the same
         //   rms(residual) as the fused prediction; also in small batches (the host op takes the last row)
         mstream_reuse_logits = nullptr;
+        ggml_tensor * x0_shared = nullptr;   // rms(residual), shared with the fused prediction (one norm kernel for both)
         if (mstream && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
-            mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps));
+            x0_shared = ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
+            mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), x0_shared);
             cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);
         }
         ggml_tensor * fused = mstream && mstream->n_prefetch > 0 && mstream->prob_policy &&
@@ -260,7 +262,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         if (fused != nullptr) {
             // fused prediction (one-ahead and, in the second half, two-ahead): norm without weight (it is folded
             //   into the matrix) and one matmul; softmax and top-k run in the host op
-            ggml_tensor * x0 = ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
+            ggml_tensor * x0 = x0_shared != nullptr ? x0_shared : ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
             mstream_pred_logits = build_lora_mm(fused, x0);
             cb(mstream_pred_logits, "ffn_moe_pred_fused", il);
             // early layers of the next token from layer l0_from (stacked routers, top-k in the host op): same x0
