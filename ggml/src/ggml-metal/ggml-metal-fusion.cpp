@@ -1104,6 +1104,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sp_norm_scale,       {3}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sp_norm_bias,        {3}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sp_norm_scale_bias,  {3}, true, ggml_metal_fusion_check_topk_moe },
+    // Vortiax: same op sequence as ops_topk_moe_sig_norm below; listed first so that, when enabled (GGML_METAL_EXTRA_FUSION,
+    //   GGML_METAL_FUSED_TOPK_SIGMOID), its kernel keeps the text of the unfused graph (equal lengths: the first match wins)
+    { GGML_METAL_FUSION_TOPK_SIGMOID,  ops_fused_topk_sigmoid,  {2},    true,  ggml_metal_fusion_check_fused_topk_sigmoid },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sig,                 {2}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sig_scale,           {2}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sig_norm,            {2}, true, ggml_metal_fusion_check_topk_moe },
@@ -1128,7 +1131,6 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_UNARY_MUL, ops_fused_add_unary_mul, {},     true,  ggml_metal_fusion_check_fused_unary_mul },
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_1,    {0},    true,  ggml_metal_fusion_check_fused_add_norm },
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_2,    {1},    true,  ggml_metal_fusion_check_fused_add_norm },
-    { GGML_METAL_FUSION_TOPK_SIGMOID,  ops_fused_topk_sigmoid,  {2},    true,  ggml_metal_fusion_check_fused_topk_sigmoid },
 };
 
 // ---- alloc deps -----------------------------------------------------------
