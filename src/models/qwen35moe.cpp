@@ -254,7 +254,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         //   evictions, is wasted work (all of them are resident and never evicted). Skipped when this layer predicts nothing
         //   else (no two-ahead rows towards il+2, not the next-token source layer)
         bool skip_pred = false;
-        if (mstream && il + 1 < n_layer && mstream->layer(il + 1) && mstream->layer(il + 1)->static_ids &&
+        // LLAMA_MOE_STREAM_STATIC_PRED=1: keep predicting full static layers (to measure what skipping it saves)
+        static const bool keep_static_pred = [] { const char * v = getenv("LLAMA_MOE_STREAM_STATIC_PRED"); return v && atoi(v) != 0; }();
+        if (mstream && !keep_static_pred && il + 1 < n_layer && mstream->layer(il + 1) && mstream->layer(il + 1)->static_ids &&
                 !(il + 2 < n_layer && mstream->ahead2_on(il + 2)) && il != mstream->l0_from) {
             const ggml_tensor * f = mstream->pred_fused_for(il);
             skip_pred = f == nullptr || f->ne[1] - mstream->pred_reuse_stacked_for(il) == (int64_t) hparams.n_expert;
