@@ -1880,6 +1880,16 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     if (a->ne[1] == 1) {
         if ((int32_t) sl->il <= mgr->last_il) { // a new decode token starts at the first streamed layer
             mgr->decode_tok++;
+            // LLAMA_MOE_STREAM_IDLE_P_NOW (2026-11-12): the idle-queue threshold changed while running (the app closes the
+            //   queue when the device is hot: there the GPU is the limit and the extra reads only add heat); read once per token
+            if (const char * ipn = std::getenv("LLAMA_MOE_STREAM_IDLE_P_NOW")) {
+                const float p = (float) std::atof(ipn);
+                std::lock_guard<std::mutex> lk(mgr->mtx);
+                if (p != mgr->idle_p) {
+                    mgr->idle_p = p;
+                    mgr->q_idle.clear();
+                }
+            }
         }
         mgr->last_il = (int32_t) sl->il;
     }
