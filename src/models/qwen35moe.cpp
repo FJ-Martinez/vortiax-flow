@@ -250,15 +250,24 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // reuse prediction of layer il+1 for its evictions (LLAMA_MOE_PRED_REUSE_FILE): one more matmul on the same
         //   rms(residual) as the fused prediction; also in small batches (the host op takes the last row)
         mstream_reuse_logits = nullptr;
+        // next layer full and static (llama_moe_stream_fix_full_layers, 2026-11-12): predicting its experts, and its reuse for
+        //   evictions, is wasted work (all of them are resident and never evicted). Skipped when this layer predicts nothing
+        //   else (no two-ahead rows towards il+2, not the next-token source layer)
+        bool skip_pred = false;
+        if (mstream && il + 1 < n_layer && mstream->layer(il + 1) && mstream->layer(il + 1)->static_ids &&
+                !(il + 2 < n_layer && mstream->ahead2_on(il + 2)) && il != mstream->l0_from) {
+            const ggml_tensor * f = mstream->pred_fused_for(il);
+            skip_pred = f == nullptr || f->ne[1] - mstream->pred_reuse_stacked_for(il) == (int64_t) hparams.n_expert;
+        }
         ggml_tensor * x0_shared = nullptr;   // rms(residual), shared with the fused prediction (one norm kernel for both)
         // stacked at the end of the fused matrix (pred_reuse_stacked): no separate matmul, the host op splits the rows
         const bool reuse_stacked = mstream && mstream->pred_reuse_stacked_for(il) > 0;
-        if (mstream && !reuse_stacked && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
+        if (mstream && !skip_pred && !reuse_stacked && n_tokens <= pred_batch_max && il + 1 < n_layer && mstream->layer(il + 1) && mstream->pred_reuse_for(il + 1)) {
             x0_shared = ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps);
             mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), x0_shared);
             cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);
         }
-        ggml_tensor * fused = mstream && mstream->n_prefetch > 0 && mstream->prob_policy &&
+        ggml_tensor * fused = mstream && !skip_pred && mstream->n_prefetch > 0 && mstream->prob_policy &&
                               n_tokens <= pred_batch_max &&
                               il + 1 < n_layer && mstream->layer(il + 1) ? mstream->pred_fused_for(il) : nullptr;
         if (fused != nullptr) {
@@ -272,6 +281,8 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
                 mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, x0);
                 cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
             }
+        } else if (skip_pred) {
+            // nothing to predict (see skip_pred)
         } else if (mstream && mstream->pred_mtp && mstream->n_prefetch > 0 && mstream->prob_policy && il == n_layer - 1 &&
                 n_tokens <= pred_batch_max && mstream->layer(il + 1)) {
             // MTP layer from the last trunk layer (LLAMA_MOE_PRED_MTP_FILE): every row of a verification batch is a

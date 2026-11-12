@@ -2485,7 +2485,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     ggml_tensor * ids_gemm = selected_experts;
-    if (msl && n_stream_waves == 1) {
+    // full static layer with nothing to predict for the next layer (the prediction was skipped, see qwen35moe skip_pred):
+    //   no host op at all, the expert GEMMs read the router ids (slot e holds expert e), in any batch
+    const bool static_no_op = msl && msl->static_ids && n_stream_waves == 1 &&
+        mstream_pred_logits == nullptr && mstream_pred == nullptr && mstream_xtok_logits == nullptr && mstream_reuse_logits == nullptr;
+    if (static_no_op) {
+        // ids_gemm stays selected_experts
+    } else if (msl && n_stream_waves == 1) {
         ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts); // top_k output is a view
         if (mstream_pred_logits != nullptr && mstream_pred_logits->ne[1] == n_tokens) {   // decode, or a small batch (LLAMA_MOE_PRED_BATCH_MAX)
             // fused prediction - the host op gets the raw logits (contiguous matmul output) and picks the candidates
