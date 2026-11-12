@@ -2520,6 +2520,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_build_forward_expand(gf, ids_gemm);
             ggml_build_forward_expand(gf, mstream_overlap);
         }
+        // full static layer (llama_moe_stream_fix_full_layers): slot e holds expert e, so the GEMMs read the router ids and
+        //   nothing waits for the host op, which still runs for the next layer's prediction. Its inputs and output stay
+        //   allocated (output flag) so that no later node reuses their memory, which would make Metal wait for it
+        if (msl->static_ids) {
+            ggml_tensor * op = ids_gemm;
+            ggml_set_output(op);
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                if (op->src[i] != nullptr) { ggml_set_output(op->src[i]); }
+            }
+            ggml_build_forward_expand(gf, op);
+            ids_gemm = ids_cont;
+        }
     }
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)

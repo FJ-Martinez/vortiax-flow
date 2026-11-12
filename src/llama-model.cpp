@@ -45,6 +45,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <chrono>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -4244,6 +4245,41 @@ int32_t llama_moe_stream_hot_experts(const llama_model * model, int32_t il, int3
         if (hotness) { hotness[i] = v[i].first; }
     }
     return n;
+}
+
+int32_t llama_moe_stream_fix_full_layers(const llama_model * model, int32_t timeout_ms) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    if (mgr == nullptr) {
+        return 0;
+    }
+    const int64_t t_end = ggml_time_us() + (int64_t) std::max(0, timeout_ms) * 1000;
+    int32_t marked = 0;
+    for (int32_t il = 0; il < (int32_t) mgr->layers.size(); il++) {
+        llama_moe_stream_layer * sl = mgr->layer(il);
+        if (sl == nullptr || sl->n_slots < sl->n_expert || sl->n_expert == 0) {
+            continue;
+        }
+        bool ok = false;
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lk(mgr->mtx);
+                ok = true;
+                for (uint32_t e = 0; e < sl->n_expert && ok; e++) {
+                    ok = sl->slot_expert[e] == (int32_t) e && sl->slot_state[e] == LLAMA_MOE_STREAM_SLOT_RESIDENT;
+                }
+                if (ok) { sl->static_ids = true; }
+            }
+            if (ok || ggml_time_us() >= t_end) { break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (ok) {
+            marked++;
+        } else {
+            LLAMA_LOG_WARN("%s: layer %d: not every expert is resident in its own slot, left with its stop\n", __func__, il);
+        }
+    }
+    LLAMA_LOG_INFO("%s: %d full layers without a stop\n", __func__, marked);
+    return marked;
 }
 
 int32_t llama_moe_stream_warm(const llama_model * model, int32_t il, const int32_t * ids, const uint32_t * hotness, int32_t n) {

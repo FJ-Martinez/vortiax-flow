@@ -87,6 +87,9 @@ struct llama_moe_stream_layer {
     int32_t  il       = -1;
     uint32_t n_expert = 0;
     uint32_t n_slots  = 0;
+    // full layer with expert e in slot e and every expert resident (llama_moe_stream_fix_full_layers): in decode and small
+    //   batches the expert GEMMs read the router ids directly and the GPU does not wait for the host op (2026-11-12)
+    bool     static_ids = false;
 
     std::vector<llama_moe_stream_weight> weights; // 2 (fused gate_up + down) or 3 entries
 

@@ -1758,6 +1758,12 @@ extern "C" {
     //   first; nothing resident is evicted) and raise their selection counts to `hotness` (may be NULL). Returns how many
     //   were queued
     LLAMA_API int32_t llama_moe_stream_warm(const struct llama_model * model, int32_t il, const int32_t * ids, const uint32_t * hotness, int32_t n);
+    // full layers without a stop (2026-11-12): for every streamed layer whose cache holds all its experts, wait (up to
+    //   timeout_ms) until expert e is resident in slot e for every e, then mark the layer static: in decode and small batches
+    //   its expert GEMMs read the router ids directly and the GPU no longer waits for the host op (which still runs, for the
+    //   prediction of the next layer). Call after llama_moe_stream_warm of the whole layer in order, before decoding.
+    //   Returns the number of layers marked
+    LLAMA_API int32_t llama_moe_stream_fix_full_layers(const struct llama_model * model, int32_t timeout_ms);
     // token ids kept by the pruned LM head (sorted; *ids stays valid while the model lives). Returns their count, 0 if
     //   the head is not pruned.
     LLAMA_API int32_t llama_moe_stream_vocab_ids(const struct llama_model * model, const int32_t ** ids);
