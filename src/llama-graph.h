@@ -1114,6 +1114,10 @@ struct llm_graph_context {
     //   the streaming remap so the GPU computes it while the CPU places the experts (LLAMA_MOE_STREAM_OVERLAP
     //   + GGML_METAL_HOST_OPS_OVERLAP); same operations and results, only the order of execution moves
     ggml_tensor * mstream_overlap = nullptr;
+    // host op of the last full static layer (llama_moe_stream_fix_full_layers) that nothing waits for yet: the next streamed
+    //   layer's host op takes it as src[8], so the GPU never runs past that point before the CPU has finished it (otherwise
+    //   the CPU could write its output after the graph ends, into memory the next graph reuses)
+    mutable ggml_tensor * mstream_static_pending = nullptr;
 
     const llama_hadamard * hdmd;
 

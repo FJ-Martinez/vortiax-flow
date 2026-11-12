@@ -2493,10 +2493,31 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             const bool xtok = mstream_xtok_logits != nullptr;
             // src[7] = reuse prediction of the next layer, for its eviction
             const bool reuse = mstream_reuse_logits != nullptr && mstream_reuse_logits->ne[1] == n_tokens;
-            ggml_tensor * args[8] = { ids_cont, mstream_pred_logits, nullptr, nullptr, nullptr, nullptr,
-                                      xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr };
+            ggml_tensor * args[9] = { ids_cont, mstream_pred_logits, nullptr, nullptr, nullptr, nullptr,
+                                      xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr,
+                                      mstream_static_pending };
             ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
-                    args, reuse ? 8 : xtok ? 7 : 2, llama_moe_stream_remap_prefetch, 1, msl);
+                    args, mstream_static_pending ? 9 : reuse ? 8 : xtok ? 7 : 2, llama_moe_stream_remap_prefetch, 1, msl);
+            mstream_static_pending = nullptr;
+            // full static layer (llama_moe_stream_fix_full_layers; only with the fused prediction, i.e. decode and small
+            //   batches): slot e holds expert e, so the expert GEMMs read the router ids and nothing waits for this host op,
+            //   which still runs for the next layer's prediction. The next streamed layer's host op depends on it (src[8])
+            if (msl->static_ids && msl->mgr != nullptr) {
+                bool later = false;   // a later streamed layer that is not static, to carry the dependency
+                for (int32_t j = il + 1; j < (int32_t) msl->mgr->layers.size() && !later; j++) {
+                    const auto * lj = msl->mgr->layer(j);
+                    later = lj != nullptr && !lj->static_ids;
+                }
+                if (later) {
+                    // its inputs stay allocated (output flag): a later node reusing their memory would make Metal wait
+                    for (int i = 0; i < GGML_MAX_SRC; i++) {
+                        if (ids_gemm->src[i] != nullptr) { ggml_set_output(ids_gemm->src[i]); }
+                    }
+                    ggml_build_forward_expand(gf, ids_gemm);
+                    mstream_static_pending = ids_gemm;
+                    ids_gemm = ids_cont;
+                }
+            }
         } else if (mstream_pred != nullptr && mstream_pred->ne[1] == n_tokens) {
             // with cpu_topk the passes come as raw f32 logits (contiguous matmul outputs, no cont) and no probabilities
             const bool pred_raw  = mstream_pred->type == GGML_TYPE_F32;
@@ -2510,8 +2531,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                                       ahead2 ? (pred2_raw ? cont_if(mstream_pred2) : ggml_cont(ctx0, mstream_pred2)) : nullptr,
                                       ahead2 && !pred2_raw ? ggml_cont(ctx0, mstream_pred2_p) : nullptr,
                                       xtok ? mstream_xtok_logits : nullptr, reuse ? mstream_reuse_logits : nullptr };
+            if (mstream_static_pending != nullptr) {
+                ggml_tensor * args9[9];
+                for (int i = 0; i < 8; i++) { args9[i] = args[i]; }
+                args9[8] = mstream_static_pending;
+                ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
+                        args9, 9, llama_moe_stream_remap_prefetch, 1, msl);
+                mstream_static_pending = nullptr;
+            } else {
+                ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
+                        args, reuse ? 8 : xtok ? 7 : ahead2 ? 6 : (mstream_pred_p ? 3 : 2), llama_moe_stream_remap_prefetch, 1, msl);
+            }
+        } else if (mstream_static_pending != nullptr) {
+            // same as the plain remap (no prediction sources), carrying the dependency on the static layer's host op
+            ggml_tensor * args9[9] = { ids_cont, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mstream_static_pending };
             ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
-                    args, reuse ? 8 : xtok ? 7 : ahead2 ? 6 : (mstream_pred_p ? 3 : 2), llama_moe_stream_remap_prefetch, 1, msl);
+                    args9, 9, llama_moe_stream_remap_prefetch, 1, msl);
+            mstream_static_pending = nullptr;
         } else {
             ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
         }
@@ -2519,18 +2555,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (mstream_overlap != nullptr) {
             ggml_build_forward_expand(gf, ids_gemm);
             ggml_build_forward_expand(gf, mstream_overlap);
-        }
-        // full static layer (llama_moe_stream_fix_full_layers): slot e holds expert e, so the GEMMs read the router ids and
-        //   nothing waits for the host op, which still runs for the next layer's prediction. Its inputs and output stay
-        //   allocated (output flag) so that no later node reuses their memory, which would make Metal wait for it
-        if (msl->static_ids) {
-            ggml_tensor * op = ids_gemm;
-            ggml_set_output(op);
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                if (op->src[i] != nullptr) { ggml_set_output(op->src[i]); }
-            }
-            ggml_build_forward_expand(gf, op);
-            ids_gemm = ids_cont;
         }
     }
 
