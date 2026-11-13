@@ -526,6 +526,10 @@ struct llama_moe_stream {
     // prediction passes of a stop with nothing to wait for run on the pass thread after the GPU goes on
     //   (LLAMA_MOE_STREAM_DEFER, default on); the next stop waits for them first, so the decisions and their order are the same
     bool defer_passes = true;
+    // LLAMA_MOE_STREAM_TWO_BATCH=1 (2026-11-13, decode of one token): the stop does not wait for its loads; the expert GEMMs
+    //   run in two batches, first the experts already resident (the others read as -1: zeros) while the loads finish, then
+    //   the rest after llama_moe_stream_remap_late waits for them. Same products per pair, summed as x + 0: same results
+    bool two_batch = false;
     struct deferred_passes {
         llama_moe_stream_layer * sl = nullptr;
         bool decode1 = false;
@@ -677,5 +681,8 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
 // more experts than the cache holds; each src[0] is the contiguous selected ids
 //   wave_ids:  makes wave w's expert slice resident and emits slot ids (masked pairs park on a pool)
 //   wave_mask: emits 1.0 for pairs belonging to wave w, 0.0 otherwise
+// second batch of a two-batch stop (two_batch): src[0] = selected experts, src[1] = the first batch's slots (-1 = not
+//   resident yet); waits for those and emits their slots, -1 for the pairs of the first batch
+void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_moe_stream_wave_ids (ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_moe_stream_wave_mask(ggml_tensor * dst, int ith, int nth, void * userdata);

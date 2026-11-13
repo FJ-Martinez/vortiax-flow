@@ -2485,6 +2485,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     ggml_tensor * ids_gemm = selected_experts;
+    ggml_tensor * tb_ids   = nullptr;   // two-batch stop (llama_moe_stream::two_batch): the selected experts for the second batch
     // full static layer with nothing to predict for the next layer (the prediction was skipped, see qwen35moe skip_pred):
     //   no host op at all, the expert GEMMs read the router ids (slot e holds expert e), in any batch
     const bool static_no_op = msl && msl->static_ids && n_stream_waves == 1 &&
@@ -2558,6 +2559,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
         }
         cb(ids_gemm, "ffn_moe_topk_stream", il);
+        if (mstream->two_batch && n_tokens == 1 && ids_gemm != ids_cont) {
+            tb_ids = ids_cont;
+        }
         if (mstream_overlap != nullptr) {
             ggml_build_forward_expand(gf, ids_gemm);
             ggml_build_forward_expand(gf, mstream_overlap);
@@ -2784,6 +2788,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             experts = experts == nullptr ? e_w : ggml_add(ctx0, experts, e_w);
             ggml_build_forward_expand(gf, experts);
         }
+    } else if (msl && tb_ids != nullptr) {
+        // two-batch stop: the first batch reads the experts that were resident at the stop (the others are -1: zeros) while
+        //   the CPU waits for the rest in the second host op; the second batch reads those (the first batch's pairs are -1).
+        //   Each pair is the same product as in one batch and the other batch adds a zero: same results
+        ggml_tensor * targs[2] = { tb_ids, ids_gemm };
+        ggml_tensor * ids_late = ggml_custom_4d(ctx0, GGML_TYPE_I32, tb_ids->ne[0], tb_ids->ne[1], 1, 1,
+                targs, 2, llama_moe_stream_remap_late, 1, msl);
+        cb(ids_late, "ffn_moe_topk_late", il);
+        ggml_build_forward_expand(gf, ids_late);
+        experts = build_experts(cur, selected_experts, ids_gemm, false);
+        ggml_build_forward_expand(gf, experts);
+        experts = ggml_add(ctx0, experts, build_experts(cur, selected_experts, ids_late, false));
+        cb(experts, "ffn_moe_down_two_batch", il);
     } else if (msl) {
         // streamed layer: the experts are read at the remapped ids (cache slots) from the expert tensor itself
         experts = build_experts(cur, selected_experts, ids_gemm, false);

@@ -232,6 +232,7 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     }
     if (const char * rf = std::getenv("LLAMA_MOE_STREAM_RERANK_FROM")) { rerank_from = std::max(0, std::atoi(rf)); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
+    if (const char * tb = std::getenv("LLAMA_MOE_STREAM_TWO_BATCH")) { two_batch = std::atoi(tb) != 0; }
     if (const char * sb = std::getenv("LLAMA_MOE_STREAM_STATS_BATCH_MAX")) { stats_batch_max = std::max(1, std::min(std::atoi(sb), 8)); }
     if (const char * pc = std::getenv("LLAMA_MOE_PRED_CPU")) { pred_cpu = std::atoi(pc) != 0; }
     if (pred_cpu) { pred_cpu_load(); }
@@ -1848,6 +1849,53 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
     llama_moe_stream_staircase_locked(mgr, ds->il, a);
 }
 
+void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * sl  = (llama_moe_stream_layer *) userdata;
+    auto * mgr = sl->mgr;
+    const ggml_tensor * a  = dst->src[0];
+    const ggml_tensor * fb = dst->src[1];
+    const int64_t n = ggml_nelements(a);
+    const int32_t * ids = (const int32_t *) a->data;
+    const int32_t * first = (const int32_t *) fb->data;
+    int32_t * out = (int32_t *) dst->data;
+    std::unique_lock<std::mutex> lk(mgr->mtx);
+    bool any = false;
+    for (int64_t i = 0; i < n; i++) { any = any || first[i] == -1; }
+    if (any) {
+        const int64_t t0 = ggml_time_us();
+        mgr->cv_done.wait(lk, [&]{
+            if (mgr->load_failed) {
+                return true;
+            }
+            for (int64_t i = 0; i < n; i++) {
+                if (first[i] != -1) { continue; }
+                const auto it = sl->expert_slot.find(ids[i]);
+                if (it != sl->expert_slot.end() && sl->slot_state[it->second] != LLAMA_MOE_STREAM_SLOT_RESIDENT) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        if (mgr->load_failed) {
+            GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
+        }
+        mgr->stats.t_stall_us += ggml_time_us() - t0;
+        sl->lst.stall_us += ggml_time_us() - t0;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (first[i] != -1) {
+            out[i] = -1;
+            continue;
+        }
+        const auto it = sl->expert_slot.find(ids[i]);
+        out[i] = it != sl->expert_slot.end() ? it->second : 0;   // see the stale-callback note in llama_moe_stream_remap_impl
+    }
+}
+
 void llama_moe_stream_remap_prefetch(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
@@ -2046,6 +2094,9 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     std::fill(sl->keep.begin(), sl->keep.end(), 0);
     sl->demand_slots.clear();
 
+    // two-batch stop (decode of one token, see llama_moe_stream::two_batch): no wait here, the experts that are not
+    //   resident yet go to the second batch (llama_moe_stream_remap_late)
+    const bool tb = mgr->two_batch && a->ne[1] == 1;
     bool waited = false;
     bool had_miss = false;
     for (const int32_t e : sl->uniq) {
@@ -2151,7 +2202,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
     //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
     //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
-    if (mgr->defer_passes && !waited && decode1) {
+    if (mgr->defer_passes && (!waited || tb) && decode1) {
         llama_moe_stream::deferred_passes d;
         d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1];
         const ggml_tensor * src[5] = { pred, pred_p, pred2, pred2_p, xtok };
@@ -2173,7 +2224,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         llama_moe_stream_passes_locked(mgr, sl, decode1, a->ne[1], pred, pred_p, pred2, pred2_p, xtok);
     }
 
-    if (waited) {
+    if (waited && !tb) {
         const int64_t t0 = ggml_time_us();
         if (cnt) {
             sl->lst.ahead_sum += mgr->n_busy + (int64_t) mgr->q_prefetch.size();
@@ -2217,7 +2268,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         }
         const int32_t s = it->second;
         sl->slot_last_use[s] = ++sl->use_counter;
-        out[i] = s;
+        out[i] = tb && sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_RESIDENT ? -1 : s;
     }
     if (ev) {
         const int64_t t_exit = ggml_time_us();
