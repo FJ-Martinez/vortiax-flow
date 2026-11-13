@@ -2989,7 +2989,7 @@ uint32_t llama_context::graph_max_nodes() const {
         const uint32_t n_slots_min = mstream->min_slots(); // the smallest layer runs the most waves
         uint32_t cap = n_slots_min > n_eu ? (n_slots_min - n_eu)/2 : 0;
         cap = std::max<uint32_t>(cap, 1);
-        const uint32_t n_touch_max = std::min<uint32_t>(model.hparams.n_expert, n_tokens*n_eu);
+        const uint32_t n_touch_max = std::min<uint32_t>(model.hparams.n_expert, std::min(cparams.n_ctx, cparams.n_ubatch)*n_eu);   // the largest ubatch
         const uint32_t n_waves = (n_touch_max + cap - 1)/cap;
         res += 24u*n_waves*(uint32_t) mstream->layers.size();
     }
