@@ -1026,6 +1026,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 }
 
 
+// kernel experiments: GGML_METAL_NR0_<type> / GGML_METAL_NSG_<type> (e.g. GGML_METAL_NR0_q2_0=4) change the rows per
+//   simdgroup and the simdgroups per threadgroup of the plain mat-vec kernels of that type. The sums of each row keep their
+//   order (each lane walks the same blocks), so the results do not change. NR0 must match the kernel source in use
+//   (GGML_METAL_KERNEL_OVERRIDE_DIR with the matching N_R0_*); NSG is a function constant and needs nothing else.
+static void ggml_metal_mv_override(ggml_type t, int * nr0, int * nsg) {
+    char k[64];
+    snprintf(k, sizeof(k), "GGML_METAL_NR0_%s", ggml_type_name(t));
+    if (const char * v = getenv(k)) { const int n = atoi(v); if (n > 0) *nr0 = n; }
+    snprintf(k, sizeof(k), "GGML_METAL_NSG_%s", ggml_type_name(t));
+    if (const char * v = getenv(k)) { const int n = atoi(v); if (n > 0) *nsg = n; }
+}
+
 // kernel experiments (with GGML_METAL_KERNEL_OVERRIDE_DIR): rows per simdgroup of the iq2_xxs / iq2_s mat-vec kernels,
 //   GGML_METAL_IQ2_NR0 (rows of >= 1024 columns) and GGML_METAL_IQ2_NR0_SPLIT; they must match the kernel source in use
 static int ggml_metal_iq2_nr0(bool split, int def) {
@@ -1271,6 +1283,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     GGML_ASSERT(ne12 <= INT16_MAX && ne13 <= INT16_MAX);
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
+
+    if (tsrc0 == GGML_TYPE_Q2_0 || tsrc0 == GGML_TYPE_Q5_0) {
+        ggml_metal_mv_override(tsrc0, &nr0, &nsg);
+    }
 
     const bool iq3_bal = ggml_metal_iq3_balanced(tsrc0, split);
 
@@ -1579,6 +1595,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         (tsrc0 == GGML_TYPE_IQ2_XXS || tsrc0 == GGML_TYPE_IQ2_S || tsrc0 == GGML_TYPE_IQ3_S);
     const bool mc = mv_id_group == 2 && multi &&
         ((tsrc0 == GGML_TYPE_IQ2_XXS && strcmp(suffix, "_ct") == 0) || tsrc0 == GGML_TYPE_IQ2_S);
+    if (tsrc0 == GGML_TYPE_Q2_0 || tsrc0 == GGML_TYPE_Q5_0) {
+        ggml_metal_mv_override(tsrc0, &nr0, &nsg);
+    }
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, grp ? "_grp" : mc ? "_mc" : "");
     snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d", base, nsg, split, iq3_bal);
 
