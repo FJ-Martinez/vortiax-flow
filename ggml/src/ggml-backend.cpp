@@ -2174,7 +2174,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
         // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
         const struct ggml_tensor * base = input->view_src ? input->view_src : input;
-        if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        // GGML_SCHED_PREFETCH_ALL=1: also inputs outside compute buffers (the behaviour before upstream 3bce8bd50), for A/B
+        static const bool prefetch_all = getenv("GGML_SCHED_PREFETCH_ALL") != NULL && atoi(getenv("GGML_SCHED_PREFETCH_ALL")) != 0;
+        if (!prefetch_all && (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
             continue;
         }
 
