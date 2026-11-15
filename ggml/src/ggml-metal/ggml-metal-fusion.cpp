@@ -1068,6 +1068,71 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+// max-abs rescale of the expert down input (build_amax_src1_f16): x / 2^clamp(ceil(log2(max|x| / 1024)), 0, 127) per row,
+//   and the factor itself (read again after the down projection). 10 kernels per MoE layer in one.
+//   GGML_METAL_FUSED_AMAX=0 turns off only this fusion (read on every check, for A/B)
+static const std::vector<ggml_op> ops_fused_amax_div = {
+    GGML_OP_UNARY, GGML_OP_POOL_1D, GGML_OP_SCALE, GGML_OP_LOG, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_CLAMP,
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_DIV
+};
+
+static bool ggml_metal_fusion_check_fused_amax_div(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const char * fa = getenv("GGML_METAL_FUSED_AMAX");
+    if (!ggml_metal_extra_fusion_enabled() || (fa != nullptr && atoi(fa) == 0)) {
+        return false;
+    }
+    const ggml_tensor * ab   = nodes[0];
+    const ggml_tensor * pool = nodes[1];
+    const ggml_tensor * div  = nodes[9];
+    const ggml_tensor * ex   = nodes[8];
+    const ggml_tensor * x    = ab->src[0];
+    if (ggml_get_unary_op(ab) != GGML_UNARY_OP_ABS || ggml_get_unary_op(nodes[5]) != GGML_UNARY_OP_CEIL ||
+            ggml_get_unary_op(ex) != GGML_UNARY_OP_EXP) {
+        return false;
+    }
+    for (int j = 1; j < 9; j++) {
+        if (nodes[j]->src[0] != nodes[j - 1] || nodes[j]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    if (div->src[0] != x || div->src[1] != ex) {
+        return false;
+    }
+    const int64_t n = x->ne[0];
+    const int32_t * pp = (const int32_t *) pool->op_params;
+    if (pp[0] != GGML_OP_POOL_MAX || pp[1] != n || pp[2] != n || pp[3] != 0) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || ab->type != GGML_TYPE_F32 || div->type != GGML_TYPE_F32 || x->ne[3] != 1 ||
+            !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(div) || !ggml_are_same_shape(x, div) ||
+            !ggml_is_contiguous(ex) || ex->ne[0] != 1 || ex->ne[1] != x->ne[1] || ex->ne[2] != x->ne[2] ||
+            x->nb[2] != x->nb[1]*x->ne[1] || div->nb[2] != div->nb[1]*div->ne[1]) {
+        return false;
+    }
+    // the factor (EXP) is read later; the other intermediates have no other consumers
+    const int outputs[2] = { node_idxs[idx + 8], node_idxs[idx + 9] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 10, fusion->ops.data(), outputs, 2)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!x->data || !div->data || !ex->data) {
+            return false;
+        }
+        // rows are handled by different SIMDgroups: the outputs must not overlap the input
+        if (ggml_metal_fusion_overlap(div, x) || ggml_metal_fusion_overlap(x, div) ||
+            ggml_metal_fusion_overlap(ex, x)  || ggml_metal_fusion_overlap(x, ex)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static const std::vector<ggml_op> ops_fused_unary_mul     = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_fused_add_unary_mul = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_fused_add_norm_1    = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -1127,6 +1192,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
     // Vortiax (GGML_METAL_EXTRA_FUSION, GGML_METAL_FUSED_TOPK_SIGMOID)
+    { GGML_METAL_FUSION_AMAX_DIV,      ops_fused_amax_div,      {8},    true,  ggml_metal_fusion_check_fused_amax_div },
     { GGML_METAL_FUSION_UNARY_MUL,     ops_fused_unary_mul,     {},     true,  ggml_metal_fusion_check_fused_unary_mul },
     { GGML_METAL_FUSION_ADD_UNARY_MUL, ops_fused_add_unary_mul, {},     true,  ggml_metal_fusion_check_fused_unary_mul },
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_1,    {0},    true,  ggml_metal_fusion_check_fused_add_norm },

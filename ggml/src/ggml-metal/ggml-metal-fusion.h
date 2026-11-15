@@ -47,6 +47,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_ADD_UNARY_MUL, // ADD + UNARY + MUL (softplus(alpha + dt) * A of the delta net)
     GGML_METAL_FUSION_ADD_NORM,      // ADD (x1-2) + RMS_NORM + MUL, the sum is also an output (residual)
     GGML_METAL_FUSION_TOPK_SIGMOID,  // SIGMOID + bias ADD + ARGSORT + GET_ROWS + norm (lfm2moe / DeepSeek-style routing)
+    GGML_METAL_FUSION_AMAX_DIV,      // ABS + POOL_1D max + SCALE/LOG/CEIL/CLAMP/EXP + DIV (max-abs rescale of the expert down input)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

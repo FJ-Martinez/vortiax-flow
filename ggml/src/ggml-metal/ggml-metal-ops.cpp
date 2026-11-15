@@ -1287,6 +1287,9 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_SIGMOID) {
             return ggml_metal_op_fused_topk_sigmoid(ctx, idx);
         }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_AMAX_DIV) {
+            return ggml_metal_op_fused_amax_div(ctx, idx);
+        }
     }
 
     ggml_tensor * op = ctx->node(idx);
@@ -6645,6 +6648,59 @@ int ggml_metal_op_fused_topk_sigmoid(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),    4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+
+    ctx->count_fusions(fusion);
+
+    return n_fuse;
+}
+
+// fused max-abs rescale (GGML_METAL_FUSION_AMAX_DIV): writes the factor (into the EXP node) and x / factor (the DIV node)
+int ggml_metal_op_fused_amax_div(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_AMAX_DIV) {
+        return 1;
+    }
+
+    ggml_tensor * ab  = ctx->node(idx);
+    ggml_tensor * x   = ab->src[0];
+    ggml_tensor * sc0 = ctx->node(idx + 2);
+    ggml_tensor * sc1 = ctx->node(idx + 4);
+    ggml_tensor * cl  = ctx->node(idx + 6);
+    ggml_tensor * sc2 = ctx->node(idx + 7);
+    ggml_tensor * ex  = ctx->node(idx + 8);
+    ggml_tensor * div = ctx->node(idx + 9);
+
+    const int32_t nrows = (int32_t) (x->ne[1]*x->ne[2]);
+
+    ggml_metal_kargs_fused_amax_div args = {
+        /*.ne00  =*/ (int32_t) x->ne[0],
+        /*.nrows =*/ nrows,
+        /*.nb01  =*/ x->nb[1],
+        /*.nb1   =*/ div->nb[1],
+        /*.s0    =*/ ggml_get_op_params_f32(sc0, 0),
+        /*.b0    =*/ ggml_get_op_params_f32(sc0, 1),
+        /*.s1    =*/ ggml_get_op_params_f32(sc1, 0),
+        /*.b1    =*/ ggml_get_op_params_f32(sc1, 1),
+        /*.s2    =*/ ggml_get_op_params_f32(sc2, 0),
+        /*.b2    =*/ ggml_get_op_params_f32(sc2, 1),
+        /*.cmin  =*/ ggml_get_op_params_f32(cl, 0),
+        /*.cmax  =*/ ggml_get_op_params_f32(cl, 1),
+        /*.zero  =*/ 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_fused_amax_div(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(div), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ex),  3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) nrows, 1, 1, 32, 1, 1);
 
     ctx->count_fusions(fusion);
 

@@ -725,6 +725,18 @@ typedef struct {
     uint32_t zero;    // always 0: keeps the compiler from folding f(g) into the product (same bits as two kernels)
 } ggml_metal_kargs_fused_unary_mul;
 
+// fused max-abs rescale of the expert down input (flint, mellum, laguna: build_amax_src1_f16): per row, e = exp(s2 *
+//   clamp(ceil(s1 * log(s0 * max|x| + b0) + b1), cmin, cmax) + b2), y = x / e (kernel_fused_amax_div_f32)
+typedef struct {
+    int32_t  ne00;    // row length
+    int32_t  nrows;
+    uint64_t nb01;    // src row stride
+    uint64_t nb1;     // dst row stride
+    float    s0, b0, s1, b1, s2, b2;
+    float    cmin, cmax;
+    uint32_t zero;    // always 0: keeps fast math from merging the steps (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_amax_div;
+
 // ADD (x1-2) + RMS_NORM + MUL, besides ggml_metal_kargs_norm
 typedef struct {
     uint32_t zero;    // always 0 (see kernel_fused_unary_mul_f32)

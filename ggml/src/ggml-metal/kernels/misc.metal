@@ -574,6 +574,55 @@ kernel void kernel_fused_unary_mul_f32(
     }
 }
 
+// fused ABS + POOL_1D (max over the row) + SCALE + LOG + SCALE + CEIL + CLAMP + SCALE + EXP + DIV by the result
+//   (build_amax_src1_f16). One SIMDgroup per row. Same expressions as kernel_unary_impl, kernel_pool_1d_max_f32 and
+//   kernel_bin in the same order; every step goes through an XOR with a runtime zero so fast math cannot fold them
+//   (e.g. log(x) * log2(e) into log2(x)). The max does not depend on the order: same bits as the separate kernels.
+kernel void kernel_fused_amax_div_f32(
+        constant ggml_metal_kargs_fused_amax_div & args,
+        device const char  * src,
+        device       char  * dst,
+        device       float * e_out,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const int row = (int) tgpig;
+    if (row >= args.nrows) {
+        return;
+    }
+    device const float * x = (device const float *) (src + row*args.nb01);
+    device       float * y = (device       float *) (dst + row*args.nb1);
+
+    float m = -INFINITY;
+    for (int i = tiisg; i < args.ne00; i += N_SIMDWIDTH) {
+        float a = fabs(x[i]);
+        a = as_type<float>(as_type<uint>(a) ^ args.zero);
+        m = max(m, a);
+    }
+    m = simd_max(m);
+
+    float v = args.s0 * m + args.b0;
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = log(v);
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = args.s1 * v + args.b1;
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = ceil(v);
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = clamp(v, args.cmin, args.cmax);
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = args.s2 * v + args.b2;
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+    v = exp(v);
+    v = as_type<float>(as_type<uint>(v) ^ args.zero);
+
+    if (tiisg == 0) {
+        e_out[row] = v;
+    }
+    for (int i = tiisg; i < args.ne00; i += N_SIMDWIDTH) {
+        y[i] = x[i] / v;
+    }
+}
+
 template [[host_name("kernel_snake_f32")]]  kernel void kernel_snake<float>(constant ggml_metal_kargs_snake &, device const float *, device const float *, device const float *, device float *, uint, uint, uint);
 template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(constant ggml_metal_kargs_snake &, device const half *, device const float *, device const float *, device half *, uint, uint, uint);
 #if defined(GGML_METAL_HAS_BF16)
