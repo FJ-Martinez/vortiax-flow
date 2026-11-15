@@ -2842,9 +2842,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // layer-0 prediction router (LLAMA_MOE_PRED_ROUTER0_FILE, VPR1 with only layer 0; see llama_moe_stream::pred_router0)
-    if (pimpl->moe_stream && !ml.no_alloc && !layers.empty() && layers[0].ffn_gate_inp != nullptr) {
+    //   the shapes come from the first layer with a router (flint: layers 0-1 are dense)
+    int il_r0 = 0;
+    while (il_r0 < (int) layers.size() && layers[il_r0].ffn_gate_inp == nullptr) { il_r0++; }
+    if (pimpl->moe_stream && !ml.no_alloc && il_r0 < (int) layers.size()) {
         if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER0_FILE")) {
-            const ggml_tensor * w = layers[0].ffn_gate_inp;
+            const ggml_tensor * w = layers[il_r0].ffn_gate_inp;
             const char * env0 = getenv("LLAMA_MOE_PRED_ROUTER");
             const ggml_type type0 = llama_moe_pred_type("X", env0 && std::string(env0) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
             std::vector<ggml_fp16_t> raw;
@@ -3166,11 +3169,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const bool gemma4 = arch == LLM_ARCH_GEMMA4;
         auto pnorm = [&](int t) -> const ggml_tensor * {
             const ggml_tensor * g = gemma4 ? layers[t].ffn_gate_inp_s
-                : layers[t].attn_post_norm ? layers[t].attn_post_norm : (arch == LLM_ARCH_LFM2MOE ? layers[t].ffn_norm : nullptr);
+                : layers[t].attn_post_norm ? layers[t].attn_post_norm
+                : (arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_FLINT ? layers[t].ffn_norm : nullptr);
             return g && g->type == GGML_TYPE_F32 ? g : nullptr;
         };
         const float pscale = gemma4 ? 1.0f / sqrtf((float) hparams.n_embd) : 1.0f;
-        const bool with_bias = arch == LLM_ARCH_LFM2MOE;
+        // flint: the router reads rms(h)*ffn_norm as lfm2moe; its expert bias is optional (none in the released model)
+        const bool with_bias = arch == LLM_ARCH_LFM2MOE || (arch == LLM_ARCH_FLINT && n_l > 0 && layers[n_l - 1].ffn_exp_probs_b != nullptr);
         ms->pred_fused_bias.assign(n_l, nullptr);
         ms->pred_reuse_stacked.assign(n_l, 0);
         // reuse prediction rows stacked after the prediction rows (qwen35moe; both read rms(residual) without weight)
@@ -3194,7 +3199,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
             three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
                         pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
-            const ggml_tensor * rx = reuse_stack && arch == LLM_ARCH_QWEN35MOE ? ms->pred_reuse_for(il + 1) : nullptr;
+            const ggml_tensor * rx = reuse_stack && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT) ? ms->pred_reuse_for(il + 1) : nullptr;
             ms->pred_reuse_stacked[il] = rx != nullptr && rx->ne[0] == r1->ne[0] && (size_t) (il + 1) < ms->pred_reuse_src.size() &&
                     (int64_t) ms->pred_reuse_src[il + 1].size() == rx->ne[0]*rx->ne[1] ? (int32_t) rx->ne[1] : 0;
             ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0],
@@ -3302,7 +3307,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // qwen35moe: when every streamed layer's prediction is fused, the decode graph never reads the separate
             //   two/three-ahead copies (they are decode-only; the prefill reads only the one-ahead copy, which stays):
             //   their memory goes back to the budget (the expert cache)
-            bool covered = arch == LLM_ARCH_QWEN35MOE;
+            // flint too: its dense layers read the fused rows (the dense stop of layer 1); layer 0 predicts nothing
+            bool covered = arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT;
             for (int il = 0; covered && il + 1 < n_l; ++il) {
                 if (ms->layer(il + 1) != nullptr && ms->pred_fused[il] == nullptr) { covered = false; }
             }

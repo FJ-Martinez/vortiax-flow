@@ -634,6 +634,8 @@ struct llama_model_flint : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        void build_stream_pred(ggml_tensor * ffn_inp, int il, bool is_moe_layer);
+        ggml_tensor * build_stream_moe(ggml_tensor * cur, int il);
     };
 
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;

@@ -2572,6 +2572,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             tb_ids = ids_cont;
         }
         if (mstream_overlap != nullptr) {
+            if (arch == LLM_ARCH_FLINT) {
+                // the host op inputs stay allocated (output flag): the overlapped nodes would else reuse their memory,
+                //   which the CPU still reads, and Metal would wait before the first of them
+                for (int i = 0; i < GGML_MAX_SRC; i++) {
+                    ggml_tensor * t = ids_gemm->src[i];
+                    if (t != nullptr) { ggml_set_output(t->view_src != nullptr ? t->view_src : t); }
+                }
+            }
             ggml_build_forward_expand(gf, ids_gemm);
             ggml_build_forward_expand(gf, mstream_overlap);
         }
