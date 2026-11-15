@@ -11,6 +11,14 @@
 class llama_memory_hybrid_idx_context;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
+// LLAMA_VOCAB_FULL_HEAD=1: with a GGUF that carries the pruned head (output.kept), load the full head anyway (other
+//   languages, or to compare texts). With expert streaming the full head sits after the experts: the resident weights
+//   are then read into memory instead of mapped
+static inline bool llama_vocab_full_head() {
+    const char * v = getenv("LLAMA_VOCAB_FULL_HEAD");
+    return v != nullptr && atoi(v) != 0;
+}
+
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
     const float n = x->ne[0];
 

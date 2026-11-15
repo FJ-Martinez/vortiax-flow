@@ -1734,6 +1734,21 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_pruned_head_full(ggml_tensor * lk) const {
+    const int64_t n_keep  = mstream->vocab_head->ne[1];
+    const int64_t n_vocab = mstream->vocab_full->ne[1];
+    const int64_t n_out   = lk->ne[1];
+    if (n_out == 1) {
+        // one output (decode): into the persistent -inf vector
+        ggml_tensor * full = ggml_set_rows(ctx0, mstream->vocab_full, ggml_reshape_2d(ctx0, lk, 1, n_keep), mstream->vocab_ids);
+        return ggml_reshape_2d(ctx0, full, n_vocab, 1);
+    }
+    // several outputs (perplexity, imatrix, a server batch): a -inf tensor of the graph, the same ids for every output
+    ggml_tensor * ninf = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_out), -INFINITY);
+    ggml_tensor * full = ggml_set_rows(ctx0, ninf, ggml_reshape_3d(ctx0, ggml_cont(ctx0, lk), 1, n_keep, n_out), mstream->vocab_ids);
+    return ggml_reshape_2d(ctx0, full, n_vocab, n_out);
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {

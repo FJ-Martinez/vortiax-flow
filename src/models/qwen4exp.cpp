@@ -194,7 +194,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids), as in qwen35moe: with expert
     //   streaming only those rows are resident and the full head (outside the mapped prefix) is never loaded
     const auto * w_kept = ml.get_weight("output.kept");
-    if (w_kept != nullptr && moe_stream() != nullptr) {
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), { n_embd, w_kept->tensor->ne[1] }, 0);
         create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_SKIP);
     } else {
@@ -587,22 +587,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // pruned head (output.kept), as in qwen35moe: logits of the kept tokens scattered over a -inf vector of the full
-    //   vocabulary, or compact logits mapped to token ids by the sampler; at most one output per ubatch otherwise
+    //   vocabulary, or compact logits mapped to token ids by the sampler
     const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
-    if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact)) {
-        const int64_t n_keep = mstream->vocab_head->ne[1];
+    if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact || kept_only)) {
         cb(cur, "head_input", -1);
         ggml_tensor * lk = build_lora_mm(mstream->vocab_head, cur);   // [n_keep, n_out]
         if (params.vocab_compact) {
             cur = lk;
         } else {
-            ggml_tensor * full = ggml_set_rows(ctx0, mstream->vocab_full, ggml_reshape_2d(ctx0, lk, 1, n_keep), mstream->vocab_ids);
-            cur = ggml_reshape_2d(ctx0, full, mstream->vocab_full->ne[1], 1);
+            cur = build_pruned_head_full(lk);
         }
     } else {
-        if (kept_only && cur->ne[1] > 1) {
-            GGML_ABORT("pruned LM head (output.kept): at most one output per ubatch");
-        }
         cur = build_lora_mm(model.output, cur, model.output_s);
     }
     cb(cur, "result_output", -1);

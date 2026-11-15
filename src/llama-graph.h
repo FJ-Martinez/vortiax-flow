@@ -1178,6 +1178,10 @@ struct llm_graph_context {
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
+    // pruned LM head (output.kept): logits of the kept tokens (lk, [n_keep, n_out]) scattered over -inf for the other tokens
+    //   of the vocabulary, [n_vocab, n_out]
+    ggml_tensor * build_pruned_head_full(ggml_tensor * lk) const;
+
     llm_graph_amax_src1 build_amax_src1_f16(
               ggml_tensor * cur) const;
 

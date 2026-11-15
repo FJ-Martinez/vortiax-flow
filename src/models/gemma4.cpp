@@ -60,7 +60,7 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
     //   head is tied), as in qwen35moe: with expert streaming only those rows go to the GPU and token_embd stays on the CPU
     //   for the input; without streaming the tied head is used as usual
     const auto * w_kept = ml->get_weight("output.kept");
-    if (w_kept != nullptr && moe_stream() != nullptr) {
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
     } else {
         if (w_kept != nullptr) {
@@ -600,11 +600,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     // lm_head
     // with the pruned head from the GGUF (output.kept) the logits of the kept tokens (softcapped, element-wise as
-    //   before) are scattered over a -inf vector of the full vocabulary; one output per ubatch (n_outputs_max = 1)
+    //   before) are scattered over a -inf vector of the full vocabulary; for any number of outputs
     const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
-    if (kept_only && cur->ne[1] > 1) {
-        GGML_ABORT("pruned LM head (output.kept): at most one output per ubatch");
-    }
     cur = build_lora_mm(model.output, cur, model.output_s);
 
     if (hparams.f_final_logit_softcapping) {
@@ -613,9 +610,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
     }
     if (kept_only) {
-        const int64_t n_keep = mstream->vocab_head->ne[1];
-        ggml_tensor * full = ggml_set_rows(ctx0, mstream->vocab_full, ggml_reshape_2d(ctx0, cur, 1, n_keep), mstream->vocab_ids);
-        cur = ggml_reshape_2d(ctx0, full, mstream->vocab_full->ne[1], 1);
+        cur = build_pruned_head_full(cur);
     }
 
     cb(cur, "result_output", -1);
