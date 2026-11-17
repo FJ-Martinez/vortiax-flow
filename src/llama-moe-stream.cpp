@@ -180,6 +180,25 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
 
     debug         = std::getenv("LLAMA_MOE_STREAM_DEBUG") != nullptr;
     use_direct_io = direct;
+    if (const char * dy = std::getenv("LLAMA_MOE_STREAM_DYN")) {
+        // "il:extra,il:extra": extra slots per layer, lent to the prefill's compute buffer (see dyn_extra)
+        dyn_extra.assign(n_layer, 0);
+        std::string spec = dy;
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos) { end = spec.size(); }
+            const std::string item = spec.substr(pos, end - pos);
+            const size_t c = item.find(':');
+            if (c != std::string::npos) {
+                const int il = std::atoi(item.substr(0, c).c_str());
+                const int ex = std::atoi(item.substr(c + 1).c_str());
+                if (il >= 0 && (uint32_t) il < n_layer && ex > 0) { dyn_extra[il] = (uint32_t) ex; }
+            }
+            pos = end + 1;
+        }
+        dyn_log = std::getenv("LLAMA_MOE_STREAM_DYN_LOG") != nullptr;
+    }
     if (const char * prob = std::getenv("LLAMA_MOE_STREAM_PROB")) {
         prob_policy = std::atoi(prob) != 0; // A/B: 0 = top-n_prefetch prediction
     }
@@ -392,6 +411,152 @@ llama_moe_stream::~llama_moe_stream() {
     }
 }
 
+// ---- dynamic cache (LLAMA_MOE_STREAM_DYN, 2026-11-17) ----
+
+static const size_t k_dyn_align = 256; // chunk bases: ggml tensor alignment and Metal buffer offsets
+
+void llama_moe_stream::dyn_build_tails() {
+    dyn_tails.clear();
+    if (dyn_extra.empty()) {
+        return;
+    }
+    for (auto & up : layers) {
+        if (!up || up->n_total <= up->n_base) {
+            continue;
+        }
+        for (const auto & wt : up->weights) {
+            size_t a = (size_t) up->n_base*wt.nb_expert;
+            size_t b = (size_t) up->n_total*wt.nb_expert;
+            const uintptr_t base = (uintptr_t) wt.cache->data;
+            a = (size_t) (((base + a + k_dyn_align - 1) & ~(uintptr_t) (k_dyn_align - 1)) - base);
+            if (b > a + k_dyn_align) {
+                dyn_tails.push_back({ wt.cache, a, (b - a) & ~(k_dyn_align - 1) });
+            }
+        }
+    }
+    // largest first: if a tensor needs a bigger chunk, the first chunks are the ones that can take it
+    std::stable_sort(dyn_tails.begin(), dyn_tails.end(), [](const dyn_tail & x, const dyn_tail & y) { return x.size > y.size; });
+    size_t total = 0;
+    for (const auto & t : dyn_tails) { total += t.size; }
+    LLAMA_LOG_INFO("%s: dynamic cache: %zu tails, %.2f MiB lent to the prefill's compute buffer (chunks of %.2f MiB)\n",
+            __func__, dyn_tails.size(), total/1024.0/1024.0, dyn_chunk_size()/1024.0/1024.0);
+}
+
+size_t llama_moe_stream::dyn_chunk_size() const {
+    size_t m = SIZE_MAX;
+    for (const auto & t : dyn_tails) { m = std::min(m, t.size); }
+    return dyn_tails.empty() ? 0 : m;
+}
+
+ggml_backend_buffer_type_t llama_moe_stream::dyn_buft() const {
+    return dyn_tails.empty() || dyn_tails[0].cache->buffer == nullptr ? nullptr : ggml_backend_buffer_get_type(dyn_tails[0].cache->buffer);
+}
+
+ggml_backend_buffer_t llama_moe_stream::dyn_alloc_chunk(int chunk, size_t size) {
+    const int i = chunk - 1;
+    if (i < 0 || (size_t) i >= dyn_tails.size() || size > dyn_tails[i].size) {
+        LLAMA_LOG_WARN("%s: dynamic cache: compute chunk %d of %.2f MiB does not fit (%zu tails)\n",
+                __func__, chunk, size/1024.0/1024.0, dyn_tails.size());
+        return nullptr;
+    }
+    const auto & t = dyn_tails[i];
+    ggml_backend_buffer_t parent = t.cache->buffer;
+    using alias_fn_t = ggml_backend_buffer_t (*)(ggml_backend_buffer_t, size_t, size_t);
+    static alias_fn_t alias_fn = nullptr;
+    if (alias_fn == nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(parent));
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        alias_fn = reg ? (alias_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_buffer_alias") : nullptr;
+    }
+    if (alias_fn == nullptr) {
+        LLAMA_LOG_WARN("%s: dynamic cache: the cache's backend cannot alias buffers\n", __func__);
+        return nullptr;
+    }
+    const size_t offs = (size_t) ((uint8_t *) t.cache->data + t.offs - (uint8_t *) ggml_backend_buffer_get_base(parent));
+    ggml_backend_buffer_t b = alias_fn(parent, offs, size);
+    if (b) {
+        dyn_chunks = std::max(dyn_chunks, chunk);
+    }
+    return b;
+}
+
+void llama_moe_stream::dyn_suspend() {
+    std::unique_lock<std::mutex> lk(mtx);
+    if (dyn_suspended) {
+        return;
+    }
+    dyn_suspended = true;
+    const int64_t t0 = ggml_time_us();
+    int64_t n_ev = 0;
+    for (auto & up : layers) {
+        if (!up || up->n_total <= up->n_base) {
+            continue;
+        }
+        auto & sl = *up;
+        for (uint32_t s = sl.n_base; s < sl.n_total; s++) {
+            const int32_t e = sl.slot_expert[s];
+            if (e >= 0) {
+                auto it = sl.expert_slot.find(e);
+                if (it != sl.expert_slot.end() && it->second == (int32_t) s) { sl.expert_slot.erase(it); }
+                sl.evict_step[e] = sl.step;
+                n_ev++;
+            }
+            sl.slot_expert[s]     = -1;
+            sl.slot_state[s]      = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl.slot_gen[s]++;     // queued reads for it are stale now
+            sl.slot_claimed[s]    = 0;
+            sl.slot_parts_left[s] = 0;
+            sl.slot_prefetched[s] = 0;
+            sl.keep[s]            = 0;
+        }
+        sl.n_slots = sl.n_base;
+    }
+    // reads already writing into those slots finish (and commit nothing)
+    cv_done.wait(lk, [&] {
+        for (auto & up : layers) {
+            if (!up || up->n_total <= up->n_base) { continue; }
+            for (uint32_t s = up->n_base; s < up->n_total; s++) {
+                if (up->slot_writing[s]) { return false; }
+            }
+        }
+        return true;
+    });
+    const int64_t dt = ggml_time_us() - t0;
+    dyn_n_suspend++;
+    dyn_n_evicted += n_ev;
+    dyn_t_wait_us += dt;
+    if (dyn_log) {
+        LLAMA_LOG_INFO("%s: dynamic cache: extra slots lent to the compute buffer (%lld experts dropped, %.2f ms)\n",
+                __func__, (long long) n_ev, dt/1000.0);
+    }
+}
+
+void llama_moe_stream::dyn_disable() {
+    dyn_suspend();
+    size_t total = 0;
+    for (const auto & t : dyn_tails) { total += t.size; }
+    std::unique_lock<std::mutex> lk(mtx);
+    LLAMA_LOG_WARN("%s: dynamic cache off: %.2f MiB of extra slots stay unused\n", __func__, total/1024.0/1024.0);
+    dyn_tails.clear(); // dyn_enabled() = false: no context hooks its compute buffer, nothing resumes them
+}
+
+void llama_moe_stream::dyn_resume() {
+    std::unique_lock<std::mutex> lk(mtx);
+    if (!dyn_suspended || dyn_tails.empty()) {
+        return;
+    }
+    dyn_suspended = false;
+    for (auto & up : layers) {
+        if (up && up->n_total > up->n_base) {
+            up->n_slots = up->n_total;
+        }
+    }
+    if (dyn_log) {
+        LLAMA_LOG_INFO("%s: dynamic cache: extra slots back to the cache\n", __func__);
+    }
+    (work_epoch.fetch_add(1), cv_work.notify_all());
+}
+
 ggml_tensor * llama_moe_stream::create_cache_tensor(
         int32_t il, ggml_backend_buffer_type_t buft, const ggml_tensor * meta,
         uint16_t file_idx, size_t offs) {
@@ -402,8 +567,11 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
     const uint32_t n_expert  = meta->ne[2];
     const size_t   nb_expert = ggml_nbytes(meta) / n_expert;
     GGML_ASSERT(nb_expert * n_expert == ggml_nbytes(meta));
-    const uint32_t n_slots = slots_for(il); // per-layer size (shadows the uniform one)
-    GGML_ASSERT(n_slots > 0 && n_slots <= n_expert);
+    const uint32_t n_base  = slots_for(il); // per-layer size (shadows the uniform one)
+    GGML_ASSERT(n_base > 0 && n_base <= n_expert);
+    // dynamic cache: extra slots on top (never on a full layer, which works without stops)
+    //   (and below n_expert: a layer with every slot would be taken for a full one)
+    const uint32_t n_slots = n_base < n_expert ? std::min(n_expert - 1, n_base + dyn_extra_for(il)) : n_base;
 
     ggml_context * ctx = nullptr;
     for (auto & [cur_buft, cur_ctx] : ctxs) {
@@ -436,6 +604,9 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->il       = il;
         sl->n_expert = n_expert;
         sl->n_slots  = n_slots;
+        sl->n_base   = n_base;
+        sl->n_total  = n_slots;
+        sl->slot_writing .resize(n_slots, 0);
         sl->slot_expert  .resize(n_slots, -1);
         sl->slot_state   .resize(n_slots, LLAMA_MOE_STREAM_SLOT_EMPTY);
         sl->slot_claimed .resize(n_slots, 0);
@@ -500,6 +671,9 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
         LLAMA_LOG_INFO("%s: %12s expert cache size = %8.2f MiB (%u slots per layer%s)\n",
                 __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, n_slots,
                 layer_slots.empty() ? "" : " on average, sized per layer");
+    }
+    if (!no_alloc) {
+        dyn_build_tails();
     }
 }
 
@@ -656,6 +830,7 @@ void llama_moe_stream::worker_loop() {
         }
 
         n_busy++;
+        sl.slot_writing[w.slot]++;
         const int64_t t_start_wait = ggml_time_us() - sl.slot_issue_us[w.slot];
         const bool is_low = w.low && !from_demand;
         if (from_demand) { n_busy_demand++; }
@@ -706,6 +881,9 @@ void llama_moe_stream::worker_loop() {
         const int64_t t_io = ggml_time_us() - t_io0;
 
         lk.lock();
+        sl.slot_writing[w.slot]--;
+        // the reservation can have died while reading only by dyn_suspend (a LOADING slot is never a victim)
+        const bool still = w.gen == sl.slot_gen[w.slot];
         if (live && sl.slot_start_us[w.slot] == 0) { sl.slot_start_us[w.slot] = t_io0; }
         n_busy--;
         if (from_demand) { n_busy_demand--; }
@@ -723,7 +901,7 @@ void llama_moe_stream::worker_loop() {
 
         if (!ok) {
             load_failed = true;
-        } else if (--sl.slot_parts_left[w.slot] == 0) {
+        } else if (still && --sl.slot_parts_left[w.slot] == 0) {
             // the last of its weights: the expert is usable
             sl.slot_claimed[w.slot] = 0;
             sl.slot_state[w.slot] = LLAMA_MOE_STREAM_SLOT_RESIDENT;

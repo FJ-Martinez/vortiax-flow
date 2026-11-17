@@ -1756,8 +1756,14 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
                 nb_expert_sum += ggml_nbytes(w.tensor)/w.tensor->ne[2];
             }
         }
+        // dynamic cache (LLAMA_MOE_STREAM_DYN_MB): that part of the budget goes to extra slots of some layers
+        uint64_t budget = params.moe_stream_budget;
+        if (const char * dm = getenv("LLAMA_MOE_STREAM_DYN_MB")) {
+            const uint64_t dyn = (uint64_t) std::max(0.0, atof(dm))*1024*1024;
+            budget = budget > dyn ? budget - dyn : 0;
+        }
         if (nb_expert_sum > 0) {
-            n_slots = std::max<uint64_t>(params.moe_stream_budget/nb_expert_sum, hparams.n_expert_used_max());
+            n_slots = std::max<uint64_t>(budget/nb_expert_sum, hparams.n_expert_used_max());
         }
     }
 
@@ -2005,6 +2011,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream_io_threads, params.moe_stream_direct);
             if (const char * lw = getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS")) {
                 pimpl->moe_stream->layer_slots = llama_moe_stream_layer_slots(lw, n_slots, n_layer_all, hparams, ml);
+            }
+            // dynamic cache: LLAMA_MOE_STREAM_DYN_MB of extra slots split evenly over LLAMA_MOE_STREAM_DYN_LAYERS ("1,2,12"),
+            //   lent to the prefill's compute buffer (the explicit LLAMA_MOE_STREAM_DYN="il:extra,..." wins)
+            if (getenv("LLAMA_MOE_STREAM_DYN") == nullptr) {
+                const char * dm = getenv("LLAMA_MOE_STREAM_DYN_MB");
+                const char * dl = getenv("LLAMA_MOE_STREAM_DYN_LAYERS");
+                if (dm && dl && atof(dm) > 0) {
+                    std::vector<int> ls;
+                    for (const char * q = dl; *q; ) {
+                        char * end = nullptr;
+                        const long il = strtol(q, &end, 10);
+                        if (end == q) { break; }
+                        if (il >= 0 && (uint32_t) il < n_layer_all) { ls.push_back((int) il); }
+                        q = *end == ',' ? end + 1 : end;
+                    }
+                    std::vector<size_t> nb(n_layer_all, 0);
+                    for (const auto & [name, w] : ml.weights_map) {
+                        int il = -1;
+                        if (llama_moe_stream_is_exps_name(name) && w.tensor->ne[2] == hparams.n_expert &&
+                                sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= 0 && (uint32_t) il < n_layer_all) {
+                            nb[il] += ggml_nbytes(w.tensor)/w.tensor->ne[2];
+                        }
+                    }
+                    auto & ms = *pimpl->moe_stream;
+                    ms.dyn_extra.assign(n_layer_all, 0);
+                    ms.dyn_log = getenv("LLAMA_MOE_STREAM_DYN_LOG") != nullptr;
+                    const double per = atof(dm)*1024*1024/std::max<size_t>(ls.size(), 1);
+                    for (int il : ls) {
+                        if (nb[il] > 0) { ms.dyn_extra[il] = (uint32_t) (per/nb[il]); }
+                    }
+                }
             }
             int32_t n_prefetch_req = params.moe_stream_prefetch;
             if (const char * env = getenv("LLAMA_MOE_STREAM_PREFETCH")) {

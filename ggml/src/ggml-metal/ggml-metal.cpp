@@ -1020,7 +1020,26 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+// Vortiax (2026-11-17): a buffer over [offs, offs + size) of a shared Metal buffer (see ggml_metal_buffer_alias)
+static ggml_backend_buffer_t ggml_backend_metal_buffer_alias(ggml_backend_buffer_t parent, size_t offs, size_t size) {
+    if (parent == NULL || !ggml_backend_buffer_is_metal(parent)) {
+        return NULL;
+    }
+    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) parent->context;
+    if (!ggml_metal_buffer_is_shared(ctx)) {
+        return NULL;
+    }
+    ggml_metal_buffer_t res = ggml_metal_buffer_alias(ctx, offs, size);
+    if (res == NULL) {
+        return NULL;
+    }
+    return ggml_backend_buffer_init(parent->buft, ggml_backend_metal_buffer_shared_i, res, size);
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_metal_buffer_alias") == 0) {
+        return (void *)ggml_backend_metal_buffer_alias;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }

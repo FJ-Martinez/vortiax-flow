@@ -405,6 +405,12 @@ private:
 
     sched_params sched_params_cur;
 
+    // MoE streaming dynamic cache (LLAMA_MOE_STREAM_DYN): this context's compute buffer lives partly in the extra slots;
+    //   dyn_backend = index of the backend whose buffer type is the cache's
+    bool dyn_owner   = false;
+    int  dyn_backend = -1;
+    bool dyn_warned  = false;
+
     bool sched_need_reserve = true;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()

@@ -197,6 +197,10 @@ static void remove_allocated_tensor(struct ggml_dyn_tallocr * alloc, struct buff
 #endif
 
 static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * alloc, size_t size, const struct ggml_tensor * tensor) {
+    if (size > alloc->max_chunk_size && alloc->max_chunk_size < SIZE_MAX/4) {
+        GGML_LOG_DEBUG("%s: tensor %s (%.2f MiB) is bigger than a chunk (%.2f MiB)\n", __func__,
+                tensor ? tensor->name : "?", size/1024.0/1024.0, alloc->max_chunk_size/1024.0/1024.0);
+    }
     size = aligned_offset(NULL, size, alloc->alignment);
 
     AT_PRINTF("%s: allocating %s (%zu bytes) - ", __func__, tensor->name, size);
@@ -418,7 +422,8 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage,
+        const struct ggml_gallocr_chunk_hook * hook) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
@@ -426,7 +431,11 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
-        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        if (n > 0 && hook != NULL && hook->alloc != NULL && hook->buft == buft) {
+            buf->chunks[n] = hook->alloc(hook->user_data, n, chunk_size); // NULL if it does not fit: reserve fails
+        } else {
+            buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        }
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
@@ -476,8 +485,24 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+// Vortiax (2026-11-17): chunks after the first from a caller allocator (MoE streaming dynamic cache: the part of the
+// compute buffer only the prefill needs lives in spare expert-cache slots). Set around the creation of an allocator
+// (thread-local) and captured by it; chunks of that buffer type are at most max_chunk_size.
+static _Thread_local struct ggml_gallocr_chunk_hook g_chunk_hook;
+static uint64_t ggml_gallocr_graph_sig(const struct ggml_cgraph * graph);
+
+void ggml_gallocr_set_chunk_hook(const struct ggml_gallocr_chunk_hook * hook) {
+    if (hook) {
+        g_chunk_hook = *hook;
+    } else {
+        memset(&g_chunk_hook, 0, sizeof(g_chunk_hook));
+    }
+}
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
+    struct ggml_gallocr_chunk_hook chunk_hook; // Vortiax: see ggml_gallocr_set_chunk_hook
+    uint64_t plan_sig; // Vortiax: graph the assignments were planned for (with a chunk hook, another graph replans)
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
@@ -520,10 +545,14 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         if (galloc->buf_tallocs[i] == NULL) {
             size_t alignment = ggml_backend_buft_get_alignment(bufts[i]);
             size_t max_size = ggml_backend_buft_get_max_size(bufts[i]);
+            if (g_chunk_hook.alloc != NULL && g_chunk_hook.buft == bufts[i] && g_chunk_hook.max_chunk_size > 0) {
+                max_size = MIN(max_size, g_chunk_hook.max_chunk_size);
+            }
             galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size);
         }
     }
     galloc->n_buffers = n_bufs;
+    galloc->chunk_hook = g_chunk_hook;
 
     return galloc;
 }
@@ -898,6 +927,10 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
+    if (galloc->chunk_hook.alloc != NULL) {
+        galloc->plan_sig = ggml_gallocr_graph_sig(graph);
+    }
+
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -933,7 +966,7 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE, &galloc->chunk_hook);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1003,7 +1036,23 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// Vortiax: with a chunk hook a graph must not run on assignments planned for a bigger one (a token on the prefill's plan
+//   would spread over the chunks that live in expert-cache slots), so the plan remembers the sizes it was made for
+static uint64_t ggml_gallocr_graph_sig(const struct ggml_cgraph * graph) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t) graph->n_nodes;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        h = (h ^ (uint64_t) ggml_nbytes(graph->nodes[i])) * 1099511628211ull;
+    }
+    for (int i = 0; i < graph->n_leafs; i++) {
+        h = (h ^ (uint64_t) ggml_nbytes(graph->leafs[i])) * 1099511628211ull;
+    }
+    return h;
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (galloc->chunk_hook.alloc != NULL && galloc->plan_sig != ggml_gallocr_graph_sig(graph)) {
+        return true;
+    }
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1092,6 +1141,12 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+// Vortiax: chunks the current assignments of buffer_id use (1 = only the first)
+int ggml_gallocr_get_n_chunks(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    return galloc->buf_tallocs[buffer_id] ? galloc->buf_tallocs[buffer_id]->n_chunks : 0;
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

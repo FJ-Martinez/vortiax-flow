@@ -87,6 +87,12 @@ struct llama_moe_stream_layer {
     int32_t  il       = -1;
     uint32_t n_expert = 0;
     uint32_t n_slots  = 0;
+    // dynamic cache (LLAMA_MOE_STREAM_DYN, 2026-11-17): slots [n_base, n_total) are extra slots that hold experts only
+    //   while no graph uses the compute-buffer chunks living in their memory (prefill); n_slots is n_total then and
+    //   n_base while suspended. The graph sizes its prefill waves with n_base, the capacity that is always there.
+    uint32_t n_base   = 0;
+    uint32_t n_total  = 0;
+    std::vector<uint8_t> slot_writing; // [n_total] reads writing into the slot right now (guarded by mgr->mtx)
     // full layer with expert e in slot e and every expert resident (llama_moe_stream_fix_full_layers): in decode and small
     //   batches the expert GEMMs read the router ids directly and the GPU does not wait for the host op (2026-11-12)
     bool     static_ids = false;
@@ -228,6 +234,32 @@ struct llama_moe_stream {
     }
 
     std::vector<std::unique_ptr<llama_moe_stream_layer>> layers; // [n_layer], null = not streamed
+
+    // dynamic cache (LLAMA_MOE_STREAM_DYN="il:extra,..."; 2026-11-17): each listed layer gets `extra` slots on top of its
+    //   size. The compute buffer of the first context that asks for it is split in chunks (ggml_gallocr_set_chunk_hook):
+    //   the first is a buffer of its own (decode fits in it) and the others live in the extra slots of the listed layers
+    //   (one chunk per weight tensor tail, so tails must hold the largest prefill tensor). Before a graph that uses them
+    //   runs, the extra slots are emptied (dyn_suspend); the next graph that does not gives them back (dyn_resume).
+    //   Memory: the same as the base cache plus a decode-sized compute buffer, with more slots in decode.
+    std::vector<uint32_t> dyn_extra; // [n_layer]
+    struct dyn_tail { ggml_tensor * cache; size_t offs; size_t size; };
+    std::vector<dyn_tail> dyn_tails;
+    bool     dyn_claimed   = false; // a context already put its compute buffer here
+    bool     dyn_suspended = false; // guarded by mtx
+    bool     dyn_log       = false;
+    int32_t  dyn_chunks    = 0;     // chunks handed out to the compute buffer
+    int64_t  dyn_n_suspend = 0, dyn_n_evicted = 0, dyn_t_wait_us = 0;
+    uint32_t dyn_extra_for(int32_t il) const {
+        return il >= 0 && (size_t) il < dyn_extra.size() ? dyn_extra[il] : 0;
+    }
+    bool dyn_enabled() const { return !dyn_tails.empty(); }
+    size_t dyn_chunk_size() const; // largest chunk every tail can hold
+    ggml_backend_buffer_type_t dyn_buft() const;
+    ggml_backend_buffer_t dyn_alloc_chunk(int chunk, size_t size);
+    void dyn_build_tails();
+    void dyn_suspend();
+    void dyn_resume();
+    void dyn_disable(); // the compute buffer could not use the extra slots: keep them empty for good
 
     llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n_io_threads, bool direct);
     ~llama_moe_stream();

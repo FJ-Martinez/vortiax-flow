@@ -2818,6 +2818,28 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Vortiax (2026-11-17): [offs, offs + size) of a shared buffer as a buffer of its own: same MTLBuffer (retained), not
+// owned, no residency set of its own (the parent's keeps the memory resident). For the MoE streaming dynamic cache: the
+// part of the compute buffer that only the prefill needs lives in spare expert-cache slots. The memory is the parent's:
+// the caller makes sure the two never hold live data at the same time.
+ggml_metal_buffer_t ggml_metal_buffer_alias(ggml_metal_buffer_t parent, size_t offs, size_t size) {
+    if (parent == NULL || !parent->is_shared || parent->n_buffers != 1 || offs + size > parent->all_size) {
+        return NULL;
+    }
+    ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    res->dev       = parent->dev;
+    res->all_data  = (uint8_t *) parent->all_data + offs;
+    res->all_size  = size;
+    res->is_shared = true;
+    res->owned     = false;
+    res->n_buffers = 1;
+    res->buffers[0] = parent->buffers[0]; // tensor offsets stay relative to the parent's MTLBuffer
+    [res->buffers[0].metal retain];
+    res->use_residency_sets = false;
+    res->rset = nil;
+    return res;
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);

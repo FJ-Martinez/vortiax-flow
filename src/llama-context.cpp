@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -801,8 +802,38 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    // MoE streaming dynamic cache: the chunks of this context's compute buffer after the first live in the extra slots
+    //   of the expert cache (only one context per model, and only one that runs batches: a draft or decode-only context
+    //   would never give the slots back)
+    llama_moe_stream * ms = model.moe_stream();
+    bool dyn_hook = false;
+    if (ms && ms->dyn_enabled() && (dyn_owner || (!ms->dyn_claimed && cparams.n_ubatch > 1))) {
+        dyn_backend = -1;
+        for (size_t i = 0; i < backend_buft.size(); i++) {
+            if (backend_buft[i] == ms->dyn_buft()) { dyn_backend = (int) i; break; }
+        }
+        if (dyn_backend >= 0) {
+            ggml_gallocr_chunk_hook hook = {
+                /*.buft           =*/ ms->dyn_buft(),
+                /*.max_chunk_size =*/ ms->dyn_chunk_size(),
+                /*.alloc          =*/ [](void * ud, int chunk, size_t size) { return ((llama_moe_stream *) ud)->dyn_alloc_chunk(chunk, size); },
+                /*.user_data      =*/ ms,
+            };
+            ggml_gallocr_set_chunk_hook(&hook);
+            dyn_hook = true;
+            dyn_owner = true;
+            ms->dyn_claimed = true;
+        } else {
+            LLAMA_LOG_WARN("%s: dynamic cache off: the compute buffer is not of the expert cache's buffer type\n", __func__);
+        }
+    }
+
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+    if (dyn_hook) {
+        ggml_gallocr_set_chunk_hook(nullptr);
+    }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -878,6 +909,22 @@ void llama_context::sched_reserve() {
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+        if (!gf && dyn_owner) {
+            // dynamic cache: the prefill's compute buffer does not fit the chunks in the extra slots; go on without it
+            //   (the extra slots stay unused: their memory was taken from the cache budget)
+            LLAMA_LOG_WARN("%s: dynamic cache off: the prefill's compute buffer does not fit its chunks; retrying without it\n", __func__);
+            model.moe_stream()->dyn_disable();
+            dyn_owner = false;
+            dyn_backend = -1;
+            sched.reset();
+            sched_new({
+                /*.max_nodes  =*/ max_nodes,
+                /*.parallel   =*/ cparams.pipeline_parallel,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+            gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+                    model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+        }
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
@@ -1897,6 +1944,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+    }
+
+    // dynamic cache: a graph that uses the compute-buffer chunks in the extra slots needs them empty before anything is
+    //   written (inputs included); one that does not gives them back. The previous graph is done (synchronized above)
+    if (dyn_owner && dyn_backend >= 0) {
+        auto * ms = model.moe_stream();
+        const bool uses = ggml_backend_sched_get_n_chunks(sched.get(), backend_ptrs[dyn_backend]) > 1;
+        if (uses) {
+            if (ubatch.n_tokens == 1 && !dyn_warned) {
+                dyn_warned = true;
+                LLAMA_LOG_WARN("%s: dynamic cache: a one-token graph does not fit the first compute chunk (%.2f MiB)\n",
+                        __func__, ms->dyn_chunk_size()/1024.0/1024.0);
+            }
+            ms->dyn_suspend();
+        } else {
+            ms->dyn_resume();
+        }
     }
 
     // set the input data for the input tensors

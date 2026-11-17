@@ -46,6 +46,18 @@ GGML_API enum ggml_status    ggml_tallocr_alloc(struct ggml_tallocr * talloc, st
 typedef struct ggml_gallocr * ggml_gallocr_t;
 
 GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
+// Vortiax (2026-11-17): allocators created on this thread from now on take the chunks after the first of buffer type
+// buft from alloc (chunk index >= 1, size <= max_chunk_size unless one tensor is bigger; NULL fails the reservation);
+// the first chunk and other buffer types are allocated as usual. NULL clears it.
+struct ggml_gallocr_chunk_hook {
+    ggml_backend_buffer_type_t buft;
+    size_t                     max_chunk_size;
+    ggml_backend_buffer_t   (* alloc)(void * user_data, int chunk, size_t size);
+    void                     * user_data;
+};
+GGML_API void ggml_gallocr_set_chunk_hook(const struct ggml_gallocr_chunk_hook * hook);
+// chunks the current assignments of buffer_id use (Vortiax)
+GGML_API int  ggml_gallocr_get_n_chunks(ggml_gallocr_t galloc, int buffer_id);
 GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 
