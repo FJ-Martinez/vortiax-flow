@@ -490,6 +490,9 @@ struct node_alloc {
 // (thread-local) and captured by it; chunks of that buffer type are at most max_chunk_size.
 static _Thread_local struct ggml_gallocr_chunk_hook g_chunk_hook;
 static uint64_t ggml_gallocr_graph_sig(const struct ggml_cgraph * graph);
+// Vortiax: GGML_GALLOC_REPLAN=1 replans every graph that differs from the one the plan was made for, also without a chunk
+//   hook: a token would otherwise run on the prefill's assignments, its tensors spread over the whole compute buffer
+static bool ggml_gallocr_replan(const struct ggml_gallocr * galloc);
 
 void ggml_gallocr_set_chunk_hook(const struct ggml_gallocr_chunk_hook * hook) {
     if (hook) {
@@ -927,7 +930,7 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
-    if (galloc->chunk_hook.alloc != NULL) {
+    if (ggml_gallocr_replan(galloc)) {
         galloc->plan_sig = ggml_gallocr_graph_sig(graph);
     }
 
@@ -1049,8 +1052,17 @@ static uint64_t ggml_gallocr_graph_sig(const struct ggml_cgraph * graph) {
     return h;
 }
 
+static bool ggml_gallocr_replan(const struct ggml_gallocr * galloc) {
+    static int env = -1;
+    if (env < 0) {
+        const char * e = getenv("GGML_GALLOC_REPLAN");
+        env = (e != NULL && atoi(e) != 0) ? 1 : 0;
+    }
+    return env == 1 || galloc->chunk_hook.alloc != NULL;
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (galloc->chunk_hook.alloc != NULL && galloc->plan_sig != ggml_gallocr_graph_sig(graph)) {
+    if (ggml_gallocr_replan(galloc) && galloc->plan_sig != ggml_gallocr_graph_sig(graph)) {
         return true;
     }
     if (galloc->n_nodes != graph->n_nodes) {
