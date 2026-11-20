@@ -1794,7 +1794,17 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
         }
     }
     std::vector<double> wt(n_layer, 0.0);
-    {
+    if (strcmp(spec, "auto") == 0) {
+        // standard curve (LLAMA_MOE_STREAM_AUTO): more slots to the first streamed layers, whose prediction has the least
+        //   to go on (layer 0 none at all), easing to the same share for the rest: 1 + 2·exp(-k/2.5) by streamed-layer
+        //   rank k (3.0, 2.3, 1.9, 1.6, 1.4, 1.3, 1.2 ... 1.0). The scaling below fills whole layers when they fit
+        uint32_t k = 0;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (nb[il] == 0) { continue; }
+            wt[il] = 1.0 + 2.0*std::exp(-(double) k/2.5);
+            k++;
+        }
+    } else {
         const char * p = spec;
         for (uint32_t il = 0; il < n_layer && *p; il++) {
             char * end = nullptr;
@@ -1843,6 +1853,31 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
             if (best < 0 || wt[il]/(out[il] + 1) > wt[best]/(out[best] + 1)) { best = il; }
         }
         if (best >= 0) { out[best]++; used += nb[best]; grew = true; }
+    }
+    // standard curve: a layer that is at least LLAMA_MOE_STREAM_FULL_FROM (0.75) of the way to whole is made whole (no misses,
+    //   and its stop goes away with llama_moe_stream_fix_full_layers), taking the slots from the layers worth least per slot
+    if (strcmp(spec, "auto") == 0) {
+        double from = 0.75;
+        if (const char * ff = getenv("LLAMA_MOE_STREAM_FULL_FROM")) { from = atof(ff); }
+        for (uint32_t il = 0; il < n_layer && from > 0.0 && from <= 1.0; il++) {
+            if (nb[il] == 0 || out[il] >= hi || out[il] < from*hi) { continue; }
+            const uint32_t need = hi - out[il];
+            // free need*nb[il] bytes from the others (not whole, not at the minimum), the least weight per slot first
+            double to_free = (double) need*nb[il] - (total - used);
+            std::vector<uint32_t> save = out;
+            double used_save = used;
+            bool ok = true;
+            while (to_free > 0.0) {
+                int32_t worst = -1;
+                for (uint32_t j = 0; j < n_layer; j++) {
+                    if (j == il || nb[j] == 0 || out[j] >= hi || out[j] <= lo) { continue; }
+                    if (worst < 0 || wt[j]/out[j] < wt[worst]/out[worst]) { worst = j; }
+                }
+                if (worst < 0) { ok = false; break; }
+                out[worst]--; used -= nb[worst]; to_free -= nb[worst];
+            }
+            if (ok) { out[il] = hi; used += (double) need*nb[il]; } else { out = save; used = used_save; }
+        }
     }
     std::string desc;
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -2009,8 +2044,46 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 LLAMA_LOG_WARN("%s: tensor buffer overrides (-ot/--cpu-moe) do not apply to SSD-streamed expert tensors\n", __func__);
             }
             pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream_io_threads, params.moe_stream_direct);
-            if (const char * lw = getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS")) {
-                pimpl->moe_stream->layer_slots = llama_moe_stream_layer_slots(lw, n_slots, n_layer_all, hparams, ml);
+            const char * lw   = getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS");
+            const char * aut  = getenv("LLAMA_MOE_STREAM_AUTO");
+            const bool   autc = lw == nullptr && aut != nullptr && atoi(aut) != 0;
+            // fase 2: weights learned in earlier runs (LLAMA_MOE_STREAM_LEARN_FILE, see llama_moe_stream::learn_step_locked)
+            std::string learned;
+            const char * lf = autc ? getenv("LLAMA_MOE_STREAM_LEARN_FILE") : nullptr;
+            if (lf != nullptr) {
+                if (FILE * f = fopen(lf, "r")) {
+                    char buf[8192];
+                    if (fgets(buf, sizeof(buf), f)) { learned = buf; }
+                    fclose(f);
+                    while (!learned.empty() && (learned.back() == '\n' || learned.back() == '\r')) { learned.pop_back(); }
+                }
+            }
+            if (lw != nullptr || autc) {
+                const char * spec = lw ? lw : (!learned.empty() ? learned.c_str() : "auto");
+                pimpl->moe_stream->layer_slots = llama_moe_stream_layer_slots(spec, n_slots, n_layer_all, hparams, ml);
+                if (autc) {
+                    std::string sl;
+                    for (uint32_t v : pimpl->moe_stream->layer_slots) { sl += (sl.empty() ? "" : ",") + std::to_string(v); }
+                    LLAMA_LOG_INFO("%s: MoE expert streaming: %s curve, slots per layer %s\n", __func__,
+                            learned.empty() ? "standard" : "learned", sl.c_str());
+                }
+            }
+            if (lf != nullptr) {
+                // learning starts from the weights in use: the learned ones, else the slots of the standard curve
+                auto & ms = *pimpl->moe_stream;
+                ms.learn_path = lf;
+                ms.learn_w.assign(n_layer_all, 0.0);
+                if (!learned.empty()) {
+                    const char * q = learned.c_str();
+                    for (uint32_t il = 0; il < n_layer_all && *q; il++) {
+                        char * end = nullptr;
+                        ms.learn_w[il] = strtod(q, &end);
+                        if (end == q) { break; }
+                        q = *end == ',' ? end + 1 : end;
+                    }
+                } else {
+                    for (uint32_t il = 0; il < n_layer_all && il < ms.layer_slots.size(); il++) { ms.learn_w[il] = ms.layer_slots[il]; }
+                }
             }
             // dynamic cache: LLAMA_MOE_STREAM_DYN_MB of extra slots split evenly over LLAMA_MOE_STREAM_DYN_LAYERS ("1,2,12"),
             //   lent to the prefill's compute buffer (the explicit LLAMA_MOE_STREAM_DYN="il:extra,..." wins)

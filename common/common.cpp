@@ -1391,6 +1391,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    // whole layers loaded and without a stop: after the context, once the expert cache buffers exist
+    if (params.moe_stream) {
+        common_moe_stream_full_layers(model);
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1690,6 +1695,43 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+void common_moe_stream_defaults(const std::string & model_path) {
+    if (const char * d = getenv("LLAMA_MOE_STREAM_DEFAULTS"); d != nullptr && atoi(d) == 0) {
+        return;
+    }
+    std::string applied;
+    auto set_default = [&](const char * name, const std::string & value) {
+        if (getenv(name) == nullptr) {
+            setenv(name, value.c_str(), 0);
+            applied += std::string(" ") + name + "=" + value;
+        }
+    };
+    // host ops waited by polling instead of a listener callback: the GPU resumes sooner after each stop (same graph, same
+    //   values). Costs a spinning CPU thread while a token runs
+    set_default("GGML_METAL_HOST_OPS_POLL", "1");
+    // learned next-layer prediction kept in q8_0 (half the memory of f16; predictions only decide what is prefetched)
+    set_default("LLAMA_MOE_PRED_ROUTER", "q8_0");
+    // standard slot curve and threshold that follows the disk, unless LLAMA_MOE_STREAM_LAYER_WEIGHTS / _PROB_TAU are given
+    set_default("LLAMA_MOE_STREAM_AUTO", "1");
+    std::string stem = model_path;
+    if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) {
+        stem.resize(stem.size() - 5);
+    }
+    // fase 2 (curve learned run after run, LLAMA_MOE_STREAM_LEARN_FILE=<file>): off by default, it does not beat the standard
+    //   curve yet (2026-11-19)
+    auto exists = [](const std::string & p) { FILE * f = fopen(p.c_str(), "rb"); if (f) { fclose(f); } return f != nullptr; };
+    if (!stem.empty() && exists(stem + ".n1.vpr")) {
+        set_default("LLAMA_MOE_PRED_ROUTER_FILE", stem + ".n1.vpr");
+    }
+    if (!stem.empty() && exists(stem + ".reuse.vpr")) {
+        set_default("LLAMA_MOE_PRED_REUSE_FILE", stem + ".reuse.vpr");
+        set_default("LLAMA_MOE_STREAM_EVICT_W", "0.803,0.350,0.871,1.0,2.0");
+    }
+    if (!applied.empty()) {
+        COM_INF("%s: MoE expert streaming defaults (LLAMA_MOE_STREAM_DEFAULTS=0 to skip):%s\n", __func__, applied.c_str());
+    }
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -1707,6 +1749,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    if (params.moe_stream) {
+        common_moe_stream_defaults(params.model.path);
+    }
     mparams.moe_stream            = params.moe_stream;
     mparams.moe_stream_slots      = params.moe_stream_slots;
     mparams.moe_stream_budget     = params.moe_stream_budget;
@@ -1733,6 +1778,46 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
+}
+
+void common_moe_stream_full_layers(const struct llama_model * model) {
+    if (model == nullptr) {
+        return;
+    }
+    if (const char * v = getenv("LLAMA_MOE_STREAM_FULL_STATIC"); v != nullptr && atoi(v) == 0) {
+        return;
+    }
+    const int32_t n = llama_moe_stream_n_layers(model);
+    if (n <= 0) {
+        return;
+    }
+    std::vector<llama_moe_stream_layer_stats> st(n);
+    const int32_t k = llama_moe_stream_get_layer_stats(model, st.data(), n);
+    uint32_t n_exp = 0;
+    char buf[64];
+    char key[128];
+    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) > 0) {
+        snprintf(key, sizeof(key), "%s.expert_count", buf);
+        char val[32];
+        if (llama_model_meta_val_str(model, key, val, sizeof(val)) > 0) { n_exp = (uint32_t) atoi(val); }
+    }
+    if (n_exp == 0) {
+        return;
+    }
+    std::vector<int32_t> ids(n_exp);
+    for (uint32_t e = 0; e < n_exp; e++) { ids[e] = (int32_t) e; }
+    int32_t n_full = 0;
+    for (int32_t i = 0; i < k; i++) {
+        if (st[i].n_slots >= n_exp) {
+            llama_moe_stream_warm(model, st[i].il, ids.data(), nullptr, (int32_t) n_exp);
+            n_full++;
+        }
+    }
+    if (n_full > 0) {
+        const int64_t t0 = ggml_time_us();
+        const int32_t marked = llama_moe_stream_fix_full_layers(model, 30000);
+        COM_INF("%s: %d of %d whole layers loaded and without a stop (%.2f s)\n", __func__, marked, n_full, (ggml_time_us() - t0)/1e6);
+    }
 }
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {

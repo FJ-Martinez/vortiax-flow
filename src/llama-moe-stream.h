@@ -464,7 +464,7 @@ struct llama_moe_stream {
     struct pred_cpu_file { void * map = nullptr; size_t size = 0; std::vector<const uint16_t *> rows; };
     pred_cpu_file pc_f2, pc_f3;
     int32_t pc_n_in = 0, pc_n_out = 0;
-    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; int64_t tok; };
+    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; int64_t tok; int64_t t_enq = 0; };
     std::deque<pred_cpu_job> pc_q;
     // LLAMA_MOE_PRED_REUSE_CPU_FILE (VPR1, one row per expert: router input weights + one bias column; needs LLAMA_MOE_PRED_CPU):
     //   per layer, the share of the next tokens in which each expert is used at that same layer, guessed from this token's
@@ -480,6 +480,16 @@ struct llama_moe_stream {
     bool    pc_stop = false;
     int64_t pc_done = 0, pc_late = 0;
     int64_t pc_us = 0;
+    // LLAMA_MOE_STREAM_CPU_STATS (2026-11-18): queue wait, layers of margin when applied, late by pass, peak queue
+    int64_t pc_wait_us = 0, pc_jobs = 0, pc_late_d[4] = {0, 0, 0, 0}, pc_done_d[4] = {0, 0, 0, 0};
+    int64_t pc_margin[5] = {0, 0, 0, 0, 0};   // 0, 1, 2, 3, 4+ layers before its layer is decided
+    size_t  pc_qmax = 0;
+    bool    pc_stats = false;
+    // LLAMA_MOE_STREAM_CPU_PRECHECK=1 (2026-11-18): a pass whose layer was already decided is dropped before computing it, not
+    //   after; LLAMA_MOE_STREAM_CPU_N3_MAXQ=N: no n-3 pass while more than N jobs wait (the start-up backlog)
+    bool    pc_precheck = false;
+    int32_t pc_n3_maxq = -1;
+    int64_t pc_skipped = 0, pc_n3_shed = 0;
     void    pred_cpu_load();
     void    pred_cpu_main();
     int64_t stats_batch_max = 1; // LLAMA_MOE_STREAM_STATS_BATCH_MAX=N: the per-layer counters also count ubatches of up to N tokens
@@ -610,6 +620,31 @@ struct llama_moe_stream {
     //   LLAMA_MOE_STREAM_PROB=0 restores the top-n_prefetch policy.
     bool  prob_policy = true;
     float prob_tau    = 0.20f;
+    // LLAMA_MOE_STREAM_AUTO without LLAMA_MOE_STREAM_PROB_TAU: the threshold follows the disk every 32 decode tokens. Up a step
+    //   when the I/O threads are mostly busy or few prefetches get used, down a step when tokens wait on the disk while it
+    //   has room. Exact: the threshold only decides what is prefetched
+    bool    auto_tau      = false;
+    int32_t auto_tau_idx  = 3;
+    int64_t at_t0 = 0, at_io0 = 0, at_miss0 = 0, at_pf0 = 0, at_pfu0 = 0, at_stall0 = 0;
+    void    auto_tau_step_locked();
+    // LLAMA_MOE_STREAM_AUTO_SPEED (default 1 with AUTO): after the first 160 decode tokens the threshold follows the measured
+    //   speed instead of the disk (the heat changes what is best): every 64 tokens a window at the current step, then one at
+    //   a neighbour step; the neighbour stays if it was at least 2 % faster, else back and the other way next time. A window
+    //   with a prefill inside (over 2.5x the last one) is thrown away. Exact: only what is prefetched changes
+    bool    auto_speed = false;
+    int32_t sp_phase = 0, sp_dir = 1;
+    double  sp_base_ms = 0.0, sp_last_ms = 0.0;
+    int64_t sp_t0 = 0, sp_tok0 = 0;
+    void    auto_tau_speed_locked();
+    // LLAMA_MOE_STREAM_LEARN_FILE (fase 2 del autoajuste): per-layer slot weights learned from where the tokens wait. Every
+    //   256 decode tokens each layer's weight moves toward its share of the disk wait (more for the layers that wait above
+    //   the average, less for the others) and the weights are written to the file; the next load sizes the layers with
+    //   them. Exact: only the cache split changes
+    std::string         learn_path;
+    std::vector<double> learn_w;          // [il] weight, 0 = not streamed
+    std::vector<double> learn_w0;         // [il] weight at load: each run moves it by one bounded step
+    int64_t             learn_tok0 = 0;
+    void    learn_step_locked();
     static constexpr int32_t prob_candidates = 32;
     void push_prefetch_locked(const llama_moe_stream_work & w);
     void prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2 = false);

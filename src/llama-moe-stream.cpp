@@ -179,6 +179,9 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     this->n_io_threads = std::min<int32_t>(this->n_io_threads, MOE_STREAM_IO_THREADS_MAX);
 
     debug         = std::getenv("LLAMA_MOE_STREAM_DEBUG") != nullptr;
+    pc_stats      = std::getenv("LLAMA_MOE_STREAM_CPU_STATS") != nullptr;
+    if (const char * v = std::getenv("LLAMA_MOE_STREAM_CPU_PRECHECK")) { pc_precheck = std::atoi(v) != 0; }
+    if (const char * v = std::getenv("LLAMA_MOE_STREAM_CPU_N3_MAXQ")) { pc_n3_maxq = std::atoi(v); }
     use_direct_io = direct;
     if (const char * dy = std::getenv("LLAMA_MOE_STREAM_DYN")) {
         // "il:extra,il:extra": extra slots per layer, lent to the prefill's compute buffer (see dyn_extra)
@@ -321,6 +324,14 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
             p = end;
             if (*p == ',') { p++; }
         }
+    }
+    if (const char * au = std::getenv("LLAMA_MOE_STREAM_AUTO"); au != nullptr && std::atoi(au) != 0 &&
+            std::getenv("LLAMA_MOE_STREAM_PROB_TAU") == nullptr) {
+        static const float grid[] = { 0.03f, 0.05f, 0.07f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f };
+        auto_tau = true;
+        prob_tau = grid[auto_tau_idx];
+        const char * sp = std::getenv("LLAMA_MOE_STREAM_AUTO_SPEED");
+        auto_speed = sp == nullptr || std::atoi(sp) != 0;
     }
     if (const char * tau = std::getenv("LLAMA_MOE_STREAM_PROB_TAU")) {
         prob_tau = (float) std::atof(tau);
@@ -1241,11 +1252,15 @@ void llama_moe_stream::pred_cpu_main() {
         }
         pred_cpu_job j = std::move(pc_q.front());
         pc_q.pop_front();
+        pc_wait_us += ggml_time_us() - j.t_enq;
+        pc_jobs++;
         for (int d = 2; d <= 3; d++) {
             const int32_t t = j.il + d;
             const pred_cpu_file & f = d == 2 ? pc_f2 : pc_f3;
             if ((size_t) t >= layers.size() || (size_t) t >= f.rows.size() || f.rows[t] == nullptr || !layer(t)) { continue; }
             if (d == 2 ? !(ahead2_on(t) && t >= 3) : !ahead3_graph(t)) { continue; }
+            if (pc_precheck && layer(t)->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; pc_late_d[d]++; pc_skipped++; continue; }
+            if (d == 3 && pc_n3_maxq >= 0 && (int32_t) pc_q.size() > pc_n3_maxq) { pc_n3_shed++; continue; }
             lk.unlock();
             const int64_t t0 = ggml_time_us();
             const uint16_t * m = f.rows[t];
@@ -1261,7 +1276,9 @@ void llama_moe_stream::pred_cpu_main() {
             lk.lock();
             pc_us += dt;
             auto * nl = layer(t);
-            if (nl->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; continue; }   // its layer was already decided
+            if (nl->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; pc_late_d[d]++; continue; }   // its layer was already decided
+            pc_done_d[d]++;
+            { const int32_t n = (int32_t) layers.size(); const int32_t m = ((t - cur_il) % n + n) % n; pc_margin[std::min(m, 4)]++; }
             note_pred_locked(*nl, d == 2 ? PK_N2 : PK_N3, ids, k);
             pass3 = d == 3;
             prefetch_prob_locked(*nl, ids, pr, k, true);
@@ -1273,6 +1290,97 @@ void llama_moe_stream::pred_cpu_main() {
             pc_rq.push_back(std::move(j));
         }
     }
+}
+
+void llama_moe_stream::auto_tau_step_locked() {
+    static const float grid[] = { 0.03f, 0.05f, 0.07f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f };
+    const int32_t n_grid = (int32_t) (sizeof(grid)/sizeof(grid[0]));
+    const int64_t now = ggml_time_us();
+    if (at_t0 != 0 && now > at_t0) {
+        const double util  = (double) (stats.t_io_us - at_io0) / ((double) n_io_threads * (double) (now - at_t0));
+        const double npf   = (double) (stats.n_prefetch - at_pf0);
+        const double used  = npf > 0 ? std::min(1.0, (double) (stats.n_prefetch_used - at_pfu0) / npf) : 1.0;   // uses can be of older prefetches
+        const double stall = (double) (stats.t_stall_us - at_stall0) / 1000.0 / 32.0;   // ms per token
+        const double miss  = (double) (stats.n_miss - at_miss0) / 32.0;
+        const int32_t old  = auto_tau_idx;
+        if ((util > 0.70 || (npf > 32 && used < 0.30)) && auto_tau_idx < n_grid - 1) {
+            auto_tau_idx++;
+        } else if (stall > 0.30 && util < 0.45 && used >= 0.50 && auto_tau_idx > 0) {   // only while most prefetches pay off
+            auto_tau_idx--;
+        }
+        if (auto_tau_idx != old) {
+            prob_tau = grid[auto_tau_idx];
+            LLAMA_LOG_INFO("%s: tok %lld: disk %.0f%% busy, prefetch %.0f%% used, wait %.2f ms/token, %.1f misses/token: tau %.2f -> %.2f\n",
+                    __func__, (long long) decode_tok, util*100, used*100, stall, miss, grid[old], grid[auto_tau_idx]);
+        }
+    }
+    at_t0 = now; at_io0 = stats.t_io_us; at_miss0 = stats.n_miss; at_pf0 = stats.n_prefetch;
+    at_pfu0 = stats.n_prefetch_used; at_stall0 = stats.t_stall_us;
+}
+
+void llama_moe_stream::learn_step_locked() {
+    // one bounded step per run from the weights at load, on this run's misses and late loads so far (decode only): a layer
+    //   with more than the average gets up to x1.2, one with fewer down to x0.85. Rewritten every 256 tokens so the step
+    //   reflects the whole run; the next load starts from it
+    const int32_t nl = (int32_t) layers.size();
+    if (learn_w.size() != (size_t) nl) { return; }
+    if (learn_w0.size() != (size_t) nl) { learn_w0 = learn_w; }
+    std::vector<double> d(nl, 0.0);
+    double tot = 0.0;
+    int32_t m = 0;
+    for (int32_t il = 0; il < nl; il++) {
+        if (!layers[il] || learn_w0[il] <= 0.0) { continue; }
+        d[il] = (double) (layers[il]->lst.miss + layers[il]->lst.late);
+        tot += d[il];
+        m++;
+    }
+    if (m == 0 || tot < 64.0) { return; }   // too few misses so far to tell the layers apart
+    std::string out;
+    for (int32_t il = 0; il < nl; il++) {
+        if (learn_w0[il] > 0.0) {
+            const double share = d[il] / tot * m;   // 1 = an average layer
+            learn_w[il] = learn_w0[il] * std::clamp(std::exp(0.25 * (share - 1.0)), 0.85, 1.2);
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s%.2f", il ? "," : "", learn_w[il]);
+        out += buf;
+    }
+    if (FILE * f = fopen(learn_path.c_str(), "w")) {
+        fprintf(f, "%s\n", out.c_str());
+        fclose(f);
+    }
+}
+
+void llama_moe_stream::auto_tau_speed_locked() {
+    static const float grid[] = { 0.03f, 0.05f, 0.07f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f };
+    const int32_t n_grid = (int32_t) (sizeof(grid)/sizeof(grid[0]));
+    const int64_t now = ggml_time_us();
+    if (sp_t0 == 0 || decode_tok <= sp_tok0) { sp_t0 = now; sp_tok0 = decode_tok; return; }
+    const double ms = (double) (now - sp_t0) / 1000.0 / (double) (decode_tok - sp_tok0);
+    sp_t0 = now; sp_tok0 = decode_tok;
+    if (sp_last_ms > 0.0 && ms > 2.5 * sp_last_ms) {   // a prefill inside the window: start the comparison again
+        sp_phase = 0; prob_tau = grid[auto_tau_idx];
+        return;
+    }
+    sp_last_ms = ms;
+    if (sp_phase == 0) {
+        sp_base_ms = ms;
+        int32_t probe = auto_tau_idx + sp_dir;
+        if (probe < 0 || probe >= n_grid) { sp_dir = -sp_dir; probe = auto_tau_idx + sp_dir; }
+        prob_tau = grid[probe];
+        sp_phase = 1;
+        return;
+    }
+    const int32_t probe = auto_tau_idx + sp_dir;
+    if (ms < 0.98 * sp_base_ms) {
+        LLAMA_LOG_INFO("%s: tok %lld: tau %.2f %.2f ms/token, tau %.2f %.2f ms/token: tau %.2f\n", __func__, (long long) decode_tok,
+                grid[auto_tau_idx], sp_base_ms, grid[probe], ms, grid[probe]);
+        auto_tau_idx = probe;   // keep going the same way next time
+    } else {
+        sp_dir = -sp_dir;       // back, and the other way next time
+    }
+    prob_tau = grid[auto_tau_idx];
+    sp_phase = 0;
 }
 
 bool llama_moe_stream::idle_ready_locked() const {
@@ -1878,7 +1986,8 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading
         const float * x = (const float *) pred2->data;
         auto * l2 = mgr->layer(sl->il + 2); auto * l3 = mgr->layer(sl->il + 3);
-        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok });
+        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok, ggml_time_us() });
+        mgr->pc_qmax = std::max(mgr->pc_qmax, mgr->pc_q.size());
         if (!mgr->pc_thread.joinable()) { mgr->pc_thread = std::thread([mgr]{ mgr->pred_cpu_main(); }); }
         mgr->pc_cv.notify_one();
     } else if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy && a_ne1 == 1) {
@@ -2106,6 +2215,30 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     if (a->ne[1] == 1) {
         if ((int32_t) sl->il <= mgr->last_il) { // a new decode token starts at the first streamed layer
             mgr->decode_tok++;
+            if (!mgr->learn_path.empty() && mgr->decode_tok % 256 == 0) {
+                std::lock_guard<std::mutex> lk(mgr->mtx);
+                mgr->learn_step_locked();
+            }
+            if (mgr->auto_tau && mgr->auto_speed && mgr->decode_tok > 160) {
+                if (mgr->decode_tok % 64 == 0) {
+                    std::lock_guard<std::mutex> lk(mgr->mtx);
+                    mgr->auto_tau_speed_locked();   // then: follow the measured speed
+                }
+            } else if (mgr->auto_tau && mgr->decode_tok % 32 == 0) {
+                std::lock_guard<std::mutex> lk(mgr->mtx);
+                mgr->auto_tau_step_locked();        // start: follow the disk
+            }
+            if (mgr->pc_stats && mgr->pred_cpu && mgr->decode_tok % 32 == 0) {
+                std::lock_guard<std::mutex> lk(mgr->mtx);
+                const double jobs = (double) std::max<int64_t>(mgr->pc_jobs, 1), pas = (double) std::max<int64_t>(mgr->pc_done + mgr->pc_late, 1);
+                LLAMA_LOG_INFO("[cpustats] tok %lld: jobs %lld, wait %.0f us/job, %.0f us/pass, n-2 %lld ok %lld late, n-3 %lld ok %lld late, "
+                               "margin(layers) 0:%lld 1:%lld 2:%lld 3:%lld 4+:%lld, qmax %zu, reuse %lld done %lld stale %.0f us/pass, skipped %lld, n3 shed %lld\n",
+                    (long long) mgr->decode_tok, (long long) mgr->pc_jobs, mgr->pc_wait_us / jobs, mgr->pc_us / pas,
+                    (long long) mgr->pc_done_d[2], (long long) mgr->pc_late_d[2], (long long) mgr->pc_done_d[3], (long long) mgr->pc_late_d[3],
+                    (long long) mgr->pc_margin[0], (long long) mgr->pc_margin[1], (long long) mgr->pc_margin[2], (long long) mgr->pc_margin[3],
+                    (long long) mgr->pc_margin[4], mgr->pc_qmax, (long long) mgr->pc_reuse_done, (long long) mgr->pc_reuse_stale,
+                    mgr->pc_reuse_us / (double) std::max<int64_t>(mgr->pc_reuse_done, 1), (long long) mgr->pc_skipped, (long long) mgr->pc_n3_shed);
+            }
             // LLAMA_MOE_STREAM_IDLE_P_NOW (2026-11-12): the idle-queue threshold changed while running (the app closes the
             //   queue when the device is hot: there the GPU is the limit and the extra reads only add heat); read once per token
             if (const char * ipn = std::getenv("LLAMA_MOE_STREAM_IDLE_P_NOW")) {

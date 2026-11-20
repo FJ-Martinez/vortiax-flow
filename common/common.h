@@ -1034,6 +1034,15 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+
+// Vortiax: recommended settings for MoE expert streaming in the llama.cpp tools (server, cli, completion, bench), applied
+//   only where the variable is not already set; LLAMA_MOE_STREAM_DEFAULTS=0 skips them. Every one keeps the output exact.
+//   Predictors next to the model are picked up by name: <model without .gguf>.n1.vpr (learned next-layer prediction) and
+//   <model without .gguf>.reuse.vpr (future-use prediction for the eviction, with the eviction weights it was trained for).
+void common_moe_stream_defaults(const std::string & model_path);
+// Vortiax: load whole the layers whose expert cache holds all their experts (expert e in slot e) and take away their stop
+//   (llama_moe_stream_fix_full_layers), as the app does after loading. Skipped with LLAMA_MOE_STREAM_FULL_STATIC=0. Exact
+void common_moe_stream_full_layers(const struct llama_model * model);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false

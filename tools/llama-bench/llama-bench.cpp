@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <ctime>
 #include <iterator>
 #include <map>
@@ -332,6 +333,33 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
     return result;
 }
 
+// MoE expert streaming (Vortiax): the same for every test of a run, like the --moe-stream options of common/arg.cpp
+static struct {
+    bool     on         = false;
+    uint32_t slots      = 0;  // expert cache slots per streamed layer (0 = auto)
+    uint64_t budget     = 0;  // total cache byte budget, used when slots == 0 (0 = auto)
+    int32_t  io_threads = 0;  // expert load I/O threads (<= 0 = default)
+    bool     direct     = false;
+} g_moe_stream;
+
+// --real <file> (Vortiax): real text instead of random tokens. Prompt (and depth) tokens come from the file in order, and
+//   generation feeds back the model's most probable token. With MoE expert streaming the random tokens of pp/tg have no
+//   expert reuse between tokens, so they measure a worst case; this measures what a user sees
+static struct {
+    std::string               path;
+    std::string               text;
+    const llama_vocab *       vocab = nullptr;
+    std::vector<llama_token>  tokens;
+} g_real;
+
+static const std::vector<llama_token> & real_tokens(const llama_vocab * vocab) {
+    if (g_real.vocab != vocab) {
+        g_real.tokens = common_tokenize(vocab, g_real.text, true, false);
+        g_real.vocab  = vocab;
+    }
+    return g_real.tokens;
+}
+
 struct cmd_params {
     std::vector<std::string>         model;
     std::vector<std::string>         hf_repo;
@@ -440,6 +468,13 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --real <file>                               real text: prompt/depth tokens from the file, greedy generation\n");
+    printf("                                              (default: random tokens); e.g. --real text.txt -p 0 -n 128 -d 256\n");
+    printf("  --moe-stream                                stream MoE routed expert weights from disk on demand\n");
+    printf("  --moe-stream-cache <NG|Ns>                  expert cache: budget in GiB (e.g. 4) or slots per layer (e.g. 64s);\n");
+    printf("                                              implies --moe-stream (default: auto)\n");
+    printf("  --moe-stream-io-threads <n>                 I/O threads for expert loads; implies --moe-stream (default: auto)\n");
+    printf("  --moe-stream-direct                         O_DIRECT expert reads (bypass the page cache); implies --moe-stream\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
@@ -1059,6 +1094,64 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--real") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                g_real.path = argv[i];
+                std::ifstream f(g_real.path);
+                if (!f) {
+                    fprintf(stderr, "error: cannot read %s\n", g_real.path.c_str());
+                    invalid_param = true;
+                    break;
+                }
+                std::stringstream ss;
+                ss << f.rdbuf();
+                g_real.text = ss.str();
+                if (g_real.text.empty()) {
+                    invalid_param = true;
+                    break;
+                }
+            } else if (arg == "--moe-stream") {
+                g_moe_stream.on = true;
+            } else if (arg == "--moe-stream-cache") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                g_moe_stream.on = true;
+                std::string v = argv[i];
+                size_t pos = 0;
+                uint64_t n = 0;
+                try {
+                    n = std::stoull(v, &pos);
+                } catch (...) {
+                    invalid_param = true;
+                    break;
+                }
+                std::string suffix = v.substr(pos);
+                for (auto & c : suffix) {
+                    c = std::tolower(c);
+                }
+                if (suffix == "s" || suffix == "slot" || suffix == "slots") {
+                    g_moe_stream.slots = (uint32_t) n;
+                } else if (suffix.empty() || suffix == "g" || suffix == "gb" || suffix == "gib") {
+                    g_moe_stream.budget = n * 1024ull * 1024ull * 1024ull;
+                } else {
+                    invalid_param = true;
+                    break;
+                }
+            } else if (arg == "--moe-stream-io-threads") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                g_moe_stream.on = true;
+                g_moe_stream.io_threads = std::atoi(argv[i]);
+            } else if (arg == "--moe-stream-direct") {
+                g_moe_stream.on = true;
+                g_moe_stream.direct = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1256,6 +1349,14 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        if (g_moe_stream.on) {
+            common_moe_stream_defaults(model);
+        }
+        mparams.moe_stream            = g_moe_stream.on;
+        mparams.moe_stream_slots      = g_moe_stream.slots;
+        mparams.moe_stream_budget     = g_moe_stream.budget;
+        mparams.moe_stream_io_threads = g_moe_stream.io_threads;
+        mparams.moe_stream_direct     = g_moe_stream.direct;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -2097,6 +2198,10 @@ struct markdown_printer : public printer {
                     int len = strlen(buf);
                     snprintf(buf + len, sizeof(buf) - len, " @ d%d", t.n_depth);
                 }
+                if (!g_real.text.empty()) {
+                    int len = strlen(buf);
+                    snprintf(buf + len, sizeof(buf) - len, " real");
+                }
                 value = buf;
             } else if (field == "t/s") {
                 snprintf(buf, sizeof(buf), "%.2f ± %.2f", t.avg_ts(), t.stdev_ts());
@@ -2181,9 +2286,18 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
 
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
-        for (int i = 1; i < n_tokens; i++) {
-            tokens[i] = std::rand() % n_vocab;
+        if (!g_real.text.empty()) {
+            // continue the file from the current position (depth first, then the prompt), wrapping around
+            const auto &    rt  = real_tokens(vocab);
+            const llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
+            for (int i = 0; i < n_tokens; i++) {
+                tokens[i] = rt[(size_t) (pos + i) % rt.size()];
+            }
+        } else {
+            tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+            for (int i = 1; i < n_tokens; i++) {
+                tokens[i] = std::rand() % n_vocab;
+            }
         }
         common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -2210,6 +2324,23 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     common_batch batch(ctx);
     llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
 
+    const bool real = !g_real.text.empty();
+    auto greedy = [&]() {
+        const float * lg = llama_get_logits_ith(ctx, -1);
+        llama_token best = 0;
+        for (llama_token v = 1; v < n_vocab; v++) {
+            if (lg[v] > lg[best]) {
+                best = v;
+            }
+        }
+        return best;
+    };
+    if (real) {
+        // the next token of the file (a restored depth state has no logits to pick from), then the model's own tokens
+        const auto & rt = real_tokens(vocab);
+        token = rt[(size_t) pos % rt.size()];
+    }
+
     for (int i = 0; i < n_gen; i++) {
         batch.clear();
         batch.add(token, pos++, 0, true);
@@ -2219,7 +2350,7 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
             return false;
         }
         llama_synchronize(ctx);
-        token = std::rand() % n_vocab;
+        token = real ? greedy() : std::rand() % n_vocab;
     }
     return true;
 }
@@ -2383,6 +2514,12 @@ int llama_bench(int argc, char ** argv) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
             llama_model_free(lmodel);
             return 1;
+        }
+        // whole layers loaded and without a stop, once per model (the cache buffers exist with the first context)
+        static const llama_model * full_done = nullptr;
+        if (g_moe_stream.on && full_done != lmodel) {
+            common_moe_stream_full_layers(lmodel);
+            full_done = lmodel;
         }
 
         test t(inst, lmodel, ctx);

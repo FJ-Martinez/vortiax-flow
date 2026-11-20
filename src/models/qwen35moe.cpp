@@ -777,8 +777,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            rsg ? (n_tok_r > 1 ? ggml_cont(ctx0, ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0))
-                               : ggml_view_2d(ctx0, rsg, n_expert, 1, rsg->nb[1], 0)) : nullptr, model.layers[il].ffn_gate_up_exps,
+            rsg ? (n_tok_r != 1 ? ggml_cont(ctx0, ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0))
+                               : ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0)) : nullptr, model.layers[il].ffn_gate_up_exps,   // n_tok_r 0: a prefill ubatch without outputs (last layer)
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
