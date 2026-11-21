@@ -1717,8 +1717,12 @@ void common_moe_stream_defaults(const std::string & model_path) {
     if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) {
         stem.resize(stem.size() - 5);
     }
+    // the τ the threshold rule reached, kept next to the model for the next load (if the folder is writable)
+    if (!stem.empty()) {
+        set_default("LLAMA_MOE_STREAM_AUTO_STATE", stem + ".auto");
+    }
     // fase 2 (curve learned run after run, LLAMA_MOE_STREAM_LEARN_FILE=<file>): off by default, it does not beat the standard
-    //   curve yet (2026-11-19)
+    //   curve (simulator 2026-11-19; slot exchange by recent-eviction misses, 18 Pro Max 2026-11-20: 1-2 % behind by hand)
     auto exists = [](const std::string & p) { FILE * f = fopen(p.c_str(), "rb"); if (f) { fclose(f); } return f != nullptr; };
     if (!stem.empty() && exists(stem + ".n1.vpr")) {
         set_default("LLAMA_MOE_PRED_ROUTER_FILE", stem + ".n1.vpr");

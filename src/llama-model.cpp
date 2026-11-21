@@ -1856,7 +1856,8 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
     }
     // standard curve: a layer that is at least LLAMA_MOE_STREAM_FULL_FROM (0.75) of the way to whole is made whole (no misses,
     //   and its stop goes away with llama_moe_stream_fix_full_layers), taking the slots from the layers worth least per slot
-    if (strcmp(spec, "auto") == 0) {
+    //   (also on a learned curve: with another cache size its whole layers would otherwise come out a few slots short)
+    if (strcmp(spec, "auto") == 0 || getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS") == nullptr) {
         double from = 0.75;
         if (const char * ff = getenv("LLAMA_MOE_STREAM_FULL_FROM")) { from = atof(ff); }
         for (uint32_t il = 0; il < n_layer && from > 0.0 && from <= 1.0; il++) {

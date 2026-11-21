@@ -69,6 +69,7 @@ struct llama_moe_stream_layer {
         // diagnostics of the waits (see llama_moe_stream_layer_stats)
         int64_t late_queued = 0, late_age_us = 0, late_other_ahead = 0;
         int64_t miss_not_cand = 0, miss_low_p = 0, miss_pref_evicted = 0, miss_evicted_recent = 0;
+        int64_t ghost = 0;   // misses whose expert was among this layer's last LLAMA_MOE_STREAM_GHOST evictions (slots it would save)
         int64_t stall_late_us = 0, stale_ahead_sum = 0, stale_ahead_n = 0;
         int64_t late_busy_demand = 0, late_busy_sure = 0, late_busy_low = 0; // reads in flight at each late
         // reads (parts) of this layer's experts: from reservation to the start of the read, and the read itself
@@ -125,6 +126,8 @@ struct llama_moe_stream_layer {
     //   whether it was then a prefetch not yet used, and the last prediction made for this layer
     std::vector<int64_t> slot_issue_us;     // [n_slots]
     std::vector<int64_t> evict_step;        // [n_expert]
+    std::vector<int64_t> evict_seq;         // [n_expert] value of n_evict when it was last evicted
+    int64_t              n_evict = 0;       // evictions so far in this layer
     // log P that each expert is used in this layer in the NEXT token, written by the previous layer's stop
     //   (LLAMA_MOE_PRED_REUSE_FILE) for this token's demand-miss evictions; valid while reuse_tok is the manager's decode_tok
     std::vector<float>   reuse_lp;          // [n_expert]
@@ -625,6 +628,11 @@ struct llama_moe_stream {
     //   has room. Exact: the threshold only decides what is prefetched
     bool    auto_tau      = false;
     int32_t auto_tau_idx  = 3;
+    bool    at_down_pending = false;   // the last step went down: check the next window
+    double  at_down_stall   = 0.0;     // wait (ms/token) of the window that made it
+    int32_t at_floor        = 0;       // lowest grid step allowed in this run
+    std::string auto_state_path;   // LLAMA_MOE_STREAM_AUTO_STATE: the τ reached, for the next load
+    void    auto_state_save_locked();
     int64_t at_t0 = 0, at_io0 = 0, at_miss0 = 0, at_pf0 = 0, at_pfu0 = 0, at_stall0 = 0;
     void    auto_tau_step_locked();
     // LLAMA_MOE_STREAM_AUTO_SPEED (default 1 with AUTO): after the first 160 decode tokens the threshold follows the measured
@@ -643,6 +651,7 @@ struct llama_moe_stream {
     std::string         learn_path;
     std::vector<double> learn_w;          // [il] weight, 0 = not streamed
     std::vector<double> learn_w0;         // [il] weight at load: each run moves it by one bounded step
+    int64_t             learn_ghost_n = 16; // evictions a miss is counted back over (LLAMA_MOE_STREAM_GHOST)
     int64_t             learn_tok0 = 0;
     void    learn_step_locked();
     static constexpr int32_t prob_candidates = 32;

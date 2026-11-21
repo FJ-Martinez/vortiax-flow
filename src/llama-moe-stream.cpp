@@ -329,6 +329,28 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
             std::getenv("LLAMA_MOE_STREAM_PROB_TAU") == nullptr) {
         static const float grid[] = { 0.03f, 0.05f, 0.07f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f };
         auto_tau = true;
+        // LLAMA_MOE_STREAM_AUTO_STATE=<file> (2026-11-20): start at the τ the previous run ended at (else 0.10); without it a
+        //   short answer goes most of its way at the starting τ (the rule needs ~100 tokens to walk down to 0.03-0.05)
+        if (const char * st = std::getenv("LLAMA_MOE_STREAM_AUTO_STATE")) {
+            auto_state_path = st;
+            if (FILE * f = fopen(st, "r")) {
+                float t = 0.0f, fl = 0.0f;
+                const int nr = fscanf(f, "tau %f floor %f", &t, &fl);
+                auto nearest = [&](float v) {
+                    int32_t best = 0;
+                    for (int32_t i = 0; i < (int32_t) (sizeof(grid)/sizeof(grid[0])); i++) {
+                        if (std::fabs(grid[i] - v) < std::fabs(grid[best] - v)) { best = i; }
+                    }
+                    return best;
+                };
+                if (nr >= 1) { auto_tau_idx = nearest(t); }
+                if (nr >= 2) { at_floor = nearest(fl); auto_tau_idx = std::max(auto_tau_idx, at_floor); }   // a step down that did not pay
+                if (nr >= 1) {
+                    LLAMA_LOG_INFO("%s: auto tau starts at %.2f, not below %.2f (previous runs)\n", __func__, grid[auto_tau_idx], grid[at_floor]);
+                }
+                fclose(f);
+            }
+        }
         prob_tau = grid[auto_tau_idx];
         const char * sp = std::getenv("LLAMA_MOE_STREAM_AUTO_SPEED");
         auto_speed = sp == nullptr || std::atoi(sp) != 0;
@@ -646,6 +668,7 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_start_us  .resize(n_slots, 0);
         sl->slot_done_us   .resize(n_slots, 0);
         sl->evict_step     .assign(n_expert, INT64_MIN / 2);
+        sl->evict_seq      .assign(n_expert, INT64_MIN / 2);
         sl->evict_was_pref .resize(n_expert, 0);
     }
     GGML_ASSERT(sl->n_expert == n_expert);
@@ -972,6 +995,7 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
 void llama_moe_stream::reserve_slot_locked(llama_moe_stream_layer & sl, int32_t expert, int32_t slot) {
     if (sl.slot_expert[slot] >= 0) {
         sl.evict_step[sl.slot_expert[slot]]     = sl.step;
+        sl.evict_seq[sl.slot_expert[slot]]      = ++sl.n_evict;
         sl.evict_was_pref[sl.slot_expert[slot]] = sl.slot_prefetched[slot];
         if (debug) {
             LLAMA_LOG_DEBUG("%s: layer %d: evict expert %d from slot %d\n", __func__, sl.il, sl.slot_expert[slot], slot);
@@ -1303,13 +1327,24 @@ void llama_moe_stream::auto_tau_step_locked() {
         const double stall = (double) (stats.t_stall_us - at_stall0) / 1000.0 / 32.0;   // ms per token
         const double miss  = (double) (stats.n_miss - at_miss0) / 32.0;
         const int32_t old  = auto_tau_idx;
-        if ((util > 0.70 || (npf > 32 && used < 0.30)) && auto_tau_idx < n_grid - 1) {
+        if (at_down_pending) {
+            // a step down is kept only if it cut the wait (2026-11-20, 18 Pro Max: from 0.05 to 0.03 the misses stay, the
+            //   reads double and the wait grows); otherwise undo it and do not go below again in this run
+            at_down_pending = false;
+            if (stall > 0.85 * at_down_stall && auto_tau_idx < n_grid - 1) {
+                auto_tau_idx++;
+                at_floor = auto_tau_idx;
+            }
+        } else if ((util > 0.70 || (npf > 32 && used < 0.30)) && auto_tau_idx < n_grid - 1) {
             auto_tau_idx++;
-        } else if (stall > 0.30 && util < 0.45 && used >= 0.50 && auto_tau_idx > 0) {   // only while most prefetches pay off
+        } else if (stall > 0.30 && util < 0.45 && used >= 0.50 && auto_tau_idx > at_floor) {   // only while most prefetches pay off
             auto_tau_idx--;
+            at_down_pending = true;
+            at_down_stall   = stall;
         }
         if (auto_tau_idx != old) {
             prob_tau = grid[auto_tau_idx];
+            auto_state_save_locked();
             LLAMA_LOG_INFO("%s: tok %lld: disk %.0f%% busy, prefetch %.0f%% used, wait %.2f ms/token, %.1f misses/token: tau %.2f -> %.2f\n",
                     __func__, (long long) decode_tok, util*100, used*100, stall, miss, grid[old], grid[auto_tau_idx]);
         }
@@ -1319,34 +1354,60 @@ void llama_moe_stream::auto_tau_step_locked() {
 }
 
 void llama_moe_stream::learn_step_locked() {
-    // one bounded step per run from the weights at load, on this run's misses and late loads so far (decode only): a layer
-    //   with more than the average gets up to x1.2, one with fewer down to x0.85. Rewritten every 256 tokens so the step
-    //   reflects the whole run; the next load starts from it
+    // one bounded step per run from the slots at load (2026-11-20): each layer counts the misses whose expert was among its
+    //   last 16 evictions (what 16 more slots would have saved, with this run's policy and predictors); the 6 layers that
+    //   would save least give up to 16 slots each to the 6 that would save most. The next load starts from the result.
+    //   Whole layers neither give nor take. Rewritten every 256 tokens so the step reflects the whole run so far
+    //   (simulator, 35B, 4-5 runs from the standard curve: 2.57/2.16 -> 2.28/2.00 misses/token code/text; 18 by hand 2.47/2.11)
     const int32_t nl = (int32_t) layers.size();
     if (learn_w.size() != (size_t) nl) { return; }
     if (learn_w0.size() != (size_t) nl) { learn_w0 = learn_w; }
-    std::vector<double> d(nl, 0.0);
+    std::vector<int32_t> mov;
     double tot = 0.0;
-    int32_t m = 0;
     for (int32_t il = 0; il < nl; il++) {
-        if (!layers[il] || learn_w0[il] <= 0.0) { continue; }
-        d[il] = (double) (layers[il]->lst.miss + layers[il]->lst.late);
-        tot += d[il];
-        m++;
+        if (!layers[il] || learn_w0[il] <= 0.0 || layers[il]->n_slots >= layers[il]->n_expert) { continue; }
+        mov.push_back(il);
+        tot += (double) layers[il]->lst.ghost;
     }
-    if (m == 0 || tot < 64.0) { return; }   // too few misses so far to tell the layers apart
+    if (mov.size() < 12 || tot < 64.0) { return; }   // too few misses so far to tell the layers apart
+    std::stable_sort(mov.begin(), mov.end(), [&](int32_t a, int32_t b) { return layers[a]->lst.ghost < layers[b]->lst.ghost; });
+    learn_w = learn_w0;
+    const double step = 16.0, lo = 48.0;
+    double give = 0.0;
+    for (size_t i = 0; i < 6; i++) {
+        const int32_t il = mov[i];
+        const double d = std::max(0.0, std::min(step, learn_w[il] - lo));
+        learn_w[il] -= d; give += d;
+    }
+    for (bool any = true; give > 0.0 && any; ) {
+        any = false;
+        for (size_t i = 0; i < 6 && give > 0.0; i++) {
+            const int32_t il = mov[mov.size() - 1 - i];
+            const double d = std::min({ step, (double) layers[il]->n_expert - learn_w[il], give });
+            if (d > 0.0) { learn_w[il] += d; give -= d; any = true; }
+        }
+    }
     std::string out;
     for (int32_t il = 0; il < nl; il++) {
-        if (learn_w0[il] > 0.0) {
-            const double share = d[il] / tot * m;   // 1 = an average layer
-            learn_w[il] = learn_w0[il] * std::clamp(std::exp(0.25 * (share - 1.0)), 0.85, 1.2);
-        }
         char buf[32];
-        snprintf(buf, sizeof(buf), "%s%.2f", il ? "," : "", learn_w[il]);
+        snprintf(buf, sizeof(buf), "%s%.0f", il ? "," : "", learn_w[il]);
         out += buf;
     }
     if (FILE * f = fopen(learn_path.c_str(), "w")) {
         fprintf(f, "%s\n", out.c_str());
+        fclose(f);
+    }
+    int64_t miss = 0, late = 0;
+    for (int32_t il = 0; il < nl; il++) { if (layers[il]) { miss += layers[il]->lst.miss; late += layers[il]->lst.late; } }
+    LLAMA_LOG_INFO("%s: tok %lld: %.2f misses + %.2f late per token so far; next run's slots %s\n", __func__, (long long) decode_tok,
+            (double) miss / std::max<int64_t>(decode_tok, 1), (double) late / std::max<int64_t>(decode_tok, 1), out.c_str());
+}
+
+void llama_moe_stream::auto_state_save_locked() {
+    if (auto_state_path.empty()) { return; }
+    if (FILE * f = fopen(auto_state_path.c_str(), "w")) {
+        static const float grid[] = { 0.03f, 0.05f, 0.07f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f };
+        fprintf(f, "tau %.2f floor %.2f\n", prob_tau, grid[at_floor]);
         fclose(f);
     }
 }
@@ -1376,6 +1437,8 @@ void llama_moe_stream::auto_tau_speed_locked() {
         LLAMA_LOG_INFO("%s: tok %lld: tau %.2f %.2f ms/token, tau %.2f %.2f ms/token: tau %.2f\n", __func__, (long long) decode_tok,
                 grid[auto_tau_idx], sp_base_ms, grid[probe], ms, grid[probe]);
         auto_tau_idx = probe;   // keep going the same way next time
+        prob_tau = grid[auto_tau_idx];
+        auto_state_save_locked();
     } else {
         sp_dir = -sp_dir;       // back, and the other way next time
     }
@@ -2432,7 +2495,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                 mgr->q_demand.push_back({ sl, e, s, sl->slot_gen[s] });
                 (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_one());
                 waited = true;
-                if (cnt) { sl->lst.late++; }
+                if (cnt) { sl->lst.late++; if (sl->n_evict - sl->evict_seq[e] < mgr->learn_ghost_n) { sl->lst.ghost++; } }
             } else if (cnt) {
                 sl->lst.hit++;
             }
@@ -2466,6 +2529,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                 // the prediction for this layer was made at the previous layer's stop of this token (step - 1:
                 //   this layer's step was already advanced above)
                 const int64_t this_token = sl->step - 1;
+                if (sl->n_evict - sl->evict_seq[e] < mgr->learn_ghost_n) { sl->lst.ghost++; }
                 if (sl->purge_step[e] == this_token) { sl->lst.cls_regret[sl->purge_o[e]][sl->purge_c[e]]++; }
                 if (sl->evict_step[e] >= this_token && sl->evict_was_pref[e]) {
                     sl->lst.miss_pref_evicted++;
