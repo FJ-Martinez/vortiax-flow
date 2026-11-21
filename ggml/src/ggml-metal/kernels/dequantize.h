@@ -363,6 +363,32 @@ void dequantize_mxfp4(device const block_mxfp4 * xb, short il, thread type4x4 & 
     reg = (type4x4) reg_f;
 }
 
+// UE4M3 scale of an NVFP4 sub-block, as the CPU decodes it (ggml_ue4m3_to_fp32 without its 0.5: here the E2M1 values are
+//   the real ones, kvalues_mxfp4_f, not the doubled kvalues_mxfp4): sign bit ignored, 0 and 0x7F (NaN) give 0
+static inline float ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    const uint exp = (x >> 3) & 0xF;
+    const uint man = x & 0x7;
+    return exp == 0 ? float(man)*0.001953125f : as_type<float>(((exp + 120u) << 23) | (man << 20));
+}
+
+// NVFP4: il = 16-element sub-block (0..3); its 8 bytes hold elements 0-7 in the low nibbles and 8-15 in the high ones
+template <typename type4x4>
+void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    device const uint8_t * q = xb->qs + 8*il;
+    const float d = ue4m3_to_fp32(xb->d[il]);
+
+    float4x4 reg_f;
+    for (int k = 0; k < 8; ++k) {
+        reg_f[k/4][k%4]     = d * kvalues_mxfp4_f[q[k] & 0x0F];
+        reg_f[2 + k/4][k%4] = d * kvalues_mxfp4_f[q[k] >> 4];
+    }
+
+    reg = (type4x4) reg_f;
+}
+
 template <typename type4>
 void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 & reg) {
     device const uint8_t * q2 = (device const uint8_t *)xb->qs;
