@@ -2389,6 +2389,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 weights.emplace(name.substr(0, name.size() - 7), cur);
             }
         }
+        // MoE expert streaming: the expert weights are the cache tensors ("<name>.weight.stream_cache", slots in ne[2]);
+        //   their per-expert scale is still indexed by the expert id (build_lora_mm_id gathers it with the router ids)
+        std::unordered_map<const ggml_tensor *, int64_t> n_expert_of;
+        if (pimpl->moe_stream) {
+            for (auto & [_, ctx_ptr] : pimpl->moe_stream->ctxs) {
+                for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+                    const std::string name = ggml_get_name(cur);
+                    if (ends_with(name, ".weight.stream_cache")) {
+                        weights[name.substr(0, name.size() - 20)] = cur;
+                        n_expert_of[cur] = hparams.n_expert;
+                    }
+                }
+            }
+        }
         for (const auto & [name, s] : tensors_by_name) {
             if (!ends_with(name, ".scale")) {
                 continue;
@@ -2398,7 +2412,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 continue;
             }
             ggml_tensor * w = it->second;
-            const bool ok = w->ne[3] == 1 && ggml_nelements(s) == w->ne[2] && s->ne[0] == w->ne[2];
+            const auto    ne = n_expert_of.find(w);
+            const int64_t n2 = ne != n_expert_of.end() ? ne->second : w->ne[2];
+            const bool ok = w->ne[3] == 1 && ggml_nelements(s) == n2 && s->ne[0] == n2;
             if (ok) {
                 w_scales.emplace(w, s);
             } else {
@@ -3952,6 +3968,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 throw std::runtime_error(format("failed to find a buffer type for streamed tensor %s", name.c_str()));
             }
 
+            {
+                LLAMA_LOG_DEBUG("%s: streamed %s (%s) cached in %s\n", __func__, name.c_str(), ggml_type_name(w->tensor->type), ggml_backend_buft_name(buft));
+            }
             return pimpl->moe_stream->create_cache_tensor(tn.bid, buft, w->tensor, w->idx, w->offs);
         }
     }

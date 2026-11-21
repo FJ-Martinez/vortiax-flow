@@ -1,3 +1,4 @@
+#include "llama-moe-stream.h"
 #include "models.h"
 
 int llama_model_inkling2_loop::layer_phys(int il) const {
@@ -66,6 +67,13 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     // share the physical weights, each cache slot keeps its own KV and conv state
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
+    }
+    // MoE expert streaming: the repeated passes use the cache of their physical layer
+    if (llama_moe_stream * ms = moe_stream()) {
+        ms->alias.assign(hparams.n_layer(), -1);
+        for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
+            ms->alias[il] = layer_phys(il);
+        }
     }
 }
 

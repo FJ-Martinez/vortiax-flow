@@ -275,8 +275,14 @@ struct llama_moe_stream {
     }
 
     llama_moe_stream_layer * layer(int32_t il) const {
-        return il >= 0 && (size_t) il < layers.size() ? layers[il].get() : nullptr;
+        if (il < 0 || (size_t) il >= layers.size()) { return nullptr; }
+        if (!layers[il] && (size_t) il < alias.size() && alias[il] >= 0) { return layers[alias[il]].get(); }
+        return layers[il].get();
     }
+
+    // looped layers (inkling2_loop): a repeated pass il reads the experts of its physical layer alias[il], so all
+    //   passes share that layer's cache (-1 = own layer)
+    std::vector<int32_t> alias;
 
     // registers a streamed weight of layer il and returns its cache tensor
     ggml_tensor * create_cache_tensor(
