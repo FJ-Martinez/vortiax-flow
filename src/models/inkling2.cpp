@@ -1,3 +1,4 @@
+#include "llama-moe-stream.h"
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
@@ -394,6 +395,34 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
+    // MoE expert streaming (decode): the router of the next layer application, on this one's FFN input normalized with
+    //   that layer's norm, predicts its experts; the stop of this layer prefetches them (looped: the next application
+    //   in execution order, llama_moe_stream::app_order)
+    if (mstream && mstream->n_prefetch > 0 && n_tokens == 1 && !mstream->app_order.empty() &&
+            (size_t) il < mstream->app_index.size() && mstream->app_index[il] >= 0 &&
+            mstream->app_index[il] + 1 < (int32_t) mstream->app_order.size()) {
+        const int32_t t = mstream->app_order[mstream->app_index[il] + 1];
+        const auto & lt = model.layers[t];
+        if (mstream->layer(t) != nullptr && lt.ffn_gate_inp != nullptr) {
+            ggml_tensor * w = mstream->pred_router_for(t);
+            ggml_tensor * logits = build_lora_mm(w ? w : lt.ffn_gate_inp, build_norm(ffn_inp, lt.ffn_norm, nullptr, LLM_NORM_RMS, il));
+            if (lt.ffn_exp_probs_b != nullptr) {
+                logits = ggml_add(ctx0, ggml_sigmoid(ctx0, logits), lt.ffn_exp_probs_b);
+            }
+            cb(logits, "ffn_moe_pred_logits", il);
+            if (mstream->prob_policy && mstream->cpu_topk) {
+                mstream_pred = logits;   // softmax and top-k in the host op
+            } else if (mstream->prob_policy) {
+                const int64_t n_cand = std::min<int64_t>(llama_moe_stream::prob_candidates, logits->ne[0]);
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, n_cand);
+                ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+                mstream_pred_p = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, probs->ne[0], probs->ne[1]), mstream_pred), n_cand, n_tokens);
+            } else {
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+            }
+        }
+    }
+
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             nullptr,
@@ -408,6 +437,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             il,
             nullptr,
             layer.ffn_gate_up_exps);
+    mstream_pred = nullptr;
+    mstream_pred_p = nullptr;
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);

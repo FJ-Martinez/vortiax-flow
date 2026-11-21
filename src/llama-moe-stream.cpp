@@ -1932,10 +1932,10 @@ void llama_moe_stream::print_stats() const {
 // in the same order; the result matches a non-streamed run (bit-exact when both paths use the same
 // kernels, as on CUDA; a CPU build that repacks the non-streamed weights can differ in the last bits).
 // the plain staircase pass (no probabilities): rows of selection scores for layers il+1..il+3
-static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il, const ggml_tensor * pred) {
+static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il, const ggml_tensor * pred, int32_t app_pos = -1) {
     // the first streamed target among the rows (from lfm2moe layer 0 the row for the dense layer 1 is a placeholder)
     const llama_moe_stream_layer * first = nullptr;
-    for (int32_t r = 1; r <= 4 && first == nullptr; r++) { first = mgr->layer(il + r); }
+    for (int32_t r = 1; r <= 4 && first == nullptr; r++) { first = mgr->ahead(il, app_pos, r); }
     if (first == nullptr) { return; }
     const int32_t tgt0_ne = (int32_t) first->n_expert;
     // staircase without probabilities (lfm2moe): rows of selection scores for layers il+1 .. il+4
@@ -1947,7 +1947,7 @@ static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il
     const int64_t rows = pred->ne[0] / ne;
     int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
     for (int64_t r = 0; r < rows && r < 4; r++) {
-        auto * tgt = mgr->layer(il + 1 + (int32_t) r);
+        auto * tgt = mgr->ahead(il, app_pos, 1 + (int32_t) r);
         const int32_t k = (int32_t) std::min<int64_t>(r == 0 ? mgr->n_prefetch : mgr->ahead2_k, ne);
         if (tgt == nullptr || k <= 0) { continue; }
         const float * sc = (const float *) pred->data + r * ne;
@@ -1964,9 +1964,9 @@ static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il
 //   llama_moe_stream::defer_passes): same decisions in the same order, but the GPU does not wait for them
 static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_stream_layer * sl, bool decode1, int64_t a_ne1,
         const ggml_tensor * pred, const ggml_tensor * pred_p, const ggml_tensor * pred2, const ggml_tensor * pred2_p,
-        const ggml_tensor * xtok) {
+        const ggml_tensor * xtok, int32_t app_pos = -1) {
     if (pred != nullptr && pred->type == GGML_TYPE_F32 && !mgr->prob_policy) {
-        llama_moe_stream_staircase_locked(mgr, (int32_t) sl->il, pred);
+        llama_moe_stream_staircase_locked(mgr, (int32_t) sl->il, pred, app_pos);
     } else if (pred != nullptr && pred->type == GGML_TYPE_F32) {
         // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED): raw router logits of layer il+1 (and of il+2 in the second
         //   half); softmax and top-k here instead of on the GPU, then the same probabilistic passes as before
@@ -1988,7 +1988,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             for (int32_t j = 0; j < k; j++) { ids[j] = idx[j]; pr[j] = expf(l[idx[j]] - mx) / sum; }
         };
         GGML_ASSERT(ne <= 1024);
-        if (auto * next = mgr->layer(sl->il + 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
+        if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
             if (decode1) {
                 for (const auto & w : mgr->q_prefetch) {
                     if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
@@ -2001,7 +2001,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             mgr->prefetch_prob_locked(*next, ids, pr, k);
         }
         if (pred->ne[0] >= 2*ne && mgr->ahead2_k > 0) {
-            if (auto * next2 = mgr->layer(sl->il + 2)) {
+            if (auto * next2 = mgr->ahead((int32_t) sl->il, app_pos, 2)) {
                 const int32_t k2 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
                 topk(lg + ne, k2);
                 if (decode1) { mgr->note_pred_locked(*next2, llama_moe_stream::PK_N2, ids, k2); }
@@ -2010,7 +2010,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         }
         if (pred->ne[0] >= 3*ne && mgr->ahead2_k > 0 && sl->il + 3 < (int32_t) mgr->layers.size()) {
             // the three-ahead row (staircase) of the fused prediction
-            if (auto * next3 = mgr->layer(sl->il + 3)) {
+            if (auto * next3 = mgr->ahead((int32_t) sl->il, app_pos, 3)) {
                 const int32_t k3 = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
                 topk(lg + 2*ne, k3);
                 if (decode1) { mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, ids, k3); }
@@ -2022,7 +2022,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         }
     } else if (pred != nullptr && mgr->n_prefetch > 0) {
         GGML_ASSERT(pred->type == GGML_TYPE_I32 && ggml_is_contiguous(pred));
-        if (auto * next = mgr->layer(sl->il + 1)) {
+        if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1)) {
             if (decode1) {
                 for (const auto & w : mgr->q_prefetch) {
                     if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
@@ -2048,7 +2048,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     if (pred2 != nullptr && mgr->pred_cpu && pred2->type == GGML_TYPE_F32 && a_ne1 == 1 && ggml_nelements(pred2) == mgr->pc_n_in) {
         // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading
         const float * x = (const float *) pred2->data;
-        auto * l2 = mgr->layer(sl->il + 2); auto * l3 = mgr->layer(sl->il + 3);
+        auto * l2 = mgr->ahead((int32_t) sl->il, app_pos, 2); auto * l3 = mgr->ahead((int32_t) sl->il, app_pos, 3);
         mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok, ggml_time_us() });
         mgr->pc_qmax = std::max(mgr->pc_qmax, mgr->pc_q.size());
         if (!mgr->pc_thread.joinable()) { mgr->pc_thread = std::thread([mgr]{ mgr->pred_cpu_main(); }); }
@@ -2078,7 +2078,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             mgr->prefetch_prob_locked(*next2, ids2, pr2, k2, true);
         }
         if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
-            if (auto * next3 = mgr->layer(sl->il + 3)) {
+            if (auto * next3 = mgr->ahead((int32_t) sl->il, app_pos, 3)) {
                 topk2(lg2 + ne);
                 mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, ids2, k2);
                 mgr->pass3 = true;
@@ -2101,7 +2101,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             mgr->prefetch_prob_locked(*next2, (const int32_t *) pred2->data, (const float *) pred2_p->data, pred2->ne[0], true);
         }
         if (rows2 == 2 && sl->il + 3 < (int32_t) mgr->layers.size()) {
-            if (auto * next3 = mgr->layer(sl->il + 3)) {
+            if (auto * next3 = mgr->ahead((int32_t) sl->il, app_pos, 3)) {
                 mgr->note_pred_locked(*next3, llama_moe_stream::PK_N3, (const int32_t *) pred2->data + pred2->ne[0], (int32_t) pred2->ne[0]);
                 mgr->pass3 = true;
                 mgr->prefetch_prob_locked(*next3, (const int32_t *) pred2->data + pred2->ne[0],
@@ -2167,7 +2167,7 @@ void llama_moe_stream::pass_thread_main() {
         for (int k = 0; k < 5; k++) {
             if (d.has[k]) { d.t[k].data = d.buf[k].data(); t[k] = &d.t[k]; } else { t[k] = nullptr; }
         }
-        llama_moe_stream_passes_locked(this, d.sl, d.decode1, d.a_ne1, t[0], t[1], t[2], t[3], t[4]);
+        llama_moe_stream_passes_locked(this, d.sl, d.decode1, d.a_ne1, t[0], t[1], t[2], t[3], t[4], d.app_pos);
         pass_running = false;
         cv_pass.notify_all();
     }
@@ -2577,9 +2577,10 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
     //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
     //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
+    const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
     if (mgr->defer_passes && (!waited || tb) && decode1) {
         llama_moe_stream::deferred_passes d;
-        d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1];
+        d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1]; d.app_pos = app_pos;
         const ggml_tensor * src[5] = { pred, pred_p, pred2, pred2_p, xtok };
         for (int k = 0; k < 5; k++) {
             d.has[k] = src[k] != nullptr;
@@ -2596,7 +2597,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         }
         mgr->cv_pass.notify_all();
     } else {
-        llama_moe_stream_passes_locked(mgr, sl, decode1, a->ne[1], pred, pred_p, pred2, pred2_p, xtok);
+        llama_moe_stream_passes_locked(mgr, sl, decode1, a->ne[1], pred, pred_p, pred2, pred2_p, xtok, app_pos);
     }
 
     if (waited && !tb) {

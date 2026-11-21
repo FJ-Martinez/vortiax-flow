@@ -283,6 +283,27 @@ struct llama_moe_stream {
     // looped layers (inkling2_loop): a repeated pass il reads the experts of its physical layer alias[il], so all
     //   passes share that layer's cache (-1 = own layer)
     std::vector<int32_t> alias;
+    // looped layers: physical layer of each layer application in execution order (empty = il, il+1, ...), and the
+    //   position of the current one, advanced by each stop (consecutive stops of one layer, prefill waves, stay)
+    std::vector<int32_t> app_order;
+    std::vector<int32_t> app_index; // [il] = position of layer slot il in app_order
+    int32_t app_pos = -1;
+    int32_t advance_app(int32_t il) {
+        const int32_t n = (int32_t) app_order.size();
+        if (n == 0) { return -1; }
+        if (app_pos >= 0 && app_order[app_pos] == il) { return app_pos; }
+        for (int32_t i = 1; i <= n; i++) {
+            const int32_t j = (app_pos + i) % n;
+            if (app_order[j] == il) { app_pos = j; return j; }
+        }
+        return -1;
+    }
+    // the layer k applications after layer il (at position pos of app_order when looped)
+    llama_moe_stream_layer * ahead(int32_t il, int32_t pos, int32_t k) const {
+        if (app_order.empty() || pos < 0) { return layer(il + k); }
+        const int32_t j = pos + k;
+        return j < (int32_t) app_order.size() ? layer(app_order[j]) : nullptr;
+    }
 
     // registers a streamed weight of layer il and returns its cache tensor
     ggml_tensor * create_cache_tensor(
@@ -585,6 +606,7 @@ struct llama_moe_stream {
         llama_moe_stream_layer * sl = nullptr;
         bool decode1 = false;
         int64_t a_ne1 = 0;
+        int32_t app_pos = -1;
         bool has[5] = { false, false, false, false, false };
         ggml_tensor t[5];
         std::vector<uint8_t> buf[5];
