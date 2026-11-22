@@ -2735,7 +2735,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (pimpl->moe_stream && !ml.no_alloc) {
         const char * se = getenv("LLAMA_MOE_SHEXP_MERGE");
         if (se == nullptr || atoi(se) != 0) {
-            ggml_init_params ip = { ggml_tensor_overhead() * (5*layers.size() + 1), nullptr, true };   // gate+up, Q+K+V, qkv+z, router, alpha+beta
+            ggml_init_params ip = { ggml_tensor_overhead() * (7*layers.size() + 1), nullptr, true };   // gate+up, Q+K+V, qkv+z, router, alpha+beta, gate+Q, K+V
             ggml_context * sctx = ggml_init(ip);
             auto & gu = pimpl->moe_stream->shexp_gate_up;
             gu.assign(layers.size(), nullptr);
@@ -2770,9 +2770,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             int n_ab = 0;
             const char * rm = getenv("LLAMA_MOE_ROUTER_MERGE");
             const bool router_merge = rm == nullptr || atoi(rm) != 0;
-            int n_qkv = 0, n_qkvz = 0, n_rs = 0;
+            int n_qkv = 0, n_qkvz = 0, n_rs = 0, n_gq = 0, n_kv = 0;
+            auto & gq = pimpl->moe_stream->gate_q;
+            gq.assign(layers.size(), nullptr);
+            auto & kvm = pimpl->moe_stream->kv;
+            kvm.assign(layers.size(), nullptr);
             for (int il = 0; proj_merge && il < (int) layers.size(); ++il) {
                 auto & ly = layers[il];
+                // Inkling: the attention output gate and Q (the gate first in the GGUF, same input), K and V
+                if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && ly.wqkv_gate && ly.wq && !ly.wqkv_gate_s && !ly.wq_s && !ly.wq_b) {
+                    if (ggml_tensor * a = alias({ ly.wqkv_gate, ly.wq }, "attn_gate_q", il)) { gq[il] = a; n_gq++; }
+                }
+                if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && ly.wk && ly.wv && !ly.wk_s && !ly.wv_s && !ly.wk_b && !ly.wv_b) {
+                    if (ggml_tensor * a = alias({ ly.wk, ly.wv }, "attn_kv", il)) { kvm[il] = a; n_kv++; }
+                }
                 // full attention: Q (with its gate), K and V as the fused QKV that build_qkv already supports
                 if (ly.wqkv == nullptr && ly.wq && ly.wk && ly.wv && !ly.wq_b && !ly.wk_b && !ly.wv_b && !ly.wq_s && !ly.wk_s && !ly.wv_s) {
                     if (ggml_tensor * a = alias({ ly.wq, ly.wk, ly.wv }, "attn_qkv_merged", il)) { ly.wqkv = a; n_qkv++; }
@@ -2790,8 +2801,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (ggml_tensor * a = alias({ ly.wqkv, ly.wqkv_gate }, "attn_qkvz", il)) { qz[il] = a; n_qkvz++; }
                 }
             }
-            LLAMA_LOG_INFO("%s: projections as one matrix (same bytes): Q+K+V in %d attention layers, qkv+z in %d DeltaNet layers, router+shared gate in %d, alpha+beta in %d\n",
-                    __func__, n_qkv, n_qkvz, n_rs, n_ab);
+            LLAMA_LOG_INFO("%s: projections as one matrix (same bytes): Q+K+V in %d attention layers, qkv+z in %d DeltaNet layers, router+shared gate in %d, alpha+beta in %d, gate+Q in %d, K+V in %d\n",
+                    __func__, n_qkv, n_qkvz, n_rs, n_ab, n_gq, n_kv);
             for (int il = 0; il < (int) layers.size(); ++il) {
                 const ggml_tensor * g = layers[il].ffn_gate_shexp;
                 const ggml_tensor * u = layers[il].ffn_up_shexp;

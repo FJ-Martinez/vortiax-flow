@@ -395,7 +395,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+            // a SWA layer mixes one input: one copy for the three
+            inputs[j] = is_swa && j > 0 ? inputs[0] :
+                ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
         }
     }
 
@@ -421,10 +423,33 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+        // one token: the output gate and Q in one matmul over the same bytes (the streaming loader's alias of the two
+        //   matrices, back to back in the GGUF), K and V too when they share the input; each row as before, same result.
+        //   LLAMA_MOE_PROJ_MERGE=0: separate
+        ggml_tensor * gate_logits = nullptr;
+        ggml_tensor * Qcur = nullptr;
+        ggml_tensor * Kraw = nullptr;
+        ggml_tensor * Vraw = nullptr;
+        if (ggml_tensor * gq = n_tokens == 1 && mstream ? mstream->gate_q_for(il) : nullptr) {
+            ggml_tensor * both = build_lora_mm(gq, inputs[0]);
+            const int64_t n_g = layer.wqkv_gate->ne[1];
+            gate_logits = ggml_view_2d(ctx0, both, n_g, 1, both->nb[1], 0);
+            Qcur        = ggml_view_2d(ctx0, both, layer.wq->ne[1], 1, both->nb[1], n_g*ggml_element_size(both));
+        } else {
+            Qcur = build_lora_mm(layer.wq, inputs[0]);
+        }
+        if (ggml_tensor * kv = n_tokens == 1 && mstream && inputs[1] == inputs[2] ? mstream->kv_for(il) : nullptr) {
+            ggml_tensor * both = build_lora_mm(kv, inputs[1]);
+            const int64_t n_k = layer.wk->ne[1];
+            Kraw = ggml_view_2d(ctx0, both, n_k, 1, both->nb[1], 0);
+            Vraw = ggml_view_2d(ctx0, both, layer.wv->ne[1], 1, both->nb[1], n_k*ggml_element_size(both));
+        } else {
+            Kraw = build_lora_mm(layer.wk, inputs[1]);
+            Vraw = build_lora_mm(layer.wv, inputs[2]);
+        }
+        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
@@ -481,7 +506,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate_logits ? gate_logits : build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

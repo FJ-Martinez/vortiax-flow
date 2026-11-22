@@ -638,6 +638,15 @@ struct llama_moe_stream {
     ggml_tensor * router_shgate_for(int32_t il) const {
         return il >= 0 && (size_t) il < router_shgate.size() ? router_shgate[il] : nullptr;
     }
+    // attention output gate + Q (Inkling: back to back, the gate first, same input) and K + V, as one matrix over the same bytes
+    std::vector<ggml_tensor *> gate_q;
+    std::vector<ggml_tensor *> kv;
+    ggml_tensor * gate_q_for(int32_t il) const {
+        return il >= 0 && (size_t) il < gate_q.size() ? gate_q[il] : nullptr;
+    }
+    ggml_tensor * kv_for(int32_t il) const {
+        return il >= 0 && (size_t) il < kv.size() ? kv[il] : nullptr;
+    }
     ggml_tensor * qkvz_for(int32_t il) const {
         return il >= 0 && (size_t) il < qkvz.size() ? qkvz[il] : nullptr;
     }
