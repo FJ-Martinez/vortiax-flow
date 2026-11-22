@@ -2393,7 +2393,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         //   bf16 in decode (the mat-vec kernel sums as the f32 one), cast to f32 in the prefill (the matrix-matrix bf16
         //   kernel would round the activations), so the logits are those of the f32 router
         ggml_tensor * gi = gate_inp;
-        if (mstream && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE) && gate_inp != nullptr) {
+        if (mstream && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2 ||
+                        arch == LLM_ARCH_INKLING2_LOOP) && gate_inp != nullptr) {
             ggml_tensor * w16 = nullptr;
             if (gate_inp->type == GGML_TYPE_BF16 && mstream->router_bf16_exact) {
                 w16 = gate_inp;

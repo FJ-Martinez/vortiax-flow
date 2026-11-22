@@ -97,7 +97,18 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
 
     // output
-    output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids), as in qwen35moe: with expert
+    //   streaming only those rows are resident and the full head is never loaded
+    const auto * w_kept = ml->get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_padded}, TENSOR_SKIP);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_padded}, 0);
+    }
     prec_policy.set_acc(output, GGML_PREC_F32);
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
@@ -276,13 +287,23 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
 }
 
+// the loop controllers stored in bf16 by the repacker from weights that are exact in bf16 (the checkpoint has them in bf16):
+//   bf16 in decode (the mat-vec kernel sums as the f32 one), cast to f32 for several tokens (the matrix-matrix bf16 kernel
+//   would round the activations), so the result is that of the f32 weights
+ggml_tensor * llama_model_inkling2::graph::mm_exact16(ggml_tensor * w, ggml_tensor * cur) {
+    if (w->type == GGML_TYPE_BF16 && cur->ne[1] > 1) {
+        w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    }
+    return build_lora_mm(w, cur);
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
     ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    gate = mm_exact16(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain   = ggml_tanh(ctx0, mm_exact16(loop.ctrl_gain[ctrl],   gate));
+    ggml_tensor * forget = ggml_tanh(ctx0, mm_exact16(loop.ctrl_forget[ctrl], gate));
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
@@ -506,6 +527,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     res->t_embd = cur;
 
     // lm_head
+    // pruned head (output.kept, see qwen35moe): kept logits over -inf for the rest of the vocabulary, or compact logits
+    //   (also while sizing the memory without allocating: the head has the kept rows but vocab_head is not set yet)
+    const bool pruned = model.output->ne[1] < hparams.n_vocab_unpadded;
     cur = build_lora_mm(model.output, cur);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
@@ -514,14 +538,21 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (pruned) {
+        if (!vocab_compact && mstream && mstream->vocab_head == model.output) {
+            cur = build_pruned_head_full(cur);
+        }
+    } else {
+        // drop the padded vocabulary
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    vocab_compact = params.vocab_compact;
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;
