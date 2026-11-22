@@ -3420,9 +3420,16 @@ kernel void kernel_mul_mv_mxfp4_f32(
     kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// NVFP4 (64-element blocks: 4 UE4M3 scales, then 32 bytes of E2M1 pairs). each thread takes one 16-element sub-block
-//   per step: its 8 bytes (4-byte aligned: blocks are 36 bytes, the quants start at byte 4) hold elements 0-7 in the
-//   low nibbles and 8-15 in the high ones
+// NVFP4 (64-element blocks: 4 UE4M3 scales, then 32 bytes of E2M1 pairs; a 16-element sub-block is 8 bytes holding elements
+//   0-7 in the low nibbles and 8-15 in the high ones). each thread takes half a sub-block per step, one aligned word (blocks are
+//   36 bytes, the quants start at byte 4): its 4 bytes hold 4 elements in the low nibbles and the 4 elements 8 further on in the
+//   high ones. the E2M1 nibbles go to the bit positions of a half two at a time (magnitude to bits 9-11, sign to bit 15: the
+//   half is the value times 2^-14, subnormals included), and the UE4M3 scale shifted by 7 is a half worth the scale times 2^-8
+static inline float nvfp4_scale(uint8_t x) {
+    // as the CPU decode: sign bit ignored except that 0x7F (NaN) gives 0; 2^22 undoes the 2^-14 and the 2^-8
+    return x == 0x7F ? 0.0f : float(as_type<half>(ushort((x & 0x7F) << 7)))*4194304.0f;
+}
+
 template<int NR0, typename args_t>
 void kernel_mul_mv_nvfp4_f32_impl(
         args_t args,
@@ -3450,31 +3457,32 @@ void kernel_mul_mv_nvfp4_f32_impl(
     device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
     device const float       * y = (device const float       *) (src1 + offset1);
 
-    const int nsb  = args.ne00/QK_NVFP4_SUB;
-    const int ns01 = args.nb01/args.nb00; // blocks per row (larger than ne00/QK_NVFP4 for permuted src0)
+    const int nu   = args.ne00/8;           // half sub-blocks per row
+    const int ns01 = args.nb01/args.nb00;   // blocks per row (larger than ne00/QK_NVFP4 for permuted src0)
 
     float sumf[NR0]={0.f};
 
-    for (int sb = tiisg; sb < nsb; sb += 32) {
-        device const float4 * y4 = (device const float4 *) (y + sb*QK_NVFP4_SUB);
-        const float4 yl0 = y4[0];
-        const float4 yl1 = y4[1];
-        const float4 yl2 = y4[2];
-        const float4 yl3 = y4[3];
+    for (int u = tiisg; u < nu; u += 32) {
+        device const float * yb = y + (u/2)*QK_NVFP4_SUB + 4*(u & 1);
+        const float4 ylo = *((device const float4 *) yb);
+        const float4 yhi = *((device const float4 *) (yb + 8));
 
-        const int ib = sb/4;
-        const int is = sb%4;
+        const int ib = u/8;
+        const int iw = u%8;
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row*ns01 + ib];
-            device const uint32_t * pw = (device const uint32_t *)(xb.qs + 8*is);
-            const uint32_t w0 = pw[0];
-            const uint32_t w1 = pw[1];
+            const uint32_t w = ((device const uint32_t *) xb.qs)[iw];
 
-            float4 acc = (yl0*mxfp4_lo4(w0) + yl1*mxfp4_lo4(w1)) + (yl2*mxfp4_hi4(w0) + yl3*mxfp4_hi4(w1));
+            // lanes: (byte 0, byte 2) and (byte 1, byte 3), low and high nibbles
+            const float2 l02 = float2(as_type<half2>(((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12)));
+            const float2 l13 = float2(as_type<half2>(((w & 0x07000700u) << 1) | ((w & 0x08000800u) << 4)));
+            const float2 h02 = float2(as_type<half2>(((w & 0x00700070u) << 5) | ((w & 0x00800080u) << 8)));
+            const float2 h13 = float2(as_type<half2>(((w & 0x70007000u) >> 3) |  (w & 0x80008000u)));
 
-            // 16384 undoes the 2^-14 of the decode
-            sumf[row] += (ue4m3_to_fp32(xb.d[is])*16384.0f) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+            const float2 acc = (l02*ylo.xz + l13*ylo.yw) + (h02*yhi.xz + h13*yhi.yw);
+
+            sumf[row] += nvfp4_scale(xb.d[iw/2]) * (acc.x + acc.y);
         }
     }
 
