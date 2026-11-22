@@ -1348,6 +1348,20 @@ typedef struct {
 } ggml_metal_kargs_arange;
 
 typedef struct {
+    int32_t  n_kv;
+    int32_t  n_i;
+    int32_t  n_head;
+    uint64_t nb_t1;   // table: head, token
+    uint64_t nb_t2;
+    uint64_t nb_r1;   // rel: token
+    uint64_t nb_m1;   // mask: row, stream
+    uint64_t nb_m3;
+    uint64_t nb1;     // dst: row, head, stream
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_rel_bias_mask;
+
+typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 

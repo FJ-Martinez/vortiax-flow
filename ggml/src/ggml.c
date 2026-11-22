@@ -1116,9 +1116,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 
     "SLEEP",
+
+    "REL_BIAS_MASK",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1231,9 +1233,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 
     "sleep(x)",
+
+    "rel_bias_mask(t,r,m)",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6199,6 +6203,34 @@ struct ggml_tensor * ggml_sleep(
 
     result->op     = GGML_OP_SLEEP;
     result->src[0] = a;
+
+    return result;
+}
+
+// ggml_rel_bias_mask
+
+struct ggml_tensor * ggml_rel_bias_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * rel,
+        struct ggml_tensor  * mask,
+        enum ggml_type        type) {
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[3] == 1);
+    GGML_ASSERT(rel->type == GGML_TYPE_I32 && ggml_is_contiguous(rel) && rel->ne[2] == 1 && rel->ne[3] == 1);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    const int64_t n_kv     = rel->ne[0];
+    const int64_t n_tokens = rel->ne[1];
+    const int64_t n_stream = mask->ne[3];
+    GGML_ASSERT(table->ne[2] == n_tokens && mask->ne[0] == n_kv && mask->ne[2] == 1);
+    GGML_ASSERT(n_tokens % n_stream == 0 && mask->ne[1] == n_tokens/n_stream);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, table->ne[1], n_stream);
+
+    result->op     = GGML_OP_REL_BIAS_MASK;
+    result->src[0] = table;
+    result->src[1] = rel;
+    result->src[2] = mask;
 
     return result;
 }

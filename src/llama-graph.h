@@ -1174,6 +1174,13 @@ struct llm_graph_context {
 
     const llama_hadamard * hdmd;
 
+    // Inkling relative-position bias and mask built by one op (ggml_rel_bias_mask) from the bias table by distance;
+    //   VX_INKLING_REL_FUSED=0: the gather + permutes + casts of llama.cpp (same values)
+    static bool rel_bias_fused() {
+        static const bool on = [] { const char * v = getenv("VX_INKLING_REL_FUSED"); return v == nullptr || atoi(v) != 0; }();
+        return on;
+    }
+
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;

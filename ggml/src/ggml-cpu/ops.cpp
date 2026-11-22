@@ -2238,6 +2238,37 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_rel_bias_mask
+
+void ggml_compute_forward_rel_bias_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * table = dst->src[0];
+    const ggml_tensor * rel   = dst->src[1];
+    const ggml_tensor * mask  = dst->src[2];
+
+    const int64_t n_kv = dst->ne[0], n_i = dst->ne[1], n_head = dst->ne[2], n_stream = dst->ne[3];
+    const int64_t n_rows = n_i*n_head*n_stream;
+
+    for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+        const int64_t i = r % n_i;
+        const int64_t h = (r / n_i) % n_head;
+        const int64_t s = r / (n_i*n_head);
+        const int64_t t = s*n_i + i;
+        const int32_t * rp = (const int32_t *) ((const char *) rel->data + t*rel->nb[1]);
+        const float   * tp = (const float *) ((const char *) table->data + h*table->nb[1] + t*table->nb[2]);
+        const char    * mp = (const char *) mask->data + i*mask->nb[1] + s*mask->nb[3];
+        char          * dp = (char *) dst->data + i*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3];
+        for (int64_t kv = 0; kv < n_kv; kv++) {
+            const float m = mask->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mp)[kv]) : ((const float *) mp)[kv];
+            const float v = m + tp[rp[kv]];
+            if (dst->type == GGML_TYPE_F16) {
+                ((ggml_fp16_t *) dp)[kv] = GGML_CPU_FP32_TO_FP16(v);
+            } else {
+                ((float *) dp)[kv] = v;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

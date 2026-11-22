@@ -366,6 +366,39 @@ kernel void kernel_arange_f32(
     }
 }
 
+// per-head mask with the bias gathered by distance: dst[kv, i, h, s] = mask[kv, i, 0, s] + table[rel[kv, t], h, t]
+template <typename TM, typename TD>
+kernel void kernel_rel_bias_mask(
+    constant ggml_metal_kargs_rel_bias_mask & args,
+    device const char * table,
+    device const char * rel,
+    device const char * mask,
+    device       char * dst,
+    uint3 tgpig[[threadgroup_position_in_grid]],
+    uint3 tpitg[[thread_position_in_threadgroup]],
+    uint3   ntg[[threads_per_threadgroup]]) {
+    const int i = tgpig.x;
+    const int h = tgpig.y;
+    const int s = tgpig.z;
+    const int t = s*args.n_i + i;
+
+    device const int32_t * rp = (device const int32_t *) (rel + t*args.nb_r1);
+    device const float   * tp = (device const float *) (table + h*args.nb_t1 + t*args.nb_t2);
+    device const TM      * mp = (device const TM *) (mask + i*args.nb_m1 + s*args.nb_m3);
+    device       TD      * dp = (device TD *) (dst + i*args.nb1 + h*args.nb2 + s*args.nb3);
+
+    for (int kv = tpitg.x; kv < args.n_kv; kv += ntg.x) {
+        dp[kv] = (TD) ((float) mp[kv] + tp[rp[kv]]);
+    }
+}
+
+typedef decltype(kernel_rel_bias_mask<half, half>) kernel_rel_bias_mask_t;
+
+template [[host_name("kernel_rel_bias_mask_f16_f16")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  half>;
+template [[host_name("kernel_rel_bias_mask_f16_f32")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  float>;
+template [[host_name("kernel_rel_bias_mask_f32_f16")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, half>;
+template [[host_name("kernel_rel_bias_mask_f32_f32")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, float>;
+
 kernel void kernel_timestep_embedding_f32(
     constant  ggml_metal_kargs_timestep_embedding & args,
     device  const char * src0,

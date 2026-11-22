@@ -633,6 +633,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_arange(ctx, idx);
             } break;
+        case GGML_OP_REL_BIAS_MASK:
+            {
+                n_fuse = ggml_metal_op_rel_bias_mask(ctx, idx);
+            } break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             {
                 n_fuse = ggml_metal_op_timestep_embedding(ctx, idx);
@@ -6209,6 +6213,46 @@ int ggml_metal_op_arange(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 1);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_rel_bias_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * table = op->src[0];
+    const ggml_tensor * rel   = op->src[1];
+    const ggml_tensor * mask  = op->src[2];
+
+    ggml_metal_kargs_rel_bias_mask args = {
+        /*.n_kv   =*/ (int32_t) op->ne[0],
+        /*.n_i    =*/ (int32_t) op->ne[1],
+        /*.n_head =*/ (int32_t) op->ne[2],
+        /*.nb_t1  =*/ table->nb[1],
+        /*.nb_t2  =*/ table->nb[2],
+        /*.nb_r1  =*/ rel->nb[1],
+        /*.nb_m1  =*/ mask->nb[1],
+        /*.nb_m3  =*/ mask->nb[3],
+        /*.nb1    =*/ op->nb[1],
+        /*.nb2    =*/ op->nb[2],
+        /*.nb3    =*/ op->nb[3],
+    };
+
+    const int nth = std::min<int>(1024, std::max<int>(32, (int) op->ne[0]));
+
+    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_mask(lib, op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(table), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rel),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
 
     return 1;
 }

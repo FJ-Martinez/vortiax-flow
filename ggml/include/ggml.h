@@ -433,6 +433,8 @@ extern "C" {
 
         GGML_OP_SLEEP,
 
+        GGML_OP_REL_BIAS_MASK,
+
         GGML_OP_COUNT,
     };
 
@@ -2598,6 +2600,17 @@ extern "C" {
             ggml_custom_op_t      fun,
             int                   n_tasks,
             void                * userdata);
+
+    // per-head attention mask with a bias gathered by distance (Inkling relative positions), in one pass:
+    //   dst[kv, i, h, s] = mask[kv, i, 0, s] + table[rel[kv, t], h, t],  t = s*(T/n_stream) + i
+    //   table: F32 [n_ext, n_head, T], rel: I32 [n_kv, T], mask: F16/F32 [n_kv, T/n_stream, 1, n_stream]
+    //   result: `type` (F16 or F32) [n_kv, T/n_stream, n_head, n_stream]; the sum is in F32, then rounded to `type`
+    GGML_API struct ggml_tensor * ggml_rel_bias_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * rel,
+            struct ggml_tensor  * mask,
+            enum ggml_type        type);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(
