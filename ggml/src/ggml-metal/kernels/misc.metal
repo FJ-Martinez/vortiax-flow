@@ -509,6 +509,38 @@ kernel void kernel_rms_norm_cat_f32_4(
     }
 }
 
+// one token of the Inkling short convolution: the expressions of kernel_ssm_conv_f32_f32_4 (sum = 0 + dot(x, w)), the ADD
+//   (cur + sum) and the SCALE ((...)*scale), each result through an integer XOR with a runtime zero so fast math cannot fold
+//   them; and the new state (the last 3 inputs) written in the same pass. One thread per channel
+kernel void kernel_short_conv_step_f32(
+        constant ggml_metal_kargs_short_conv_step & args,
+        device const float * cur,
+        device const char  * past,
+        device const char  * w,
+        device       float * state,
+        device       float * dst,
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tpitg [[thread_position_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int c = tgpig*ntg + tpitg;
+    if (c >= args.C) {
+        return;
+    }
+    device const float * p = (device const float *) (past + c*args.nb_past);
+    const float xc = cur[c];
+    const float4 x = float4(p[0], p[1], p[2], xc);
+    const float4 wr = *((device const float4 *) (w + c*args.nb_w));
+    float sumf = 0.0f;
+    sumf += dot(x, wr);
+    sumf = as_type<float>(as_type<uint>(sumf) ^ args.zero);
+    float o = xc + sumf;
+    o = as_type<float>(as_type<uint>(o) ^ args.zero);
+    dst[c] = o*args.scale;
+    state[3*c + 0] = x[1];
+    state[3*c + 1] = x[2];
+    state[3*c + 2] = x[3];
+}
+
 // Inkling loop controller mix: (a - tanh(f)*a) + tanh(g)*m with the expressions of the separate kernels (precise::tanh as
 //   kernel_unary_impl, plain products and sums as kernel_bin); the products go through an integer XOR with a runtime zero
 //   so fast math cannot fuse them into the sums (an fma would round once instead of twice)

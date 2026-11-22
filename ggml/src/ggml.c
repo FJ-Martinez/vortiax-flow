@@ -1121,9 +1121,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CLIP_ROWS",
     "LOOP_MIX",
     "RMS_NORM_CAT",
+    "SHORT_CONV_STEP",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1241,9 +1242,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "clip_rows(x)",
     "loop_mix(a,m,g,f)",
     "rms_norm_cat(a,b)",
+    "short_conv_step(x,p,w)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6307,6 +6309,34 @@ struct ggml_tensor * ggml_rms_norm_cat(
     result->op     = GGML_OP_RMS_NORM_CAT;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+// ggml_short_conv_step
+
+struct ggml_tensor * ggml_short_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * state,
+        float                 scale) {
+    const int64_t C = cur->ne[0];
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && ggml_nelements(cur) == C);
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == C && ggml_is_contiguous(w));
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && past->ne[0] == 3 && past->ne[1] == C && past->nb[0] == sizeof(float));
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && ggml_nelements(state) == 3*C && ggml_is_contiguous(state));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_SHORT_CONV_STEP;
+    result->src[0] = cur;
+    result->src[1] = past;
+    result->src[2] = w;
+    result->src[3] = state;
 
     return result;
 }

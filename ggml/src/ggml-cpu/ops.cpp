@@ -2344,6 +2344,28 @@ void ggml_compute_forward_rms_norm_cat(const ggml_compute_params * params, ggml_
     }
 }
 
+// ggml_compute_forward_short_conv_step
+
+void ggml_compute_forward_short_conv_step(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * cur   = dst->src[0];
+    const ggml_tensor * past  = dst->src[1];
+    const ggml_tensor * w     = dst->src[2];
+    ggml_tensor       * state = dst->src[3];
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const int64_t C = cur->ne[0];
+    for (int64_t c = params->ith; c < C; c += params->nth) {
+        const float * p  = (const float *) ((const char *) past->data + c*past->nb[1]);
+        const float * wr = (const float *) ((const char *) w->data + c*w->nb[1]);
+        const float xc = ((const float *) cur->data)[c];
+        const float x[4] = { p[0], p[1], p[2], xc };
+        float s = 0.0f;
+        for (int k = 0; k < 4; k++) { s += x[k]*wr[k]; }
+        ((float *) dst->data)[c] = (xc + s)*scale;
+        float * st = (float *) state->data + 3*c;
+        st[0] = x[1]; st[1] = x[2]; st[2] = x[3];
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

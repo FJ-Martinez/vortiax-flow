@@ -2921,6 +2921,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask(gg
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_short_conv_step(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_SHORT_CONV_STEP);
+
+    const char * name = "kernel_short_conv_step_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_cat(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_RMS_NORM_CAT);
 

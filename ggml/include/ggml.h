@@ -437,6 +437,7 @@ extern "C" {
         GGML_OP_CLIP_ROWS,
         GGML_OP_LOOP_MIX,
         GGML_OP_RMS_NORM_CAT,
+        GGML_OP_SHORT_CONV_STEP,
 
         GGML_OP_COUNT,
     };
@@ -2638,6 +2639,18 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 eps);
+
+    // one token of a causal short convolution with a residual (Inkling), in one op: x = [past (n_conv - 1 values per channel),
+    //   cur], dst = (cur + dot(x, w)) * scale, and the last n_conv - 1 values of x are written to state (side effect on
+    //   src[3]); the expressions of CONCAT + SSM_CONV + ADD + SCALE. cur [C, 1] f32, past [n_conv - 1, C] f32 (rows may be
+    //   strided), w [n_conv, C] f32, state [(n_conv - 1)*C] f32 contiguous; n_conv = 4
+    GGML_API struct ggml_tensor * ggml_short_conv_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * state,
+            float                 scale);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(

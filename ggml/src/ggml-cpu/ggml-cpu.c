@@ -2080,6 +2080,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_rms_norm_cat(params, tensor);
             } break;
+        case GGML_OP_SHORT_CONV_STEP:
+            {
+                ggml_compute_forward_short_conv_step(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
@@ -2327,6 +2331,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CLIP_ROWS:
         case GGML_OP_LOOP_MIX:
         case GGML_OP_RMS_NORM_CAT:
+        case GGML_OP_SHORT_CONV_STEP:
             {
                 n_tasks = n_threads;
             } break;

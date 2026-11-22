@@ -258,6 +258,17 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    // one token, one sequence, static taps: concat + state store + ssm_conv + add + scale in one op (ggml_short_conv_step,
+    //   same expressions), which also writes the new state where build_conv_state_store would; VX_INKLING_CONV_FUSED=0: the ops
+    static const bool conv_fused = [] { const char * v = getenv("VX_INKLING_CONV_FUSED"); return v == nullptr || atoi(v) != 0; }();
+    if (conv_fused && !dynamic && n_seq_tokens == 1 && n_seqs == 1 && n_conv == 4 && cparams.n_rs_seq == 0 &&
+            ggml_is_contiguous(cur) && cur->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32) {
+        const size_t cell_offs = inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state);
+        ggml_tensor * cell = ggml_view_1d(ctx0, state, (n_conv - 1)*n_channels, cell_offs);
+        ggml_tensor * p2   = ggml_view_2d(ctx0, history, n_conv - 1, n_channels, history->nb[1], offset*history->nb[1]);
+        return ggml_short_conv_step(ctx0, ggml_reshape_2d(ctx0, cur, n_channels, 1), p2, weight, cell, 1.0f/sqrtf(n_conv + 1));
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 

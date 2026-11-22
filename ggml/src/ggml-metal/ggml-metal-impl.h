@@ -1390,6 +1390,14 @@ typedef struct {
 } ggml_metal_kargs_rms_norm_cat;
 
 typedef struct {
+    int32_t  C;
+    uint32_t zero;      // 0 at run time (see kernel_short_conv_step_f32)
+    float    scale;
+    uint64_t nb_past;   // bytes between channels of past
+    uint64_t nb_w;      // bytes between channels of w
+} ggml_metal_kargs_short_conv_step;
+
+typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 
