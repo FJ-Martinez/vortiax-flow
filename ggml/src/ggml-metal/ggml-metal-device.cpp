@@ -2909,6 +2909,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask(gg
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_cat(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_RMS_NORM_CAT);
+
+    const char * name = "kernel_rms_norm_cat_f32_4";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_loop_mix(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_LOOP_MIX);
+
+    const char * name = "kernel_loop_mix_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clip_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_CLIP_ROWS);
 

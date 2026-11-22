@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_REL_BIAS_MASK,
         GGML_OP_CLIP_ROWS,
+        GGML_OP_LOOP_MIX,
+        GGML_OP_RMS_NORM_CAT,
 
         GGML_OP_COUNT,
     };
@@ -2620,6 +2622,22 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * scale,
             float                 threshold);
+
+    // Inkling loop controller mix in one op: dst = (a - tanh(f)*a) + tanh(g)*m, the expression of the separate
+    //   TANH, MUL, SUB, MUL and ADD ops (all f32 with contiguous rows of the same shape)
+    GGML_API struct ggml_tensor * ggml_loop_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * m,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * f);
+
+    // concat(rms_norm(a), rms_norm(b)) along dim 0 in one op (Inkling loop controller input): same shapes, f32, contiguous rows
+    GGML_API struct ggml_tensor * ggml_rms_norm_cat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(

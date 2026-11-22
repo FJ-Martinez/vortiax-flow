@@ -1119,9 +1119,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "REL_BIAS_MASK",
     "CLIP_ROWS",
+    "LOOP_MIX",
+    "RMS_NORM_CAT",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1237,9 +1239,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "rel_bias_mask(t,r,m)",
     "clip_rows(x)",
+    "loop_mix(a,m,g,f)",
+    "rms_norm_cat(a,b)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6257,6 +6261,52 @@ struct ggml_tensor * ggml_clip_rows(
     result->op     = GGML_OP_CLIP_ROWS;
     result->src[0] = a;
     result->src[1] = scale;
+
+    return result;
+}
+
+// ggml_loop_mix
+
+struct ggml_tensor * ggml_loop_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * m,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * f) {
+    struct ggml_tensor * srcs[4] = { a, m, g, f };
+    for (int i = 0; i < 4; i++) {
+        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && ggml_are_same_shape(srcs[i], a));
+        GGML_ASSERT(srcs[i]->nb[0] == sizeof(float));
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    result->op     = GGML_OP_LOOP_MIX;
+    result->src[0] = a;
+    result->src[1] = m;
+    result->src[2] = g;
+    result->src[3] = f;
+
+    return result;
+}
+
+// ggml_rms_norm_cat
+
+struct ggml_tensor * ggml_rms_norm_cat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 eps) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && ggml_are_same_shape(a, b));
+    GGML_ASSERT(a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float));
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2*a->ne[0], a->ne[1], a->ne[2], a->ne[3]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_RMS_NORM_CAT;
+    result->src[0] = a;
+    result->src[1] = b;
 
     return result;
 }

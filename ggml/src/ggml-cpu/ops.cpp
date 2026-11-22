@@ -2294,6 +2294,56 @@ void ggml_compute_forward_clip_rows(const ggml_compute_params * params, ggml_ten
     }
 }
 
+// ggml_compute_forward_loop_mix
+
+void ggml_compute_forward_loop_mix(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * m = dst->src[1];
+    const ggml_tensor * g = dst->src[2];
+    const ggml_tensor * f = dst->src[3];
+    const int64_t n = a->ne[0];
+
+    for (int64_t r = params->ith; r < ggml_nrows(a); r += params->nth) {
+        const int64_t i1 = r % a->ne[1], i2 = (r / a->ne[1]) % a->ne[2], i3 = r / (a->ne[1]*a->ne[2]);
+        auto row = [&](const ggml_tensor * t) { return (const float *) ((const char *) t->data + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3]); };
+        const float * ar = row(a), * mr = row(m), * gr = row(g), * fr = row(f);
+        float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        for (int64_t i = 0; i < n; i++) {
+            const float tf = tanhf(fr[i]);
+            const float tg = tanhf(gr[i]);
+            const float p  = tf*ar[i];
+            const float q  = tg*mr[i];
+            y[i] = (ar[i] - p) + q;
+        }
+    }
+}
+
+// ggml_compute_forward_rms_norm_cat
+
+void ggml_compute_forward_rms_norm_cat(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    const int64_t n = a->ne[0];
+
+    for (int64_t r = params->ith; r < ggml_nrows(a); r += params->nth) {
+        const int64_t i1 = r % a->ne[1], i2 = (r / a->ne[1]) % a->ne[2], i3 = r / (a->ne[1]*a->ne[2]);
+        float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        for (int h = 0; h < 2; h++) {
+            const ggml_tensor * t = h ? b : a;
+            const float * x = (const float *) ((const char *) t->data + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3]);
+            ggml_float sum = 0.0;
+            for (int64_t i = 0; i < n; i++) {
+                sum += (ggml_float) (x[i]*x[i]);
+            }
+            const float scale = 1.0f/sqrtf((float) (sum/n) + eps);
+            for (int64_t i = 0; i < n; i++) {
+                y[h*n + i] = x[i]*scale;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

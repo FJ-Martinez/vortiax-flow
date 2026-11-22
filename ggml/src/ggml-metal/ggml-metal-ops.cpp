@@ -641,6 +641,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_clip_rows(ctx, idx);
             } break;
+        case GGML_OP_LOOP_MIX:
+            {
+                n_fuse = ggml_metal_op_loop_mix(ctx, idx);
+            } break;
+        case GGML_OP_RMS_NORM_CAT:
+            {
+                n_fuse = ggml_metal_op_rms_norm_cat(ctx, idx);
+            } break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             {
                 n_fuse = ggml_metal_op_timestep_embedding(ctx, idx);
@@ -6255,6 +6263,82 @@ int ggml_metal_op_rel_bias_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rel),   2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),  3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_rms_norm_cat(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_rms_norm_cat(lib, op);
+
+    const ggml_tensor * ts[3] = { op->src[0], op->src[1], op };
+    ggml_metal_kargs_rms_norm_cat args = {};
+    args.ne00   = (int32_t) op->src[0]->ne[0];
+    args.ne00_t = args.ne00/4;
+    args.eps    = ggml_get_op_params_f32(op, 0);
+    for (int i = 0; i < 3; i++) {
+        args.nb1[i] = ts[i]->nb[1];
+        args.nb2[i] = ts[i]->nb[2];
+        args.nb3[i] = ts[i]->nb[3];
+    }
+
+    // the threads of ggml_metal_op_norm for this row length (float4), so that each half is reduced as the RMS_NORM kernel does
+    int nth = 32;
+    while (nth < args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = std::min(nth, (args.ne00_t + 31)/32*32);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    for (int i = 0; i < 3; i++) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ts[i]), 1 + i);
+    }
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_loop_mix(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_loop_mix(lib, op);
+
+    ggml_metal_kargs_loop_mix args = {};
+    args.ne0  = (int32_t) op->ne[0];
+    args.ne1  = (int32_t) op->ne[1];
+    args.ne2  = (int32_t) op->ne[2];
+    args.zero = 0;
+    const ggml_tensor * ts[5] = { op->src[0], op->src[1], op->src[2], op->src[3], op };
+    for (int i = 0; i < 5; i++) {
+        args.nb1[i] = ts[i]->nb[1];
+        args.nb2[i] = ts[i]->nb[2];
+        args.nb3[i] = ts[i]->nb[3];
+    }
+
+    int nth = 32;
+    while (nth < args.ne0 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    for (int i = 0; i < 5; i++) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ts[i]), 1 + i);
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
 

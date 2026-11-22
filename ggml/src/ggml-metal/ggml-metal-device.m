@@ -2228,6 +2228,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_REL_BIAS_MASK:
             return true;
+        case GGML_OP_LOOP_MIX:
+            return true;
+        case GGML_OP_RMS_NORM_CAT:
+            return has_simdgroup_reduction && op->src[0]->ne[0] % 4 == 0 && op->src[0]->ne[0] <= 4096 &&
+                   op->src[0]->nb[1] % 16 == 0 && op->src[1]->nb[1] % 16 == 0;
         case GGML_OP_CLIP_ROWS:
             return has_simdgroup_reduction;
         case GGML_OP_ROLL:

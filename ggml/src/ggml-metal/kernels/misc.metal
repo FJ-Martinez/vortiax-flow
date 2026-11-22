@@ -455,6 +455,90 @@ kernel void kernel_clip_rows(
     }
 }
 
+// concat(rms_norm(a), rms_norm(b)): each half with the loops and reductions of kernel_rms_norm_fuse_impl<float4, 1> (the caller
+//   dispatches the same thread count as ggml_metal_op_norm), so both halves are bit for bit those of the RMS_NORM kernel
+kernel void kernel_rms_norm_cat_f32_4(
+        constant ggml_metal_kargs_rms_norm_cat & args,
+        device const char * srca,
+        device const char * srcb,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint64_t i1 = tgpig.x, i2 = tgpig.y, i3 = tgpig.z;
+    device float4 * y = (device float4 *) (dst + i1*args.nb1[2] + i2*args.nb2[2] + i3*args.nb3[2]);
+
+    for (short h = 0; h < 2; h++) {
+        if (h == 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);   // every thread has read shmem_f32 for the first half
+        }
+        if (sgitg == 0) {
+            shmem_f32[tiisg] = 0.0f;
+        }
+
+        device const float4 * x = (device const float4 *) ((h ? srcb : srca) + i1*args.nb1[h] + i2*args.nb2[h] + i3*args.nb3[h]);
+
+        float sumf = 0.0f;
+
+        // parallel sum
+        for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+            sumf += dot(x[i00], x[i00]);
+        }
+        sumf = simd_sum(sumf);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = sumf;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sumf = shmem_f32[tiisg];
+        sumf = simd_sum(sumf);
+
+        const float mean  = sumf/args.ne00;
+        const float scale = 1.0f/sqrt(mean + args.eps);
+
+        for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+            y[h*args.ne00_t + i00] = (x[i00]*scale);
+        }
+    }
+}
+
+// Inkling loop controller mix: (a - tanh(f)*a) + tanh(g)*m with the expressions of the separate kernels (precise::tanh as
+//   kernel_unary_impl, plain products and sums as kernel_bin); the products go through an integer XOR with a runtime zero
+//   so fast math cannot fuse them into the sums (an fma would round once instead of twice)
+kernel void kernel_loop_mix_f32(
+        constant ggml_metal_kargs_loop_mix & args,
+        device const char * srca,
+        device const char * srcm,
+        device const char * srcg,
+        device const char * srcf,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpitg [[thread_position_in_threadgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const uint64_t i1 = tgpig.x, i2 = tgpig.y, i3 = tgpig.z;
+    device const float * a = (device const float *) (srca + i1*args.nb1[0] + i2*args.nb2[0] + i3*args.nb3[0]);
+    device const float * m = (device const float *) (srcm + i1*args.nb1[1] + i2*args.nb2[1] + i3*args.nb3[1]);
+    device const float * g = (device const float *) (srcg + i1*args.nb1[2] + i2*args.nb2[2] + i3*args.nb3[2]);
+    device const float * f = (device const float *) (srcf + i1*args.nb1[3] + i2*args.nb2[3] + i3*args.nb3[3]);
+    device       float * y = (device       float *) (dst  + i1*args.nb1[4] + i2*args.nb2[4] + i3*args.nb3[4]);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float tf = as_type<float>(as_type<uint>(precise::tanh(f[i0])) ^ args.zero);
+        const float tg = as_type<float>(as_type<uint>(precise::tanh(g[i0])) ^ args.zero);
+        const float p  = as_type<float>(as_type<uint>(tf*a[i0]) ^ args.zero);
+        const float q  = as_type<float>(as_type<uint>(tg*m[i0]) ^ args.zero);
+        const float s  = as_type<float>(as_type<uint>(a[i0] - p) ^ args.zero);
+        y[i0] = s + q;
+    }
+}
+
 typedef decltype(kernel_clip_rows<float>) kernel_clip_rows_t;
 
 template [[host_name("kernel_clip_rows_f32")]]   kernel kernel_clip_rows_t kernel_clip_rows<float>;

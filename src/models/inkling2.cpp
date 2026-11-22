@@ -297,14 +297,29 @@ ggml_tensor * llama_model_inkling2::graph::mm_exact16(ggml_tensor * w, ggml_tens
     return build_lora_mm(w, cur);
 }
 
+// VX_INKLING_LOOP_MIX=0: the loop controllers with the separate ops (norms, concat, tanh, products, sums, message copy)
+static bool inkling_loop_fused() {
+    static const bool v = [] { const char * e = getenv("VX_INKLING_LOOP_MIX"); return e == nullptr || atoi(e) != 0; }();
+    return v;
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+    // the two norms and the concat in one op (ggml_rms_norm_cat, same reductions)
+    const bool fused = inkling_loop_fused();
+    ggml_tensor * gate = fused && cur->ne[0] % 4 == 0 ? ggml_rms_norm_cat(ctx0, cur, message, 1e-6f)
+        : ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
     gate = mm_exact16(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, mm_exact16(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, mm_exact16(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain   = mm_exact16(loop.ctrl_gain[ctrl],   gate);
+    ggml_tensor * forget = mm_exact16(loop.ctrl_forget[ctrl], gate);
 
+    // the tanh, products and sums in one op (ggml_loop_mix, same expressions)
+    if (fused) {
+        return ggml_loop_mix(ctx0, cur, message, gain, forget);
+    }
+    gain   = ggml_tanh(ctx0, gain);
+    forget = ggml_tanh(ctx0, forget);
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
@@ -344,8 +359,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
     // the message of controller ctrl, [n_embd, n_tokens]
+    // the fused controller ops read the strided view directly (no copy)
     auto message = [&](int ctrl) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        ggml_tensor * v = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
+        return inkling_loop_fused() ? v : ggml_cont(ctx0, v);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);

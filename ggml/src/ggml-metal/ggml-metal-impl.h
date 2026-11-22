@@ -1371,6 +1371,25 @@ typedef struct {
 } ggml_metal_kargs_clip_rows;
 
 typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    uint32_t zero;      // 0 at run time: the products go through an integer XOR so fast math cannot fuse them into the sums
+    uint64_t nb1[5];    // a, m, g, f, dst
+    uint64_t nb2[5];
+    uint64_t nb3[5];
+} ggml_metal_kargs_loop_mix;
+
+typedef struct {
+    int32_t  ne00;      // row length of a and b
+    int32_t  ne00_t;    // in float4
+    float    eps;
+    uint64_t nb1[3];    // a, b, dst
+    uint64_t nb2[3];
+    uint64_t nb3[3];
+} ggml_metal_kargs_rms_norm_cat;
+
+typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 
