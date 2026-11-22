@@ -1089,7 +1089,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
             {
-                if (ne00 < 32) {
+                // GGML_METAL_SMALL_MV=1: own kernel for one input column of an f32 activation and rows of at most 256 values
+                //   (8 lanes per row instead of 2 rows per simdgroup). Read on every choice, not once per process: the app
+                //   sets it only for the model that wants it, and other models must keep their kernels
+                const char * small_env = getenv("GGML_METAL_SMALL_MV");
+                const bool small_ok = small_env != nullptr && atoi(small_env) != 0 && ne11 == 1 && tsrc1 == GGML_TYPE_F32 &&
+                                      ne00 % 4 == 0 && ne00 <= 256 && op->src[0]->nb[0] == ggml_type_size(tsrc0) &&
+                                      op->src[1]->nb[0] == sizeof(float);
+                if (small_ok) {
+                    nsg = 4;
+                    nr0 = 16;
+                    nr1 = 1;
+                    suffix = "_small_short";
+                } else if (ne00 < 32) {
                     nsg = 1;
                     nr0 = 32;
                     nr1 = 1;

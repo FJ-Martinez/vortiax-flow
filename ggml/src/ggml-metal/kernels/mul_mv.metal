@@ -1049,6 +1049,49 @@ template [[host_name("kernel_mul_mv_f16_f16")]]   kernel mul_mv_t_t kernel_mul_m
 template [[host_name("kernel_mul_mv_bf16_f32")]]  kernel mul_mv_t_t kernel_mul_mv_t_t<bfloat, float>;
 template [[host_name("kernel_mul_mv_bf16_bf16")]] kernel mul_mv_t_t kernel_mul_mv_t_t<bfloat, bfloat>;
 template [[host_name("kernel_mul_mv_f32_bf16")]]  kernel mul_mv_t_t kernel_mul_mv_t_t<float,  bfloat>;
+
+// Short rows, one input column (GGML_METAL_SMALL_MV=1, see ggml_metal_library_get_pipeline_mul_mv): rows of at most 256
+//   values (ne00 % 4 == 0): 8 lanes per row, 4 rows per simdgroup, args.nr0 rows per threadgroup; each lane sums every 8th
+//   float4 of its row, then the 8 lanes reduce with shuffles. kernel_mul_mv_t_t_4 gives 32 lanes to 2 rows, so with 64 values
+//   only 4 of them work. Other summation order (results differ in the last bits); used only when asked for.
+template<typename T0, typename T04>
+kernel void kernel_mul_mv_small_short(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const int row = tgpig.x*args.nr0 + sgitg*4 + tiisg/8;
+    const short lane = tiisg%8;
+    float sum = 0.f;
+    if (row < args.ne01) {
+        device const T04    * x4 = (device const T04    *) (src0 + row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03);
+        device const float4 * y4 = (device const float4 *) (src1 + r1*args.nb11 + i12*args.nb12 + i13*args.nb13);
+        for (int i = lane; i < args.ne00/4; i += 8) {
+            sum += dot(float4(x4[i]), y4[i]);
+        }
+    }
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 4);
+    if (lane == 0 && row < args.ne01) {
+        device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+        dst_f32[row] = sum;
+    }
+}
+
+typedef decltype(kernel_mul_mv_small_short<float, float4>) mul_mv_small_t;
+template [[host_name("kernel_mul_mv_f32_f32_small_short")]]  kernel mul_mv_small_t kernel_mul_mv_small_short<float,  float4>;
+template [[host_name("kernel_mul_mv_f16_f32_small_short")]]  kernel mul_mv_small_t kernel_mul_mv_small_short<half,   half4>;
+template [[host_name("kernel_mul_mv_bf16_f32_small_short")]] kernel mul_mv_small_t kernel_mul_mv_small_short<bfloat, bfloat4>;
 #endif
 
 template<typename T0, typename T04, typename T1, typename T14, short NR0, typename args_t>
