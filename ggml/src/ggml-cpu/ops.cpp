@@ -2257,9 +2257,15 @@ void ggml_compute_forward_rel_bias_mask(const ggml_compute_params * params, ggml
         const float   * tp = (const float *) ((const char *) table->data + h*table->nb[1] + t*table->nb[2]);
         const char    * mp = (const char *) mask->data + i*mask->nb[1] + s*mask->nb[3];
         char          * dp = (char *) dst->data + i*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3];
+        const ggml_tensor * sinks = dst->src[3];
+        const float sk = sinks ? *(const float *) ((const char *) sinks->data + h*sinks->nb[1] + t*sinks->nb[2]) : 0.0f;
         for (int64_t kv = 0; kv < n_kv; kv++) {
             const float m = mask->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mp)[kv]) : ((const float *) mp)[kv];
-            const float v = m + tp[rp[kv]];
+            float tv = rp[kv] < table->ne[0] ? tp[rp[kv]] : 0.0f;
+            if (sinks) {
+                tv = tv - sk;
+            }
+            const float v = m + tv;
             if (dst->type == GGML_TYPE_F16) {
                 ((ggml_fp16_t *) dp)[kv] = GGML_CPU_FP32_TO_FP16(v);
             } else {
@@ -2392,6 +2398,30 @@ void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor *
                 v = tanhf(v*inv_lb)*lb;
             }
             d[i] = act*v;
+        }
+    }
+}
+
+// ggml_compute_forward_depth_mix
+
+void ggml_compute_forward_depth_mix(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * scores = dst->src[0];
+    const ggml_tensor * states = dst->src[1];
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const int64_t nb = scores->ne[0], n = states->ne[0], nq = scores->ne[1];
+    for (int64_t q = 0; q < nq; q++) {
+        const float * s = (const float *) scores->data + q*nb;
+        float p[32];
+        float mx = -INFINITY;
+        for (int64_t b = 0; b < nb; b++) { mx = MAX(mx, s[b]*scale); }
+        float sum = 0.0f;
+        for (int64_t b = 0; b < nb; b++) { p[b] = expf(s[b]*scale - mx); sum += p[b]; }
+        for (int64_t b = 0; b < nb; b++) { p[b] *= 1.0f/sum; }
+        float * d = (float *) dst->data + q*n;
+        for (int64_t e = params->ith; e < n; e += params->nth) {
+            float r = 0.0f;
+            for (int64_t b = 0; b < nb; b++) { r += ((const float *) states->data)[b*n + e]*p[b]; }
+            d[e] = r;
         }
     }
 }

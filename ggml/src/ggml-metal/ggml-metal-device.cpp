@@ -2947,6 +2947,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_DEPTH_MIX);
+
+    const char * name = "kernel_depth_mix_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_cat(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_RMS_NORM_CAT);
 

@@ -1943,7 +1943,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         const int64_t n_expert = w_s->ne[0];
         const int64_t n_tokens = cur->ne[2];
         ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        // one token: the repeat would only copy the scales
+        if (n_tokens > 1) {
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        }
         s = ggml_get_rows(ctx0, s, ids);
         res = ggml_mul(ctx0, res, s);
     }
@@ -4672,7 +4675,25 @@ ggml_tensor * llm_graph_context::build_attn(
         // kq_b is the bias table [n_ext, n_head, n_tokens]: mask + bias by distance, in F32, rounded once to F16 for flash
         //   attention (the same sums and rounding as the ops below)
         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
-        kq_mask = ggml_rel_bias_mask(ctx0, kq_b, rel_pos, kq_mask, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        // kq_b = table - sinks [1, n_head, n_tokens] (Inkling) with table = W padded by one zero row x r: the gather does the SUB
+        //   (same expression) and reads 0 past the rows of W x r, so neither the PAD nor the SUB are separate kernels;
+        //   VX_REL_BIAS_SINK=0: as written
+        static const bool sink_fused = [] { const char * v = getenv("VX_REL_BIAS_SINK"); return v == nullptr || atoi(v) != 0; }();
+        ggml_tensor * table = kq_b->op == GGML_OP_SUB ? kq_b->src[0] : nullptr;
+        ggml_tensor * sk    = kq_b->op == GGML_OP_SUB ? kq_b->src[1] : nullptr;
+        if (sink_fused && table && sk->type == GGML_TYPE_F32 && ggml_is_contiguous(sk) && ggml_is_contiguous(table) &&
+                sk->ne[0] == 1 && sk->ne[1] == table->ne[1] && sk->ne[2] == table->ne[2] && sk->ne[3] == 1 && table->ne[3] == 1) {
+            ggml_tensor * pad = table->op == GGML_OP_MUL_MAT ? table->src[0] : nullptr;
+            const int32_t * pp = pad ? (const int32_t *) pad->op_params : nullptr;
+            if (pad && pad->op == GGML_OP_PAD && pp[0] == 0 && pp[1] == 0 && pp[2] == 0 && pp[3] == 1 && pp[8] == 0 &&
+                    pad->ne[0] == pad->src[0]->ne[0] && pad->ne[2] == pad->src[0]->ne[2] && pad->ne[3] == pad->src[0]->ne[3]) {
+                table = ggml_mul_mat(ctx0, pad->src[0], table->src[1]);
+            }
+            kq_mask = ggml_rel_bias_mask_sink(ctx0, table, rel_pos, kq_mask, sk, type_mask);
+        } else {
+            kq_mask = ggml_rel_bias_mask(ctx0, kq_b, rel_pos, kq_mask, type_mask);
+        }
     } else {
         if (kq_mask->type != GGML_TYPE_F32) {
             kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);

@@ -1359,6 +1359,11 @@ typedef struct {
     uint64_t nb1;     // dst: row, head, stream
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  n_rows;  // table rows: past them the bias is 0 (the padding row)
+    int32_t  has_sink;
+    uint32_t zero;    // 0 at run time (see kernel_rel_bias_mask)
+    uint64_t nb_s1;   // sinks: head, token
+    uint64_t nb_s2;
 } ggml_metal_kargs_rel_bias_mask;
 
 typedef struct {
@@ -1412,6 +1417,12 @@ typedef struct {
     uint64_t nbs1, nbs2;
     uint64_t nb1,  nb2;
 } ggml_metal_kargs_situ;
+
+typedef struct {
+    int32_t  n;         // values per state
+    int32_t  nb;        // states (<= 32)
+    float    scale;
+} ggml_metal_kargs_depth_mix;
 
 typedef struct {
     int64_t val;

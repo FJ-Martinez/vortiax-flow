@@ -439,6 +439,7 @@ extern "C" {
         GGML_OP_RMS_NORM_CAT,
         GGML_OP_SHORT_CONV_STEP,
         GGML_OP_SITU,
+        GGML_OP_DEPTH_MIX,
 
         GGML_OP_COUNT,
     };
@@ -2617,6 +2618,16 @@ extern "C" {
             struct ggml_tensor  * mask,
             enum ggml_type        type);
 
+    // ggml_rel_bias_mask with the per-query sink of each head subtracted from the gathered bias (t - s, the SUB before the
+    //   gather) and a table without its padding row: indices past the table rows read 0. sinks f32 [1, n_head, n_tokens]
+    GGML_API struct ggml_tensor * ggml_rel_bias_mask_sink(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * rel,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * sinks,
+            enum ggml_type        type);
+
     // rows scaled down to an L2 norm of at most threshold (Inkling q/k/r clip), in one op:
     //   x = a*scale (scale optional, broadcast over ne2/ne3), dst = x*clamp(threshold/(sqrt(sum(x*x)) + 1e-6), 0, 1)
     GGML_API struct ggml_tensor * ggml_clip_rows(
@@ -2663,6 +2674,15 @@ extern "C" {
             struct ggml_tensor  * scale,
             float                 beta,
             float                 lb);
+
+    // attention over the depth (Inkling), after the scores: dst[:, q] = sum_b softmax(scores[:, q]*scale)[b] * states[:, b], with
+    //   the expressions of SOFT_MAX + CONT(transpose(states)) + MUL_MAT (the mat-vec of rows shorter than 32: a plain sum in
+    //   order). scores f32 [nb, nq] contiguous, states f32 [n, nb] contiguous, nb <= 32
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * scores,
+            struct ggml_tensor  * states,
+            float                 scale);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(

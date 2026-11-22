@@ -2565,6 +2565,8 @@ struct llama_model_inkling2 : public llama_model_base {
         // mix: the normalized concatenation of a block list [b_{n-1}, ..., b_0], by (last block, count); each block is
         //   normalized once (rms_norm is per row: the same values as normalizing the whole concatenation each time)
         std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> mix_banks;
+        // the zero attention sinks, one per head count (the same values in every layer)
+        std::map<int64_t, ggml_tensor *> zero_sinks;
         ggml_tensor * mix_bank(const std::vector<ggml_tensor *> & blocks, size_t n);
     };
 

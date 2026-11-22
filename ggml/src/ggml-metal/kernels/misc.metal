@@ -374,6 +374,7 @@ kernel void kernel_rel_bias_mask(
     device const char * rel,
     device const char * mask,
     device       char * dst,
+    device const char * sinks,
     uint3 tgpig[[threadgroup_position_in_grid]],
     uint3 tpitg[[thread_position_in_threadgroup]],
     uint3   ntg[[threads_per_threadgroup]]) {
@@ -387,8 +388,17 @@ kernel void kernel_rel_bias_mask(
     device const TM      * mp = (device const TM *) (mask + i*args.nb_m1 + s*args.nb_m3);
     device       TD      * dp = (device TD *) (dst + i*args.nb1 + h*args.nb2 + s*args.nb3);
 
+    // with sinks: t - s as the separate SUB, through an integer XOR with a runtime zero so fast math cannot fold it into the
+    //   sum with the mask
+    const float sk = args.has_sink ? *((device const float *) (sinks + h*args.nb_s1 + t*args.nb_s2)) : 0.0f;
+
     for (int kv = tpitg.x; kv < args.n_kv; kv += ntg.x) {
-        dp[kv] = (TD) ((float) mp[kv] + tp[rp[kv]]);
+        const int32_t r = rp[kv];
+        float tv = r < args.n_rows ? tp[r] : 0.0f;
+        if (args.has_sink) {
+            tv = as_type<float>(as_type<uint>(tv - sk) ^ args.zero);
+        }
+        dp[kv] = (TD) ((float) mp[kv] + tv);
     }
 }
 
@@ -585,6 +595,86 @@ kernel void kernel_situ_f32(
         }
         dr[i0] = act * v;
     }
+}
+
+// attention over the depth (Inkling), after the scores: the softmax with the expressions and the lane layout of
+//   kernel_soft_max / kernel_soft_max_4 with 32 threads (the encoder's choice for rows of at most 32 values, so simd_max and
+//   simd_sum reduce the same lanes), then each output value as kernel_mul_mv_t_t_short: a plain sum over the states in order,
+//   reading the states without the transposed copy. Every threadgroup recomputes the softmax of its query (32 values)
+kernel void kernel_depth_mix_f32(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const float * scores,
+        device const float * states,
+        device       float * dst,
+        threadgroup  float * shp [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpitg [[thread_position_in_threadgroup]],
+        uint   sgitg [[simdgroup_index_in_threadgroup]],
+        uint   tiisg [[thread_index_in_simdgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const int q = tgpig.y;
+    device const float * s = scores + q*args.nb;
+
+    if (sgitg == 0) {
+        if (args.nb % 4 == 0) {
+            device const float4 * s4 = (device const float4 *) s;
+            const int i = tiisg;
+            float4 lmax4 = -INFINITY;
+            if (i < args.nb/4) {
+                lmax4 = fmax(lmax4, s4[i]*args.scale + (float4)(0.0f));
+            }
+            const float lmax = MAX(MAX(lmax4[0], lmax4[1]), MAX(lmax4[2], lmax4[3]));
+            const float max_val = simd_max(lmax);
+            float4 lsum4 = 0.0f;
+            float4 e4 = 0.0f;
+            if (i < args.nb/4) {
+                e4 = exp((s4[i]*args.scale + (float4)(0.0f)) - max_val);
+                lsum4 += e4;
+            }
+            const float lsum = lsum4[0] + lsum4[1] + lsum4[2] + lsum4[3];
+            const float sum = simd_sum(lsum);
+            const float inv_sum = 1.0f/sum;
+            if (i < args.nb/4) {
+                e4 *= inv_sum;
+                shp[4*i + 0] = e4[0];
+                shp[4*i + 1] = e4[1];
+                shp[4*i + 2] = e4[2];
+                shp[4*i + 3] = e4[3];
+            }
+        } else {
+            const int i = tiisg;
+            float lmax = -INFINITY;
+            if (i < args.nb) {
+                lmax = MAX(lmax, s[i]*args.scale + 0.0f);
+            }
+            const float max_val = simd_max(lmax);
+            float lsum = 0.0f;
+            float e = 0.0f;
+            if (i < args.nb) {
+                e = exp((s[i]*args.scale + 0.0f) - max_val);
+                lsum += e;
+            }
+            const float sum = simd_sum(lsum);
+            const float inv_sum = 1.0f/sum;
+            if (i < args.nb) {
+                e *= inv_sum;
+                shp[i] = e;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int i0 = tgpig.x*ntg.x + tpitg.x;
+    if (i0 >= args.n) {
+        return;
+    }
+
+    float res = 0.0f;
+    for (int b = 0; b < args.nb; ++b) {
+        res += (float) states[b*args.n + i0] * (float) shp[b];
+    }
+    dst[q*args.n + i0] = res;
 }
 
 // Inkling loop controller mix: (a - tanh(f)*a) + tanh(g)*m with the expressions of the separate kernels (precise::tanh as

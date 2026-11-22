@@ -222,6 +222,14 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
             ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
         ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+
+        // one token: softmax + transposed copy + mix in one op (ggml_depth_mix, same expressions); VX_INKLING_DEPTH_MIX=0: the ops
+        static const bool depth_fused = [] { const char * v = getenv("VX_INKLING_DEPTH_MIX"); return v == nullptr || atoi(v) != 0; }();
+        if (depth_fused && n_tokens == 1 && states->ne[1] <= 32 && ggml_is_contiguous(states)) {
+            return ggml_reshape_3d(ctx0, ggml_depth_mix(ctx0, ggml_reshape_2d(ctx0, scores, scores->ne[0], scores->ne[1]),
+                    ggml_reshape_2d(ctx0, states, n_embd, states->ne[1]), 1.0f/sqrtf(n_embd)), n_embd, scores->ne[1], 1);
+        }
+
         scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
         return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
@@ -459,7 +467,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         cb(kq_b, "kq_b", il);
 
-        sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+        // VX_INKLING_ZERO_SINKS=0: one fill per layer
+        static const bool shared_sinks = [] { const char * v = getenv("VX_INKLING_ZERO_SINKS"); return v == nullptr || atoi(v) != 0; }();
+        if (!shared_sinks) {
+            sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+        } else if (auto it = zero_sinks.find(n_head); it != zero_sinks.end()) {
+            sinks = it->second;
+        } else {
+            sinks = zero_sinks[n_head] = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+        }
 
         cur = build_attn(inp,
                 nullptr, nullptr, nullptr,

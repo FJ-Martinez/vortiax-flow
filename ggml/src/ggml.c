@@ -1123,9 +1123,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_CAT",
     "SHORT_CONV_STEP",
     "SITU",
+    "DEPTH_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1246,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_cat(a,b)",
     "short_conv_step(x,p,w)",
     "situ(g,u)",
+    "depth_mix(s,x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6245,6 +6247,20 @@ struct ggml_tensor * ggml_rel_bias_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_rel_bias_mask_sink(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * rel,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * sinks,
+        enum ggml_type        type) {
+    struct ggml_tensor * result = ggml_rel_bias_mask(ctx, table, rel, mask, type);
+    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks));
+    GGML_ASSERT(sinks->ne[0] == 1 && sinks->ne[1] == table->ne[1] && sinks->ne[2] == table->ne[2]);
+    result->src[3] = sinks;
+    return result;
+}
+
 // ggml_clip_rows
 
 struct ggml_tensor * ggml_clip_rows(
@@ -6371,6 +6387,29 @@ struct ggml_tensor * ggml_situ(
     result->src[0] = gate;
     result->src[1] = up;
     result->src[2] = scale;
+
+    return result;
+}
+
+// ggml_depth_mix
+
+struct ggml_tensor * ggml_depth_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * scores,
+        struct ggml_tensor  * states,
+        float                 scale) {
+    const int64_t nb = scores->ne[0];
+    GGML_ASSERT(scores->type == GGML_TYPE_F32 && states->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(scores) && ggml_is_contiguous(states));
+    GGML_ASSERT(nb >= 1 && nb <= 32 && states->ne[1] == nb && ggml_nrows(states) == nb && ggml_nrows(scores) == scores->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, states->ne[0], scores->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_DEPTH_MIX;
+    result->src[0] = scores;
+    result->src[1] = states;
 
     return result;
 }
