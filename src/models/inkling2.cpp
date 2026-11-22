@@ -387,8 +387,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * state   = recr->mctx->get_r_l(il);
     // one token with the state in its own cell: the convolutions read their past straight from the cell (each thread reads
     //   its channel before writing it back, the separate kernels touch other channels), no gathered copy per layer.
-    //   VX_INKLING_RS_INPLACE=0: the copy
-    static const bool rs_inplace = [] { const char * v = getenv("VX_INKLING_RS_INPLACE"); return v == nullptr || atoi(v) != 0; }();
+    //   Off by default (VX_INKLING_RS_INPLACE=1 turns it on): same text, but no faster on the iPhone 18 (54.25 against 53.75
+    //   ms/token, same GPU time)
+    static const bool rs_inplace = [] { const char * v = getenv("VX_INKLING_RS_INPLACE"); return v != nullptr && atoi(v) != 0; }();
     llm_graph_get_rows_fn in_place = nullptr;
     if (rs_inplace && recr->main_in_place && ubatch.n_seq_tokens == 1 && cparams.n_rs_seq == 0) {
         const uint32_t head = recr->mctx->get_head();
