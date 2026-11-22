@@ -1362,6 +1362,15 @@ typedef struct {
 } ggml_metal_kargs_rel_bias_mask;
 
 typedef struct {
+    int32_t  ne00;      // row length (in float4 when c4)
+    int32_t  ne01;      // rows per scale matrix (the scale repeats over ne02/ne03)
+    int32_t  has_scale;
+    float    one;       // 1.0f and 1e-6f as the scale + bias of the unary kernel (same expression)
+    float    eps;
+    float    threshold;
+} ggml_metal_kargs_clip_rows;
+
+typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 

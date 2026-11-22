@@ -2269,6 +2269,31 @@ void ggml_compute_forward_rel_bias_mask(const ggml_compute_params * params, ggml
     }
 }
 
+// ggml_compute_forward_clip_rows
+
+void ggml_compute_forward_clip_rows(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * a     = dst->src[0];
+    const ggml_tensor * scale = dst->src[1];
+    const float threshold = ggml_get_op_params_f32(dst, 0);
+    const int64_t n = a->ne[0], n1 = a->ne[1];
+    const int64_t n_rows = ggml_nrows(a);
+
+    for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+        const float * x = (const float *) a->data + r*n;
+        const float * s = scale ? (const float *) scale->data + (r % n1)*n : nullptr;
+        float       * y = (float *) dst->data + r*n;
+        float sum = 0.0f;
+        for (int64_t i = 0; i < n; i++) {
+            const float v = s ? x[i]*s[i] : x[i];
+            sum += v*v;
+        }
+        const float f = std::min(1.0f, std::max(0.0f, threshold/(sqrtf(sum) + 1e-6f)));
+        for (int64_t i = 0; i < n; i++) {
+            y[i] = (s ? x[i]*s[i] : x[i])*f;
+        }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

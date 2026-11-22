@@ -164,6 +164,12 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
+    // one op (ggml_clip_rows) with the same operations; VX_INKLING_CLIP_FUSED=0: the separate ops
+    static const bool fused = [] { const char * v = getenv("VX_INKLING_CLIP_FUSED"); return v == nullptr || atoi(v) != 0; }();
+    if (fused && ggml_is_contiguous(cur)) {
+        return ggml_clip_rows(ctx0, cur, scale, threshold);
+    }
+
     if (scale) {
         cur = ggml_mul(ctx0, cur, scale);
     }

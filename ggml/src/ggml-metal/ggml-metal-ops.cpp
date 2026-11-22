@@ -637,6 +637,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_rel_bias_mask(ctx, idx);
             } break;
+        case GGML_OP_CLIP_ROWS:
+            {
+                n_fuse = ggml_metal_op_clip_rows(ctx, idx);
+            } break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             {
                 n_fuse = ggml_metal_op_timestep_embedding(ctx, idx);
@@ -6253,6 +6257,47 @@ int ggml_metal_op_rel_bias_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_clip_rows(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * a     = op->src[0];
+    const ggml_tensor * scale = op->src[1];
+
+    auto pipeline = ggml_metal_library_get_pipeline_clip_rows(lib, op);
+
+    ggml_metal_kargs_clip_rows args = {
+        /*.ne00      =*/ (int32_t) (pipeline.c4 ? a->ne[0]/4 : a->ne[0]),
+        /*.ne01      =*/ (int32_t) a->ne[1],
+        /*.has_scale =*/ scale != nullptr,
+        /*.one       =*/ 1.0f,
+        /*.eps       =*/ 1e-6f,
+        /*.threshold =*/ ggml_get_op_params_f32(op, 0),
+    };
+
+    // the threads of the sum_rows kernel for this row length, so that the sum of squares is reduced in the same order
+    int nth = 32;
+    while (nth < args.ne00 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = std::min(nth, (int) args.ne00);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a), 1);
+    ggml_metal_encoder_set_buffer  (enc, scale ? ggml_metal_get_buffer_id(scale) : ggml_metal_get_buffer_id(a), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ggml_nrows(a), 1, 1, nth, 1, 1);
 
     return 1;
 }

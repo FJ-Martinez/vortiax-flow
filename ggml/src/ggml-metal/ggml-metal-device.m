@@ -2228,6 +2228,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_REL_BIAS_MASK:
             return true;
+        case GGML_OP_CLIP_ROWS:
+            return has_simdgroup_reduction;
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:

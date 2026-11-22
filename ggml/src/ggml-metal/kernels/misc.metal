@@ -399,6 +399,67 @@ template [[host_name("kernel_rel_bias_mask_f16_f32")]] kernel kernel_rel_bias_ma
 template [[host_name("kernel_rel_bias_mask_f32_f16")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, half>;
 template [[host_name("kernel_rel_bias_mask_f32_f32")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, float>;
 
+// Inkling clip, one row per threadgroup: the separate kernels' operations (mul, sqr, sum_rows, sqrt, scale with
+//   bias, div, clamp, mul) in the same order, with the sum of squares reduced as kernel_sum_rows does it (same threads,
+//   simd_sum, threadgroup step, then sum() of the float4)
+template <typename T>
+kernel void kernel_clip_rows(
+        constant ggml_metal_kargs_clip_rows & args,
+        device const char * src0,
+        device const char * scale,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int row = tgpig.x;
+
+    threadgroup T * shmem_t = (threadgroup T *) shmem;
+
+    if (sgitg == 0) {
+        shmem_t[tiisg] = 0.0f;
+    }
+
+    device const T * x = (device const T *) src0 + (int64_t) row*args.ne00;
+    device const T * s = (device const T *) scale + (int64_t) (row % args.ne01)*args.ne00;
+    device       T * y = (device       T *) dst  + (int64_t) row*args.ne00;
+
+    T sumf = T(0.0f);
+
+    for (int i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+        const T v = args.has_scale ? x[i0]*s[i0] : x[i0];
+        sumf += v*v;
+    }
+
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_t[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_t[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float norm   = args.one * sqrt(sum(sumf)) + args.eps;
+    const float factor = clamp(args.threshold / norm, 0.0f, 1.0f);
+
+    for (int i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+        const T v = args.has_scale ? x[i0]*s[i0] : x[i0];
+        y[i0] = v*factor;
+    }
+}
+
+typedef decltype(kernel_clip_rows<float>) kernel_clip_rows_t;
+
+template [[host_name("kernel_clip_rows_f32")]]   kernel kernel_clip_rows_t kernel_clip_rows<float>;
+template [[host_name("kernel_clip_rows_f32_4")]] kernel kernel_clip_rows_t kernel_clip_rows<float4>;
+
 kernel void kernel_timestep_embedding_f32(
     constant  ggml_metal_kargs_timestep_embedding & args,
     device  const char * src0,

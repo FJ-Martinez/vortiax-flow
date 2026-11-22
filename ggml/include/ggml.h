@@ -434,6 +434,7 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_REL_BIAS_MASK,
+        GGML_OP_CLIP_ROWS,
 
         GGML_OP_COUNT,
     };
@@ -2611,6 +2612,14 @@ extern "C" {
             struct ggml_tensor  * rel,
             struct ggml_tensor  * mask,
             enum ggml_type        type);
+
+    // rows scaled down to an L2 norm of at most threshold (Inkling q/k/r clip), in one op:
+    //   x = a*scale (scale optional, broadcast over ne2/ne3), dst = x*clamp(threshold/(sqrt(sum(x*x)) + 1e-6), 0, 1)
+    GGML_API struct ggml_tensor * ggml_clip_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * scale,
+            float                 threshold);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(

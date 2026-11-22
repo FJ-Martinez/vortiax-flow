@@ -1118,9 +1118,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "REL_BIAS_MASK",
+    "CLIP_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "rel_bias_mask(t,r,m)",
+    "clip_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6231,6 +6233,30 @@ struct ggml_tensor * ggml_rel_bias_mask(
     result->src[0] = table;
     result->src[1] = rel;
     result->src[2] = mask;
+
+    return result;
+}
+
+// ggml_clip_rows
+
+struct ggml_tensor * ggml_clip_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * scale,
+        float                 threshold) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+        GGML_ASSERT(scale->ne[0] == a->ne[0] && scale->ne[1] == a->ne[1] && scale->ne[2] == 1 && scale->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    ggml_set_op_params_f32(result, 0, threshold);
+
+    result->op     = GGML_OP_CLIP_ROWS;
+    result->src[0] = a;
+    result->src[1] = scale;
 
     return result;
 }
