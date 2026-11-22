@@ -12,6 +12,8 @@
 
 #import <Metal/Metal.h>
 
+static void ggml_metal_gpu_time_hook(id<MTLCommandBuffer> cb);
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -678,6 +680,7 @@ static bool ggml_metal_preencode_take(ggml_metal_t ctx, struct ggml_cgraph * gf)
         }
         ctx->cmd_bufs[i].obj = ctx->pre_bufs[i];
         ctx->pre_bufs[i] = nil;
+        ggml_metal_gpu_time_hook(ctx->cmd_bufs[i].obj);
         [ctx->cmd_bufs[i].obj commit];
         ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
     }
@@ -698,7 +701,37 @@ void ggml_backend_metal_preencode_drop_all(void) {
     }
 }
 
+// GGML_METAL_GPU_TIME=N: every N graphs, the mean GPU time of their command buffers (GPUEndTime - GPUStartTime, summed)
+//   and the mean wall time between graph starts, to tell GPU work from encoding and waits
+static int ggml_metal_gpu_time_every(void) {
+    static int n = -1;
+    if (n < 0) { const char * v = getenv("GGML_METAL_GPU_TIME"); n = v ? atoi(v) : 0; }
+    return n;
+}
+static _Atomic(int64_t) g_gpu_time_ns = 0;
+static void ggml_metal_gpu_time_hook(id<MTLCommandBuffer> cb) {
+    if (ggml_metal_gpu_time_every() <= 0) { return; }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        const double dt = b.GPUEndTime - b.GPUStartTime;
+        if (dt > 0) { g_gpu_time_ns += (int64_t) (dt*1e9); }
+    }];
+}
+static void ggml_metal_gpu_time_graph(void) {
+    const int every = ggml_metal_gpu_time_every();
+    if (every <= 0) { return; }
+    static int n = 0;
+    static int64_t t0 = 0;
+    const int64_t now = ggml_time_us();
+    if (n == 0) { t0 = now; g_gpu_time_ns = 0; }
+    if (++n > every) {
+        GGML_LOG_INFO("%s: %d graphs: GPU %.3f ms/graph, wall %.3f ms/graph\n", __func__, every,
+                (double) g_gpu_time_ns/1e6/every, (double) (now - t0)/1e3/every);
+        n = 1; t0 = now; g_gpu_time_ns = 0;
+    }
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    ggml_metal_gpu_time_graph();
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
@@ -881,6 +914,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     break;
                 }
 
+                ggml_metal_gpu_time_hook(next_buffer);
                 [next_buffer commit];
             }
 
@@ -1010,6 +1044,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         ggml_metal_op_free(ctx_op);
 
         if (!ctx->enc_hold && (cb_idx < 2 || ctx->abort_callback == NULL)) {
+            ggml_metal_gpu_time_hook(cmd_buf);
             [cmd_buf commit];
         }
     });

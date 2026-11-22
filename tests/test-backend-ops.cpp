@@ -13879,6 +13879,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // MoE expert mat-vec at Inkling 2 Mini shapes (128 experts, 8 used, 1 token): gate_up 2304 -> 2304, down 1152 -> 2304
+    for (ggml_type type : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 128, 8, false, 2304, 1, 2304));
+        if (ggml_blck_size(type) <= 64) {   // down: 1152 inputs (the 256-blocks types cannot hold it)
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152));
+        }
+    }
     // MoE expert mat-vec at Qwen3.8 Flash Next shapes (512 experts, 10 used, 1 token): down 640 -> 2560, gate_up 2560 -> 1280
     for (ggml_type type : {GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));

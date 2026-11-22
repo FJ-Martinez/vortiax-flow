@@ -2559,6 +2559,11 @@ struct llama_model_inkling2 : public llama_model_base {
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
+
+        // mix: the normalized concatenation of a block list [b_{n-1}, ..., b_0], by (last block, count); each block is
+        //   normalized once (rms_norm is per row: the same values as normalizing the whole concatenation each time)
+        std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> mix_banks;
+        ggml_tensor * mix_bank(const std::vector<ggml_tensor *> & blocks, size_t n);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
