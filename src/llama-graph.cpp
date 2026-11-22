@@ -2791,6 +2791,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
+                    // one op (ggml_situ) with the same expressions, the per-expert scale of a merged gate_up included;
+                    //   VX_INKLING_SITU_FUSED=0: the separate ops
+                    static const bool situ_fused = [] { const char * v = getenv("VX_INKLING_SITU_FUSED"); return v == nullptr || atoi(v) != 0; }();
+                    if (situ_fused && cur->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+                            up->nb[0] == sizeof(float) && ggml_are_same_shape(cur, up) && cur->ne[3] == 1) {
+                        ggml_tensor * gate  = cur;
+                        ggml_tensor * scale = nullptr;
+                        // gate and up are views of one MUL by the per-expert scale [1, n_expert_used, n_tokens]: read before it
+                        const ggml_tensor * gu = cur->view_src;
+                        if (gu != nullptr && gu == up->view_src && gu->op == GGML_OP_MUL && gu->src[1]->ne[0] == 1 &&
+                                gu->src[1]->ne[1] == gu->ne[1] && gu->src[1]->ne[2] == gu->ne[2] && gu->src[0]->type == GGML_TYPE_F32 &&
+                                ggml_are_same_shape(gu->src[0], gu) && ggml_are_same_stride(gu->src[0], gu)) {
+                            ggml_tensor * raw = gu->src[0];
+                            scale = gu->src[1];
+                            gate = ggml_view_3d(ctx0, raw, cur->ne[0], cur->ne[1], cur->ne[2], cur->nb[1], cur->nb[2], cur->view_offs);
+                            up   = ggml_view_3d(ctx0, raw, up->ne[0],  up->ne[1],  up->ne[2],  up->nb[1],  up->nb[2],  up->view_offs);
+                        }
+                        cur = ggml_situ(ctx0, gate, up, scale, beta, lb);
+                        cb(cur, "ffn_moe_situ", il);
+                        break;
+                    }
+
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                     if (lb > 0.0f) {

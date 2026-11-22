@@ -438,6 +438,7 @@ extern "C" {
         GGML_OP_LOOP_MIX,
         GGML_OP_RMS_NORM_CAT,
         GGML_OP_SHORT_CONV_STEP,
+        GGML_OP_SITU,
 
         GGML_OP_COUNT,
     };
@@ -2651,6 +2652,17 @@ extern "C" {
             struct ggml_tensor  * w,
             struct ggml_tensor  * state,
             float                 scale);
+
+    // situ activation of the MoE experts (Inkling) in one op: g = gate*s, u = up*s (s: optional per-row scale, [1, ne1, ne2]),
+    //   dst = (beta*tanh(g/beta) * sigmoid(g)) * (lb*tanh(u/lb)) (no tanh on u if lb <= 0), with the expressions of the separate
+    //   MUL + SCALE + TANH + SCALE + SIGMOID + MUL + SCALE + TANH + SCALE + MUL. gate and up f32 [n, ne1, ne2], rows may be strided
+    GGML_API struct ggml_tensor * ggml_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            struct ggml_tensor  * scale,
+            float                 beta,
+            float                 lb);
 
     // Busy-wait operator for scheduling and backend testing.
     GGML_API struct ggml_tensor * ggml_sleep(

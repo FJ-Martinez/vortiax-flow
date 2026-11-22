@@ -1398,6 +1398,22 @@ typedef struct {
 } ggml_metal_kargs_short_conv_step;
 
 typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    uint32_t zero;      // 0 at run time (see kernel_situ_f32)
+    int32_t  has_scale;
+    float    inv_beta;
+    float    beta;
+    float    inv_lb;
+    float    lb;
+    float    bias;      // 0: the bias of the separate SCALE kernels
+    uint64_t nbg1, nbg2;
+    uint64_t nbu1, nbu2;
+    uint64_t nbs1, nbs2;
+    uint64_t nb1,  nb2;
+} ggml_metal_kargs_situ;
+
+typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 

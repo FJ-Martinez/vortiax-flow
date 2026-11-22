@@ -109,6 +109,7 @@ int ggml_metal_op_clip_rows         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_loop_mix          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rms_norm_cat      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_short_conv_step   (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_situ              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_timestep_embedding(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argmax            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argsort           (ggml_metal_op_t ctx, int idx);

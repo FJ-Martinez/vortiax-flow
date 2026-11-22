@@ -2366,6 +2366,36 @@ void ggml_compute_forward_short_conv_step(const ggml_compute_params * params, gg
     }
 }
 
+// ggml_compute_forward_situ
+
+void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * gate  = dst->src[0];
+    const ggml_tensor * up    = dst->src[1];
+    const ggml_tensor * scale = dst->src[2];
+    const float inv_beta = ggml_get_op_params_f32(dst, 0);
+    const float beta     = ggml_get_op_params_f32(dst, 1);
+    const float inv_lb   = ggml_get_op_params_f32(dst, 2);
+    const float lb       = ggml_get_op_params_f32(dst, 3);
+    const int64_t n = dst->ne[0], nr = dst->ne[1]*dst->ne[2];
+    for (int64_t r = params->ith; r < nr; r += params->nth) {
+        const int64_t i1 = r % dst->ne[1], i2 = r / dst->ne[1];
+        const float * g = (const float *) ((const char *) gate->data + i1*gate->nb[1] + i2*gate->nb[2]);
+        const float * u = (const float *) ((const char *) up->data   + i1*up->nb[1]   + i2*up->nb[2]);
+        const float   s = scale ? *(const float *) ((const char *) scale->data + i1*scale->nb[1] + i2*scale->nb[2]) : 1.0f;
+        float * d = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2]);
+        for (int64_t i = 0; i < n; i++) {
+            const float x = scale ? g[i]*s : g[i];
+            const float a = tanhf(x*inv_beta)*beta;
+            const float act = a*(1.0f/(1.0f + expf(-x)));
+            float v = scale ? u[i]*s : u[i];
+            if (lb > 0.0f) {
+                v = tanhf(v*inv_lb)*lb;
+            }
+            d[i] = act*v;
+        }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

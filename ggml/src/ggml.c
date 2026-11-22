@@ -1122,9 +1122,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LOOP_MIX",
     "RMS_NORM_CAT",
     "SHORT_CONV_STEP",
+    "SITU",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1243,9 +1244,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "loop_mix(a,m,g,f)",
     "rms_norm_cat(a,b)",
     "short_conv_step(x,p,w)",
+    "situ(g,u)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6337,6 +6339,38 @@ struct ggml_tensor * ggml_short_conv_step(
     result->src[1] = past;
     result->src[2] = w;
     result->src[3] = state;
+
+    return result;
+}
+
+// ggml_situ
+
+struct ggml_tensor * ggml_situ(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        struct ggml_tensor  * scale,
+        float                 beta,
+        float                 lb) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(gate, up) && gate->ne[3] == 1);
+    GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float));
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 && scale->ne[0] == 1 && scale->ne[1] == gate->ne[1] && scale->ne[2] == gate->ne[2]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate->ne[0], gate->ne[1], gate->ne[2]);
+
+    // the same float values the separate ggml_scale calls get
+    ggml_set_op_params_f32(result, 0, 1.0f/beta);
+    ggml_set_op_params_f32(result, 1, beta);
+    ggml_set_op_params_f32(result, 2, lb > 0.0f ? 1.0f/lb : 0.0f);
+    ggml_set_op_params_f32(result, 3, lb);
+
+    result->op     = GGML_OP_SITU;
+    result->src[0] = gate;
+    result->src[1] = up;
+    result->src[2] = scale;
 
     return result;
 }

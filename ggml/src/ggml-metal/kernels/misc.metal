@@ -541,6 +541,52 @@ kernel void kernel_short_conv_step_f32(
     state[3*c + 2] = x[3];
 }
 
+// situ activation of the MoE experts (Inkling): the expressions of the separate kernels in the same order (MUL by the
+//   per-expert scale as kernel_bin, SCALE as kernel_unary_impl: scale*x + bias, precise::tanh, the sigmoid of the fused
+//   UNARY + MUL kernel, plain products); every result goes through an integer XOR with a runtime zero so fast math cannot
+//   fold or reorder them. One threadgroup per row (expert, token)
+static inline float situ_keep(float x, uint zero) {
+    return as_type<float>(as_type<uint>(x) ^ zero);
+}
+
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * gate,
+        device const char * up,
+        device const char * scale,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpitg [[thread_position_in_threadgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    device const float * gr = (device const float *) (gate + i2*args.nbg2 + i1*args.nbg1);
+    device const float * ur = (device const float *) (up   + i2*args.nbu2 + i1*args.nbu1);
+    device       float * dr = (device       float *) (dst  + i2*args.nb2  + i1*args.nb1);
+    const float s = args.has_scale ? *((device const float *) (scale + i2*args.nbs2 + i1*args.nbs1)) : 1.0f;
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        float g = gr[i0];
+        float v = ur[i0];
+        if (args.has_scale) {
+            g = situ_keep(g * s, args.zero);
+            v = situ_keep(v * s, args.zero);
+        }
+        float t = situ_keep(args.inv_beta * g + args.bias, args.zero);
+        t = situ_keep(precise::tanh(t), args.zero);
+        const float a  = situ_keep(args.beta * t + args.bias, args.zero);
+        const float sg = situ_keep(1 / (1 + exp(-g)), args.zero);
+        const float act = situ_keep(a * sg, args.zero);
+        if (args.lb > 0.0f) {
+            float w = situ_keep(args.inv_lb * v + args.bias, args.zero);
+            w = situ_keep(precise::tanh(w), args.zero);
+            v = situ_keep(args.lb * w + args.bias, args.zero);
+        }
+        dr[i0] = act * v;
+    }
+}
+
 // Inkling loop controller mix: (a - tanh(f)*a) + tanh(g)*m with the expressions of the separate kernels (precise::tanh as
 //   kernel_unary_impl, plain products and sums as kernel_bin); the products go through an integer XOR with a runtime zero
 //   so fast math cannot fuse them into the sums (an fma would round once instead of twice)
