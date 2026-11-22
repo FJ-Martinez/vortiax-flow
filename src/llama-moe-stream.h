@@ -287,6 +287,7 @@ struct llama_moe_stream {
     //   position of the current one, advanced by each stop (consecutive stops of one layer, prefill waves, stay)
     std::vector<int32_t> app_order;
     std::vector<int32_t> app_index; // [il] = position of layer slot il in app_order
+    std::vector<int32_t> app_slot;  // [position] = its layer slot (the learned prediction routers are indexed by it)
     int32_t app_pos = -1;
     int32_t advance_app(int32_t il) {
         const int32_t n = (int32_t) app_order.size();

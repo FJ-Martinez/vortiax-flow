@@ -401,10 +401,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (mstream && mstream->n_prefetch > 0 && n_tokens == 1 && !mstream->app_order.empty() &&
             (size_t) il < mstream->app_index.size() && mstream->app_index[il] >= 0 &&
             mstream->app_index[il] + 1 < (int32_t) mstream->app_order.size()) {
-        const int32_t t = mstream->app_order[mstream->app_index[il] + 1];
+        const int32_t t  = mstream->app_order[mstream->app_index[il] + 1];
+        const int32_t ts = mstream->app_slot[mstream->app_index[il] + 1];   // slot of the target application
         const auto & lt = model.layers[t];
         if (mstream->layer(t) != nullptr && lt.ffn_gate_inp != nullptr) {
-            ggml_tensor * w = mstream->pred_router_for(t);
+            // learned n-1 of that application (LLAMA_MOE_PRED_ROUTER_FILE, indexed by slot), else the router copy
+            ggml_tensor * w = mstream->pred_router_for(ts) ? mstream->pred_router_for(ts) : mstream->pred_router_for(t);
             ggml_tensor * logits = build_lora_mm(w ? w : lt.ffn_gate_inp, build_norm(ffn_inp, lt.ffn_norm, nullptr, LLM_NORM_RMS, il));
             if (lt.ffn_exp_probs_b != nullptr) {
                 logits = ggml_add(ctx0, ggml_sigmoid(ctx0, logits), lt.ffn_exp_probs_b);

@@ -80,6 +80,7 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
         for (int il = n_phys; il < (int) hparams.n_layer(); ++il) { slots.push_back(il); }
         for (int il = core_end; il < n_phys; ++il) { slots.push_back(il); }
         ms->app_order.clear();
+        ms->app_slot = slots;
         ms->app_index.assign(hparams.n_layer(), -1);
         for (int32_t k = 0; k < (int32_t) slots.size(); ++k) {
             ms->app_order.push_back(layer_phys(slots[k]));
