@@ -385,7 +385,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
-    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+    // one token with the state in its own cell: the convolutions read their past straight from the cell (each thread reads
+    //   its channel before writing it back, the separate kernels touch other channels), no gathered copy per layer.
+    //   VX_INKLING_RS_INPLACE=0: the copy
+    static const bool rs_inplace = [] { const char * v = getenv("VX_INKLING_RS_INPLACE"); return v == nullptr || atoi(v) != 0; }();
+    llm_graph_get_rows_fn in_place = nullptr;
+    if (rs_inplace && recr->main_in_place && ubatch.n_seq_tokens == 1 && cparams.n_rs_seq == 0) {
+        const uint32_t head = recr->mctx->get_head();
+        const int64_t  ns   = ubatch.n_seqs;
+        in_place = [head, ns](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
+            GGML_UNUSED(ids);
+            return ggml_view_2d(ctx, states, states->ne[0], ns, states->nb[1], head*states->nb[1]);
+        };
+    }
+    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs, in_place);
     history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
 
     ggml_tensor * inpSA = cur;
