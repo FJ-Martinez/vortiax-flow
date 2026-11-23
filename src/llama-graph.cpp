@@ -2660,7 +2660,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ids_gemm = ggml_map_custom1(ctx0, ids_cont, llama_moe_stream_remap, 1, msl);
         }
         cb(ids_gemm, "ffn_moe_topk_stream", il);
-        if (mstream->two_batch && n_tokens == 1 && ids_gemm != ids_cont) {
+        const int32_t tb_pos = (size_t) il < mstream->app_index.size() && mstream->app_index[il] >= 0 ? mstream->app_index[il] : il;
+        if (n_tokens == 1 && mstream->two_batch_at(tb_pos) && ids_gemm != ids_cont) {
             tb_ids = ids_cont;
         }
         if (mstream_overlap != nullptr) {

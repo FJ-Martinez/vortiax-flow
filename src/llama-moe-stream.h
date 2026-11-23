@@ -603,6 +603,10 @@ struct llama_moe_stream {
     //   run in two batches, first the experts already resident (the others read as -1: zeros) while the loads finish, then
     //   the rest after llama_moe_stream_remap_late waits for them. Same products per pair, summed as x + 0: same results
     bool two_batch = false;
+    std::vector<uint8_t> two_batch_app; // LLAMA_MOE_STREAM_TWO_BATCH_APPS: [position] = 1 (empty = every application)
+    bool two_batch_at(int32_t pos) const {
+        return two_batch && (two_batch_app.empty() || (pos >= 0 && (size_t) pos < two_batch_app.size() && two_batch_app[pos] != 0));
+    }
     struct deferred_passes {
         llama_moe_stream_layer * sl = nullptr;
         bool decode1 = false;

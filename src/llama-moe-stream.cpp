@@ -255,6 +255,29 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * rf = std::getenv("LLAMA_MOE_STREAM_RERANK_FROM")) { rerank_from = std::max(0, std::atoi(rf)); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
     if (const char * tb = std::getenv("LLAMA_MOE_STREAM_TWO_BATCH")) { two_batch = std::atoi(tb) != 0; }
+    // LLAMA_MOE_STREAM_TWO_BATCH_APPS=a-b,c,... (2026-11-23): two batches only at these applications (execution positions
+    //   in looped models, layer ids otherwise); turns two_batch on. Where a stop rarely misses, the second stop only costs
+    if (const char * ta = std::getenv("LLAMA_MOE_STREAM_TWO_BATCH_APPS")) {
+        const char * q = ta;
+        while (*q) {
+            char * end = nullptr;
+            const long lo = std::strtol(q, &end, 10);
+            if (end == q) { break; }
+            long hi = lo;
+            q = end;
+            if (*q == '-') { q++; hi = std::strtol(q, &end, 10); if (end == q) { break; } q = end; }
+            if (lo >= 0 && hi >= lo && hi < 4096) {
+                if ((long) two_batch_app.size() <= hi) { two_batch_app.resize(hi + 1, 0); }
+                for (long i = lo; i <= hi; i++) { two_batch_app[i] = 1; }
+            }
+            if (*q == ',') { q++; } else if (*q) { break; }
+        }
+        if (!two_batch_app.empty()) {
+            two_batch = true;
+            int n = 0; for (const auto v : two_batch_app) { n += v; }
+            LLAMA_LOG_INFO("%s: two-batch stops at %d applications (LLAMA_MOE_STREAM_TWO_BATCH_APPS=%s)\n", __func__, n, ta);
+        }
+    }
     if (const char * sb = std::getenv("LLAMA_MOE_STREAM_STATS_BATCH_MAX")) { stats_batch_max = std::max(1, std::min(std::atoi(sb), 8)); }
     if (const char * pc = std::getenv("LLAMA_MOE_PRED_CPU")) { pred_cpu = std::atoi(pc) != 0; }
     if (pred_cpu) { pred_cpu_load(); }
@@ -2470,7 +2493,9 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
 
     // two-batch stop (decode of one token, see llama_moe_stream::two_batch): no wait here, the experts that are not
     //   resident yet go to the second batch (llama_moe_stream_remap_late)
-    const bool tb = mgr->two_batch && a->ne[1] == 1;
+    // the execution position of this application (looped models: app_order), also for the passes below
+    const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
+    const bool tb = a->ne[1] == 1 && mgr->two_batch_at(app_pos >= 0 ? app_pos : (int32_t) sl->il);
     bool waited = false;
     bool had_miss = false;
     for (const int32_t e : sl->uniq) {
@@ -2577,7 +2602,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
     //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
     //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
-    const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
     if (mgr->defer_passes && (!waited || tb) && decode1) {
         llama_moe_stream::deferred_passes d;
         d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1]; d.app_pos = app_pos;
