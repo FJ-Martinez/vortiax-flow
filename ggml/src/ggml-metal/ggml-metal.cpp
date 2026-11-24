@@ -663,12 +663,14 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     ggml_metal_graph_optimize(ctx, cgraph);
 }
 
-// iOS can stop a command buffer that runs for more than a few seconds, so split the graph into shorter ones there
-#if TARGET_OS_IPHONE
-#define GGML_METAL_DEFAULT_N_CB 8
-#else
-#define GGML_METAL_DEFAULT_N_CB 1
-#endif // TARGET_OS_IPHONE
+// upstream splits the graph into 8 command buffers on iOS (long command buffers can be stopped there). The MoE streaming
+//   host ops and pre-encoded graphs are built and measured with one: keep 1 on every platform, GGML_METAL_N_CB=n to try others
+static int ggml_metal_default_n_cb(void) {
+    const char * v = getenv("GGML_METAL_N_CB");
+    const int n = v ? atoi(v) : 0;
+    return n > 0 ? n : 1;
+}
+#define GGML_METAL_DEFAULT_N_CB ggml_metal_default_n_cb()
 
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
     GGML_ASSERT(ggml_backend_is_metal(backend));
