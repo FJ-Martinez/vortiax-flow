@@ -317,7 +317,9 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
                     nullptr, // no gate
                     model.layers[il].ffn_down_exps,
                     model.layers[il].ffn_exp_probs_b,
-                    model.layers[il].ffn_up_exps->ne[2], (int64_t)hparams.n_expert_used(il),
+                    // hparams.n_expert, not ffn_up_exps->ne[2]: with MoE expert streaming the expert tensor is the cache (its
+                    //   slots), not the 128 experts the router scores
+                    (int64_t) hparams.n_expert, (int64_t)hparams.n_expert_used(il),
                     LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
