@@ -2925,13 +2925,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (msl && n_stream_waves > 1) {
         ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts);
 
+        // prefill prediction (2026-11-26): the first wave also gets the next layer's per-token top-k (mstream_pred, I32
+        //   [k, n_tokens], from this layer's state) and asks for the experts it will miss, most wanted first, while this layer
+        //   computes. LLAMA_MOE_STREAM_PREFILL_PRED=0 turns it off
+        static const bool prefill_pred = [] { const char * v = getenv("LLAMA_MOE_STREAM_PREFILL_PRED"); return v == nullptr || atoi(v) != 0; }();
+        ggml_tensor * pf_pred = prefill_pred && mstream_pred != nullptr && mstream_pred->type == GGML_TYPE_I32 &&
+                                mstream_pred->ne[1] == n_tokens ? mstream_pred : nullptr;
         for (uint32_t w = 0; w < n_stream_waves; w++) {
-            ggml_tensor * args[2] = { ids_cont, nullptr };
+            ggml_tensor * args[3] = { ids_cont, nullptr, nullptr };
             int n_args = 1;
             if (experts != nullptr) {
                 // ordering token: forces this wave's ids op to run after the previous wave's GEMMs
                 //   consumed their slots; a 1-element view keeps the cross-backend copy tiny
                 args[1] = ggml_view_1d(ctx0, experts, 1, 0);
+                n_args  = 2;
+            } else if (pf_pred != nullptr) {
+                args[1] = pf_pred;   // wave 0: the next layer's prediction (src[1], I32)
                 n_args  = 2;
             }
             ggml_tensor * ids_w = ggml_custom_4d(ctx0, GGML_TYPE_I32,

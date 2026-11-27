@@ -1792,7 +1792,7 @@ int32_t llama_moe_stream::get_layer_stats(llama_moe_stream_layer_stats * out, in
 void llama_moe_stream::reset_stats() {
     {
         std::lock_guard<std::mutex> lock(mtx);
-        for (auto & sl : layers) { if (sl) { sl->lst = {}; } }
+        for (auto & sl : layers) { if (sl) { sl->lst = {}; sl->pf_calls = sl->pf_uniq = sl->pf_waves = sl->pf_hit = sl->pf_miss = sl->pf_stall_us = sl->pf_pred = 0; } }
     }
     std::lock_guard<std::mutex> lock(mtx);
     stats = {};
@@ -1946,6 +1946,18 @@ void llama_moe_stream::print_stats() const {
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",
                 __func__, stats.n_wave_calls, stats.n_waves_run, stats.n_preload_issued, stats.n_preload_ready, stats.t_stall_wave_us/1000.0);
+    for (const auto & l : layers) {
+        if (!l || l->lst.calls == 0) { continue; }
+        LLAMA_LOG_INFO("%s: moe stream: decode layer %2u: slots %3u, %" PRId64 " steps, hits %" PRId64 " misses %" PRId64 " (%.1f%%), late %" PRId64 ", wait %.1f ms, prefetch %" PRId64 " used %" PRId64 "\n",
+                __func__, l->il, l->n_slots, l->lst.calls, l->lst.hit, l->lst.miss, 100.0 * l->lst.hit / std::max<int64_t>(1, l->lst.hit + l->lst.miss),
+                l->lst.late, l->lst.stall_us / 1000.0, l->lst.prefetch, l->lst.prefetch_used);
+    }
+    for (const auto & l : layers) {
+        if (!l || l->pf_calls == 0) { continue; }
+        LLAMA_LOG_INFO("%s: moe stream: prefill layer %2u: slots %3u, %" PRId64 " calls, %.1f distinct/call, %.2f waves/call, hits %" PRId64 " misses %" PRId64 " (%.1f%%), wait %.1f ms, predicted %" PRId64 "\n",
+                __func__, l->il, l->n_slots, l->pf_calls, (double) l->pf_uniq / l->pf_calls, (double) l->pf_waves / l->pf_calls,
+                l->pf_hit, l->pf_miss, 100.0 * l->pf_hit / std::max<int64_t>(1, l->pf_hit + l->pf_miss), l->pf_stall_us / 1000.0, l->pf_pred);
+    }
     }
 }
 
@@ -2723,6 +2735,17 @@ void llama_moe_stream::plan_waves_locked(llama_moe_stream_layer & sl, const int3
         }
     }
 
+    // prefill (2026-11-26): the experts already resident first (stable order), so the first waves run without waiting and
+    //   the misses land in the last waves, read while the earlier ones compute. LLAMA_MOE_STREAM_WAVE_RESIDENT_FIRST=0 keeps
+    //   the order of appearance
+    static const bool resident_first = [] { const char * v = getenv("LLAMA_MOE_STREAM_WAVE_RESIDENT_FIRST"); return v == nullptr || atoi(v) != 0; }();
+    if (resident_first) {
+        auto rank = [&](int32_t e) {
+            const auto it = sl.expert_slot.find(e);
+            return it == sl.expert_slot.end() ? 2 : sl.slot_state[it->second] == LLAMA_MOE_STREAM_SLOT_RESIDENT ? 0 : 1;
+        };
+        std::stable_sort(sl.uniq.begin(), sl.uniq.end(), [&](int32_t a2, int32_t b2) { return rank(a2) < rank(b2); });
+    }
     GGML_ASSERT(sl.plan_capacity > 0);
     sl.expert_wave.assign(sl.n_expert, 0xff);
     for (size_t i = 0; i < sl.uniq.size(); i++) {
@@ -2731,6 +2754,7 @@ void llama_moe_stream::plan_waves_locked(llama_moe_stream_layer & sl, const int3
     }
     sl.plan_n_waves   = (uint32_t) ((sl.uniq.size() + sl.plan_capacity - 1)/sl.plan_capacity);
     sl.plan_next_wave = 0;
+    sl.pf_calls++; sl.pf_uniq += (int64_t) sl.uniq.size(); sl.pf_waves += sl.plan_n_waves;
 }
 
 // make wave w's expert slice (uniq[w*cap .. +count)) resident, waiting for its loads, and best-effort
@@ -2781,7 +2805,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 } else {
                     stats.n_preload_ready++; // resident from the previous wave's preload
                 }
-                stats.n_hit++;
+                stats.n_hit++; sl.pf_hit++;
                 sl.keep[s] = 1;
                 sl.demand_slots.push_back(s);
             } else {
@@ -2796,6 +2820,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 if (!sl.seen[e]) {
                     stats.n_miss_cold++;
                 }
+                sl.pf_miss++;
                 reserve_slot_locked(sl, e, v);
                 q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
                 (work_epoch.fetch_add(1), cv_work.notify_one());
@@ -2846,7 +2871,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
         if (load_failed) {
             GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
         }
-        stats.t_stall_wave_us += ggml_time_us() - t0;
+        { const int64_t dt = ggml_time_us() - t0; stats.t_stall_wave_us += dt; sl.pf_stall_us += dt; }
     }
 
     // parking pool: this wave's own resident slots plus the borrowed ones (all keep-protected;
@@ -2952,6 +2977,37 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
 
     if (w == 0) {
         mgr->plan_waves_locked(*sl, ids, n);
+        // prefill prediction for the next layer (see build_moe_ffn): count its predicted experts over the batch and queue the
+        //   missing ones, most wanted first, up to one wave of its capacity; its predicted residents are kept from eviction
+        const ggml_tensor * pr = dst->src[1];
+        llama_moe_stream_layer * nx = mgr->layer((int32_t) sl->il + 1);
+        if (pr != nullptr && pr->type == GGML_TYPE_I32 && nx != nullptr && nx->n_slots > 8 && nx->n_slots < nx->n_expert) {
+            const int64_t k = pr->ne[0], nt = ggml_nrows(pr);
+            std::vector<int32_t> cnt(nx->n_expert, 0);
+            const int32_t * pd = (const int32_t *) pr->data;
+            for (int64_t i = 0; i < k * nt; i++) { if (pd[i] >= 0 && (uint32_t) pd[i] < nx->n_expert) { cnt[pd[i]]++; } }
+            std::vector<uint8_t> keep(nx->n_slots, 0);
+            std::vector<int32_t> want;
+            for (uint32_t e = 0; e < nx->n_expert; e++) {
+                if (cnt[e] == 0) { continue; }
+                const auto it = nx->expert_slot.find((int32_t) e);
+                if (it != nx->expert_slot.end()) { keep[it->second] = 1; } else { want.push_back((int32_t) e); }
+            }
+            std::stable_sort(want.begin(), want.end(), [&](int32_t a2, int32_t b2) { return cnt[a2] > cnt[b2]; });
+            const size_t lim = std::min<size_t>(want.size(), (nx->n_slots - 8)/2);
+            for (size_t i = 0; i < lim; i++) {
+                const int32_t v = mgr->pick_victim_locked(*nx, keep.data());
+                if (v < 0) { break; }
+                mgr->reserve_slot_locked(*nx, want[i], v);
+                nx->slot_origin[v] = 1;
+                nx->slot_prefetched[v] = 1;
+                keep[v] = 1;
+                mgr->q_prefetch.push_back({ nx, want[i], v, nx->slot_gen[v] });
+                mgr->stats.n_prefetch++;
+                nx->pf_pred++;
+            }
+            if (lim > 0) { (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_all()); }
+        }
     }
     GGML_ASSERT(sl->plan_next_wave == w); // waves must run in order (enforced by the graph ordering token)
 

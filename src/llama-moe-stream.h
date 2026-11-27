@@ -171,6 +171,8 @@ struct llama_moe_stream_layer {
     // plan_n_waves passes of at most plan_capacity experts each, run one pass at a time
     uint32_t plan_capacity  = 0;  // experts per wave, set at graph build
     uint32_t plan_n_waves   = 0;  // waves of the current call
+    // per-layer prefill counters (waves of multi-token batches, 2026-11-26): calls, distinct experts, waves, hits, misses, wait
+    int64_t pf_calls = 0, pf_uniq = 0, pf_waves = 0, pf_hit = 0, pf_miss = 0, pf_stall_us = 0, pf_pred = 0;
     int32_t  plan_next_wave = -1; // wave expected to run next (ordering guard)
     std::vector<uint8_t> expert_wave; // [n_expert] wave each touched expert belongs to, 0xff = untouched
     std::vector<int32_t> plan_pool;   // resident slots the masked-out pairs of this wave park on
