@@ -745,6 +745,18 @@ struct llama_moe_stream {
         int64_t n_preload_issued = 0; // next-wave loads started during a wave's compute
         int64_t n_preload_ready  = 0; // wave experts already resident from the previous preload
         int64_t t_stall_wave_us  = 0; // wait time in wave miss handling
+        // prefill stops (2026-11-27): time inside each wave host op (the GPU waits for it) and between consecutive ones (GPU
+        //   work + the round trip of the stop); ids op split into lock wait, plan (wave 0), stage (incl. the disk wait) and emit
+        int64_t t_wids_us        = 0;
+        int64_t t_wids_lock_us   = 0;
+        int64_t t_wids_plan_us   = 0;
+        int64_t t_wids_stage_us  = 0;
+        int64_t t_wids_emit_us   = 0;
+        int64_t n_wmask          = 0;
+        int64_t t_wmask_us       = 0;
+        int64_t t_wgap_us        = 0; // from the end of a wave host op to the start of the next (< 100 ms apart)
+        int64_t n_wgap           = 0;
+        int64_t t_wlast_end_us   = 0;
 
         int64_t n_stale_wave     = 0; // wave callbacks that found invalid expert ids (see llama_moe_stream_wave_ids)
         int64_t n_prefetch       = 0; // next-layer loads issued ahead
@@ -757,6 +769,7 @@ struct llama_moe_stream {
 
     void get_stats(llama_moe_stream_stats & out) const;
     void reset_stats();
+    void wave_gap_locked(int64_t t_now); // caller holds mtx: adds the time since the last wave host op ended
     int32_t get_layer_stats(struct llama_moe_stream_layer_stats * out, int32_t n_max) const;
     // the passes value the residents with all prob_candidates candidates and issue only their best K
     int64_t decode_tok  = 0;     // decode tokens seen (counted when the layer index goes down)

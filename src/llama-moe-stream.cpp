@@ -1789,6 +1789,13 @@ int32_t llama_moe_stream::get_layer_stats(llama_moe_stream_layer_stats * out, in
     return n;
 }
 
+void llama_moe_stream::wave_gap_locked(int64_t t_now) {
+    if (stats.t_wlast_end_us > 0 && t_now - stats.t_wlast_end_us < 100000) {
+        stats.t_wgap_us += t_now - stats.t_wlast_end_us;
+        stats.n_wgap++;
+    }
+}
+
 void llama_moe_stream::reset_stats() {
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -1946,6 +1953,9 @@ void llama_moe_stream::print_stats() const {
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",
                 __func__, stats.n_wave_calls, stats.n_waves_run, stats.n_preload_issued, stats.n_preload_ready, stats.t_stall_wave_us/1000.0);
+        LLAMA_LOG_INFO("%s: moe stream: wave stops: ids op %" PRId64 " x, %.1f ms (lock %.1f, plan %.1f, stage %.1f incl. disk wait, emit %.1f); mask op %" PRId64 " x, %.1f ms; between stops %" PRId64 " gaps, %.1f ms\n",
+                __func__, stats.n_wave_calls, stats.t_wids_us/1000.0, stats.t_wids_lock_us/1000.0, stats.t_wids_plan_us/1000.0,
+                stats.t_wids_stage_us/1000.0, stats.t_wids_emit_us/1000.0, stats.n_wmask, stats.t_wmask_us/1000.0, stats.n_wgap, stats.t_wgap_us/1000.0);
     for (const auto & l : layers) {
         if (!l || l->lst.calls == 0) { continue; }
         LLAMA_LOG_INFO("%s: moe stream: decode layer %2u: slots %3u, %" PRId64 " steps, hits %" PRId64 " misses %" PRId64 " (%.1f%%), late %" PRId64 ", wait %.1f ms, prefetch %" PRId64 " used %" PRId64 "\n",
@@ -2949,7 +2959,11 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
     const int32_t * ids = (const int32_t *) a->data;
           int32_t * out = (int32_t *) dst->data;
 
+    const int64_t t_in = ggml_time_us();
     std::unique_lock<std::mutex> lk(mgr->mtx);
+    const int64_t t_locked = ggml_time_us();
+    mgr->stats.t_wids_lock_us += t_locked - t_in;
+    mgr->wave_gap_locked(t_in);
 
     if (mgr->load_failed) {
         GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
@@ -3013,10 +3027,18 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
 
     const uint32_t n_ids = (uint32_t) a->ne[0]; // experts per token (n_expert_used)
 
+    const int64_t t_planned = ggml_time_us();
+    mgr->stats.t_wids_plan_us += t_planned - t_locked;
     mgr->stage_wave_locked(lk, *sl, w, n_ids); // make this wave resident, preload the next, build the pool
     sl->plan_next_wave = w + 1;
+    const int64_t t_staged = ggml_time_us();
+    mgr->stats.t_wids_stage_us += t_staged - t_planned;
 
     mgr->emit_wave_slots(*sl, ids, out, w, n_ids, a->ne[1]);
+    const int64_t t_out = ggml_time_us();
+    mgr->stats.t_wids_emit_us += t_out - t_staged;
+    mgr->stats.t_wids_us      += t_out - t_in;
+    mgr->stats.t_wlast_end_us  = t_out;
 }
 
 // multi-pass prefill: 1.0 for pairs whose expert belongs to wave w, 0.0 otherwise; multiplied into
@@ -3043,12 +3065,18 @@ void llama_moe_stream_wave_mask(ggml_tensor * dst, int ith, int nth, void * user
     const int32_t * ids = (const int32_t *) a->data;
           float   * out = (float *) dst->data;
 
+    const int64_t t_in = ggml_time_us();
     std::lock_guard<std::mutex> lock(mgr->mtx);
+    mgr->wave_gap_locked(t_in);
 
     GGML_ASSERT(sl->plan_next_wave > w); // this wave's ids op has already run
 
     for (int64_t i = 0; i < n; i++) {
         out[i] = sl->expert_wave[ids[i]] == (uint8_t) w ? 1.0f : 0.0f;
     }
+    const int64_t t_out = ggml_time_us();
+    mgr->stats.n_wmask++;
+    mgr->stats.t_wmask_us    += t_out - t_in;
+    mgr->stats.t_wlast_end_us = t_out;
 }
 
