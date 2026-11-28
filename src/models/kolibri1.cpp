@@ -1,4 +1,7 @@
+#include <cstdlib>
+#include <cstring>
 #include "models.h"
+#include "../llama-moe-stream.h"
 
 #include "llama-kv-cache-iswa.h"
 
@@ -77,7 +80,18 @@ void llama_model_kolibri1::load_arch_tensors(llama_model_loader &) {
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids), as in flint: with expert
+    //   streaming only those rows are resident and the full head is never loaded
+    const auto * w_kept = ml->get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_SKIP);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -344,6 +358,16 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
     return build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
 }
 
+// LLAMA_MOE_SMALL_MERGE_MAX=N: up to N tokens per ubatch use the matrices merged by the loader (Q+K+V), as in flint
+static int64_t kolibri_small_merge_max() {
+    static const int64_t n = [] {
+        const char * v = getenv("LLAMA_MOE_SMALL_MERGE_MAX");
+        const int x = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+    }();
+    return n;
+}
+
 llama_model_kolibri1::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -405,7 +429,17 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
         ggml_tensor * Kcur = nullptr;
         ggml_tensor * Vcur = nullptr;
         if (hparams.has_kv(il)) {
-            auto qkv = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
+            // Q+K+V as one matrix over the same bytes (attn_qkv_merged, made by the loader with expert streaming): only
+            //   in single-token decode, as in flint; in a batch the separate matrices, whose kernels give other sums
+            const llama_layer * ly = &layer;
+            llama_layer ly_sep;
+            if (ly->wqkv != nullptr && n_tokens > kolibri_small_merge_max() &&
+                    strncmp(ggml_get_name(ly->wqkv), "attn_qkv_merged", 15) == 0) {
+                ly_sep = *ly;
+                ly_sep.wqkv = nullptr;
+                ly = &ly_sep;
+            }
+            auto qkv = build_qkv(*ly, cur, n_embd_head, n_head, n_head_kv, il);
             Qcur = qkv.q;
             Vcur = qkv.v;
 
@@ -444,16 +478,23 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, residual);
         cb(ffn_inp, "ffn_inp", il);
 
+        const bool is_moe_layer = (uint32_t) il >= hparams.n_layer_dense_lead;
+        if (mstream) {
+            build_stream_pred(ffn_inp, il, is_moe_layer);
+        }
+
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        if ((uint32_t) il < hparams.n_layer_dense_lead) {
+        if (!is_moe_layer) {
             cur = build_ffn(cur,
                     layer.ffn_up,   nullptr, nullptr,
                     layer.ffn_gate, nullptr, nullptr,
                     layer.ffn_down, nullptr, nullptr, nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
+        } else if (mstream) {
+            cur = build_stream_moe(cur, il);
         } else {
             // The selection adds the bias to the logits, the weights are the sigmoid of the unbiased logits, so the same logits feed both.
             ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
@@ -489,6 +530,14 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
             cur = ggml_add(ctx0, moe_out, shared);
         }
 
+        mstream_pred = nullptr;
+        mstream_pred_p = nullptr;
+        mstream_pred2 = nullptr;
+        mstream_pred2_p = nullptr;
+        mstream_pred_logits = nullptr;
+        mstream_xtok_logits = nullptr;
+        mstream_reuse_logits = nullptr;
+
         cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
         cur = ggml_add(ctx0, cur, ffn_inp);
 
@@ -500,11 +549,259 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    // pruned head (output.kept, see qwen35moe): kept logits over -inf for the rest of the vocabulary, or compact logits
+    const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
+    if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact || kept_only)) {
+        ggml_tensor * lk = build_lora_mm(mstream->vocab_head, cur);                       // [n_keep, n_out]
+        cur = params.vocab_compact ? lk : build_pruned_head_full(lk);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_kolibri1::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
+}
+
+// MoE streaming prefetch: this layer's residual (ffn_inp) through the NEXT layers' FFN norm and router (or the learned
+//   prediction routers, LLAMA_MOE_PRED_ROUTER*_FILE) to guess their experts, as in flint. Kolibri selects by the raw
+//   logits plus the expert bias, so logits + bias rank the experts as the model does (softmax and top-k in the host op)
+// LLAMA_MOE_PRED_BATCH_MAX=N (speculative verification): the fused prediction also for batches of up to N tokens, as in qwen35moe
+static int64_t kolibri_pred_batch_max() {
+    static const int64_t n = [] {
+        const char * v = getenv("LLAMA_MOE_PRED_BATCH_MAX");
+        const int x = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+    }();
+    return n;
+}
+
+void llama_model_kolibri1::graph::build_stream_pred(ggml_tensor * ffn_inp, int il, bool is_moe_layer) {
+    mstream_pred = nullptr;
+    mstream_pred_p = nullptr;
+    mstream_pred2 = nullptr;
+    mstream_pred2_p = nullptr;
+    mstream_pred_logits = nullptr;
+    mstream_xtok_logits = nullptr;
+    mstream_reuse_logits = nullptr;
+    if (mstream->n_prefetch <= 0) {
+        return;
+    }
+
+    // router input of target layer t from this state: rms(h) * ffn_norm[t]
+    auto router_in = [&](int t) {
+        return build_norm(ffn_inp, model.layers[t].ffn_norm, NULL, LLM_NORM_RMS, il);
+    };
+    // selection scores: the logits, or sigmoid + expert bias when the model has one
+    auto scores = [&](int t, ggml_tensor * logits) {
+        if (model.layers[t].ffn_exp_probs_b == nullptr) {
+            return logits;
+        }
+        return ggml_add(ctx0, logits, model.layers[t].ffn_exp_probs_b);
+    };
+    auto target_ok = [&](int t) {
+        return t < n_layer && mstream->layer(t) != nullptr && model.layers[t].ffn_gate_inp != nullptr;
+    };
+
+    if (!is_moe_layer) {
+        // a dense layer has no MoE stop to consume its prediction: a prefetch-only host op does (decode only), so the
+        //   first MoE layer (and the next ones through the staircase rows) gets its experts asked before the GPU reaches it
+        static const bool dense_stop = !getenv("LLAMA_MOE_STREAM_DENSE_STOP") || atoi(getenv("LLAMA_MOE_STREAM_DENSE_STOP")) != 0;
+        if (!dense_stop || n_tokens != 1 || !target_ok(il + 1)) {
+            return;
+        }
+        ggml_tensor * pl = nullptr;
+        ggml_tensor * fused = mstream->fused_pred ? mstream->pred_fused_for(il) : nullptr;
+        if (fused != nullptr) {
+            // the prediction rows of the fused matrix (n-1, n-2, n-3), not the stacked reuse rows
+            ggml_tensor * x0 = ggml_rms_norm(ctx0, ffn_inp, hparams.f_norm_rms_eps);
+            ggml_tensor * fl = build_lora_mm(fused, x0);
+            const int64_t n_rows = fl->ne[0] - mstream->pred_reuse_stacked_for(il);
+            pl = ggml_view_1d(ctx0, fl, n_rows, 0);
+            if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
+                pl = ggml_add(ctx0, pl, fbias);
+            }
+            cb(pl, "ffn_moe_pred_dense_fused", il);
+        } else {
+            ggml_tensor * w1 = mstream->pred_router_for(il + 1);
+            pl = scores(il + 1, build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)));
+            if (mstream->ahead2_k > 0 && target_ok(il + 2) && mstream->pred_router2_for(il + 2)) {
+                pl = ggml_concat(ctx0, pl, scores(il + 2, build_lora_mm(mstream->pred_router2_for(il + 2), router_in(il + 2))), 0);
+                if (target_ok(il + 3) && mstream->pred_router3_for(il + 3)) {
+                    pl = ggml_concat(ctx0, pl, scores(il + 3, build_lora_mm(mstream->pred_router3_for(il + 3), router_in(il + 3))), 0);
+                }
+            }
+            cb(pl, "ffn_moe_pred_dense", il);
+        }
+        // its input and output stay allocated (output flag): the dense FFN would else reuse that memory, which the CPU still
+        //   reads or writes, and Metal would wait for the stop there (nothing needs its result)
+        ggml_set_output(pl->view_src != nullptr ? pl->view_src : pl);
+        ggml_tensor * pf = ggml_map_custom1(ctx0, pl, llama_moe_stream_prefetch_only, 1, mstream->dense_stop_for(il));
+        ggml_set_output(pf);
+        cb(pf, "ffn_moe_prefetch_dense", il);
+        ggml_build_forward_expand(gf, pf);
+        return;
+    }
+
+    if (!target_ok(il + 1)) {
+        return;
+    }
+
+    // next layer full and static (llama_moe_stream_fix_full_layers): nothing to predict for it, as in qwen35moe
+    static const bool keep_static_pred = [] { const char * v = getenv("LLAMA_MOE_STREAM_STATIC_PRED"); return v && atoi(v) != 0; }();
+    if (!keep_static_pred && mstream->layer(il + 1)->static_ids && !(il + 2 < n_layer && mstream->ahead2_on(il + 2)) &&
+            il != mstream->l0_from) {
+        const ggml_tensor * f = mstream->pred_fused_for(il);
+        if (f == nullptr || f->ne[1] - mstream->pred_reuse_stacked_for(il) == (int64_t) hparams.n_expert) {
+            return;
+        }
+    }
+
+    ggml_tensor * x0 = nullptr;   // rms(residual) without weight, shared by the fused, reuse and next-token rows
+    auto get_x0 = [&]() {
+        if (x0 == nullptr) {
+            x0 = ggml_rms_norm(ctx0, ffn_inp, hparams.f_norm_rms_eps);
+        }
+        return x0;
+    };
+
+    // reuse prediction of layer il+1 for its evictions (LLAMA_MOE_PRED_REUSE_FILE), unless stacked in the fused matrix
+    if (mstream->pred_reuse_stacked_for(il) == 0 && n_tokens <= kolibri_pred_batch_max() && mstream->pred_reuse_for(il + 1)) {
+        mstream_reuse_logits = build_lora_mm(mstream->pred_reuse_for(il + 1), get_x0());
+        cb(mstream_reuse_logits, "ffn_moe_reuse_logits", il);
+    }
+
+    ggml_tensor * fused = mstream->fused_pred && n_tokens <= kolibri_pred_batch_max() &&
+                          (mstream->prob_policy || n_tokens == 1) ? mstream->pred_fused_for(il) : nullptr;
+    if (fused != nullptr) {
+        // fused prediction (LLAMA_MOE_STREAM_FUSED_PRED): the n-1, n-2 and n-3 rows (and the reuse rows) with the norm
+        //   weight of each target folded in, one norm without weight and one matmul; softmax and top-k in the host op
+        mstream_pred_logits = build_lora_mm(fused, get_x0());
+        if (!mstream->prob_policy && mstream->pred_reuse_stacked_for(il) > 0) {
+            // the staircase reads every row as a target layer: only the prediction rows
+            mstream_pred_logits = ggml_view_1d(ctx0, mstream_pred_logits, mstream_pred_logits->ne[0] - mstream->pred_reuse_stacked_for(il), 0);
+        }
+        if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
+            mstream_pred_logits = ggml_add(ctx0, mstream_pred_logits, fbias);
+        }
+        cb(mstream_pred_logits, "ffn_moe_pred_fused", il);
+        if (il == mstream->l0_from && mstream->pred_xtok != nullptr && n_tokens == 1) {
+            mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, get_x0());
+            cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+        }
+        return;
+    }
+
+    ggml_tensor * w1 = mstream->pred_router_for(il + 1);
+    ggml_tensor * logits = build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)); // [n_expert, n_tokens]
+    cb(logits, "ffn_moe_pred_logits", il);
+    logits = scores(il + 1, logits);
+
+    if (!mstream->prob_policy && n_tokens == 1) {
+        // staircase (decode, as in lfm2moe): rows for il+2 and il+3, the host op picks the best of each row
+        if (mstream->ahead2_k > 0 && target_ok(il + 2) && mstream->pred_router2_for(il + 2)) {
+            logits = ggml_concat(ctx0, logits, scores(il + 2, build_lora_mm(mstream->pred_router2_for(il + 2), router_in(il + 2))), 0);
+            if (target_ok(il + 3) && mstream->pred_router3_for(il + 3)) {
+                logits = ggml_concat(ctx0, logits, scores(il + 3, build_lora_mm(mstream->pred_router3_for(il + 3), router_in(il + 3))), 0);
+            }
+        }
+        mstream_pred_logits = logits;
+        return;
+    }
+
+    if (mstream->prob_policy && n_tokens == 1 && mstream->cpu_topk) {
+        mstream_pred = logits;   // softmax and top-k in the host op
+    } else if (mstream->prob_policy && n_tokens == 1) {
+        // probabilistic prefetch: top candidates and their probabilities
+        const int64_t n_cand = std::min<int64_t>(llama_moe_stream::prob_candidates, logits->ne[0]);
+        mstream_pred = ggml_argsort_top_k(ctx0, logits, n_cand);
+        ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+        mstream_pred_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, probs->ne[0], probs->ne[1]), mstream_pred);
+        mstream_pred_p = ggml_reshape_2d(ctx0, mstream_pred_p, n_cand, n_tokens);
+    } else {
+        mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+    }
+    cb(mstream_pred, "ffn_moe_pred_next", il);
+
+    const bool prob_decode = mstream->prob_policy && n_tokens == 1 && (mstream_pred_p != nullptr || mstream->cpu_topk);
+    if (!prob_decode) {
+        return;
+    }
+    // layer il+2 (two-ahead router) and, stacked as a second row, il+3 (three-ahead), as in qwen35moe
+    if (target_ok(il + 2) && mstream->ahead2_on(il + 2)) {
+        ggml_tensor * w2 = mstream->pred_router2_for(il + 2);
+        ggml_tensor * logits2 = scores(il + 2, build_lora_mm(w2 ? w2 : model.layers[il + 2].ffn_gate_inp, router_in(il + 2)));
+        cb(logits2, "ffn_moe_pred2_logits", il);
+        if (target_ok(il + 3) && mstream->ahead3_graph(il + 3) && mstream->pred_router3_for(il + 3) != nullptr) {
+            ggml_tensor * logits3 = scores(il + 3, build_lora_mm(mstream->pred_router3_for(il + 3), router_in(il + 3)));
+            cb(logits3, "ffn_moe_pred3_logits", il);
+            logits2 = ggml_concat(ctx0, logits2, logits3, 1);
+        }
+        const int64_t k2 = std::min<int64_t>((int64_t) llama_moe_stream::prob_candidates, logits2->ne[0]);
+        if (mstream->cpu_topk) {
+            mstream_pred2 = logits2;
+        } else {
+            mstream_pred2 = ggml_argsort_top_k(ctx0, logits2, k2);
+            ggml_tensor * probs2 = ggml_soft_max(ctx0, logits2);
+            mstream_pred2_p = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs2, 1, probs2->ne[0], probs2->ne[1]), mstream_pred2);
+            mstream_pred2_p = ggml_reshape_2d(ctx0, mstream_pred2_p, k2, logits2->ne[1]);
+        }
+        cb(mstream_pred2, "ffn_moe_pred2_next", il);
+    }
+    // early layers of the next token from layer l0_from (stacked routers, top-k in the host op)
+    if (il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+        mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, get_x0());
+        cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+    }
+}
+
+// MoE layer with expert streaming: same results as the plain graph, with
+//   - the router in its 16-bit copy in decode when it is f32 (the released GGUF stores it in f32; the repacker can keep it
+//     in bf16, then it is used as it is)
+//   - the shared expert placed right after the host op (LLAMA_MOE_STREAM_OVERLAP), so the GPU runs it while the CPU places
+//     the routed experts
+ggml_tensor * llama_model_kolibri1::graph::build_stream_moe(ggml_tensor * cur, int il) {
+    const auto & layer = model.layers[il];
+
+    ggml_tensor * ffn_shexp = build_ffn(cur,
+            layer.ffn_up_shexp,   nullptr, nullptr,
+            layer.ffn_gate_shexp, nullptr, nullptr,
+            layer.ffn_down_shexp, nullptr, nullptr, nullptr,
+            LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cb(ffn_shexp, "ffn_shexp_out", il);
+
+    ggml_tensor * r16 = n_tokens == 1 ? mstream->router_f16_for(il) : nullptr;
+    ggml_tensor * gi  = r16 != nullptr && r16->ne[1] == n_expert ? r16 : layer.ffn_gate_inp;
+    ggml_tensor * logits = build_lora_mm(gi, cur);
+    cb(logits, "ffn_moe_logits", il);
+
+    // the selection adds the bias to the logits, the weights are the sigmoid of the unbiased logits
+    ggml_tensor * selection = ggml_add(ctx0, logits, layer.ffn_exp_probs_b);
+    cb(selection, "ffn_moe_logits_biased", il);
+
+    ggml_tensor * selected = ggml_argsort_top_k(ctx0, selection, n_expert_used);
+    cb(selected, "ffn_moe_topk", il);
+
+    // read on every graph build (cheap) so it can be switched between tokens for A/B
+    const char * overlap_env = std::getenv("LLAMA_MOE_STREAM_OVERLAP");
+    mstream_overlap = overlap_env == nullptr || atoi(overlap_env) != 0 ? ffn_shexp : nullptr;
+
+    ggml_tensor * moe_out = build_moe_ffn(cur,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
+            layer.ffn_down_exps,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, hparams.expert_weights_norm, 1.0f,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits, nullptr, selected);
+    cb(moe_out, "ffn_moe_out", il);
+    mstream_overlap = nullptr;
+
+    cur = ggml_add(ctx0, moe_out, ffn_shexp);
+    cb(cur, "ffn_out", il);
+    return cur;
 }

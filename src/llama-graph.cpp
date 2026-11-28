@@ -2698,7 +2698,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             tb_ids = ids_cont;
         }
         if (mstream_overlap != nullptr) {
-            if (arch == LLM_ARCH_FLINT) {
+            if (arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1) {
                 // the host op inputs stay allocated (output flag): the overlapped nodes would else reuse their memory,
                 //   which the CPU still reads, and Metal would wait before the first of them
                 for (int i = 0; i < GGML_MAX_SRC; i++) {

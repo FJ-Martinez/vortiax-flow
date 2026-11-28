@@ -3605,6 +3605,10 @@ struct llama_model_kolibri1 : public llama_model_base {
                 ggml_tensor * & pool, // F16 [n_kv, n_tokens]
                         float   kq_scale,
                           int   il) const;
+
+        // MoE expert streaming (as in flint): next-layer prediction from the residual and the streamed MoE layer
+        void build_stream_pred(ggml_tensor * ffn_inp, int il, bool is_moe_layer);
+        ggml_tensor * build_stream_moe(ggml_tensor * cur, int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
