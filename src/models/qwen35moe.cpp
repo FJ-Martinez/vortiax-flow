@@ -614,8 +614,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
         const char * v = getenv("LLAMA_RS_INPLACE_SNAPSHOTS");
         return v != nullptr && atoi(v) != 0;
     }();
-    llm_graph_get_rows_fn state_in_place = nullptr;
-    if (inp->main_in_place && n_seq_tokens == 1 && (!cparams.n_rs_seq || inplace_with_snapshots)) {
+    // rs_replay (MTP verification): the state of the cell in place for any ubatch length (rs_replay_cells); the replay
+    //   kernel writes no snapshots and loads each thread's state elements before writing them back
+    llm_graph_get_rows_fn state_in_place = rs_replay_cells(inp);
+    if (state_in_place == nullptr && inp->main_in_place && n_seq_tokens == 1 && (!cparams.n_rs_seq || inplace_with_snapshots)) {
         const uint32_t head = inp->mctx->get_head();
         state_in_place = [head, n_seqs](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
             GGML_UNUSED(ids);

@@ -114,6 +114,11 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il);
+
+    // rs_replay (speculative verification) with the states of the ubatch already in their own cells
+    //   (llm_graph_input_rs::main_in_place): a getter for build_rs that hands out views of the cells instead of gathered
+    //   copies. nullptr otherwise or with LLAMA_RS_REPLAY_INPLACE=0
+    llm_graph_get_rows_fn rs_replay_cells(const llm_graph_input_rs * inp) const;
 };
 
 struct llm_build_lfm_base : public llm_graph_context {

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models.h"
 
 #include "llama-impl.h"
@@ -124,6 +125,22 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
     return ggml_reshape_4d(ctx0, conv_out, head_dim, n_heads, n_seq_tokens, n_seqs);
 }
 
+llm_graph_get_rows_fn llm_build_delta_net_base::rs_replay_cells(const llm_graph_input_rs * inp) const {
+    static const bool on = [] { const char * v = getenv("LLAMA_RS_REPLAY_INPLACE"); return v == nullptr || atoi(v) != 0; }();
+    if (!on || !cparams.rs_replay || inp == nullptr || !inp->main_in_place) {
+        return nullptr;
+    }
+    // each gather of a single-sequence ubatch copies the rows of its own cells: read them where they are. The writes to
+    //   those cells (committed state, pending inputs, conv window) depend on the reads through the graph, and the gated
+    //   delta net kernel loads each thread's state elements before writing the same elements back
+    const uint32_t head   = inp->mctx->get_head();
+    const int64_t  n_seqs = ubatch.n_seqs;
+    return [head, n_seqs](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
+        GGML_UNUSED(ids);
+        return ggml_view_2d(ctx, states, states->ne[0], n_seqs, states->nb[1], head*states->nb[1]);
+    };
+}
+
 // [TAG_RECURRENT_REPLAY]
 // rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
 // back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
@@ -159,7 +176,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     GGML_ASSERT(n_conv <= inp->n_conv);
 
     if (hist_rows == nullptr) {
-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, rs_replay_cells(inp));
     }
     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
 
@@ -235,7 +252,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, rs_replay_cells(inp)), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);
