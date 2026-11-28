@@ -6981,7 +6981,7 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
 
     // the unary chains score with sigmoid or sqrt(softplus) and rank biased scores
     const bool with_unary = first->op == GGML_OP_UNARY;
-    const int  gating     = !with_unary ? 0 : ggml_get_unary_op(first) == GGML_UNARY_OP_SOFTPLUS ? 1 : 2;
+    int gating = !with_unary ? 0 : ggml_get_unary_op(first) == GGML_UNARY_OP_SOFTPLUS ? 1 : 2;
 
     ggml_tensor * get_rows  = nullptr;
     ggml_tensor * sum_rows  = nullptr;
@@ -6990,7 +6990,7 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     for (int j = 0; j < n_fuse; ++j) {
         ggml_tensor * node = ctx->node(idx + j);
         if (node->op == GGML_OP_GET_ROWS) { get_rows = node; }
-        if (node->op == GGML_OP_ADD)      { prob_bias = node->src[1]; }
+        if (node->op == GGML_OP_ADD)      { prob_bias = node->src[1]; if (gating == 2 && node->src[0] == logits) { gating = 3; } }
         if (node->op == GGML_OP_SUM_ROWS) { sum_rows = node; sum_rows_pos = j; }
     }
 
@@ -7045,7 +7045,7 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: %s + ARGSORT + GET_ROWS\n", __func__,
-                gating == 1 ? "SOFTPLUS + SQRT" : gating == 2 ? "SIGMOID" : "SOFT_MAX");
+                gating == 1 ? "SOFTPLUS + SQRT" : gating == 2 ? "SIGMOID" : gating == 3 ? "SIGMOID (bias on the logits)" : "SOFT_MAX");
     }
 
     return n_fuse;

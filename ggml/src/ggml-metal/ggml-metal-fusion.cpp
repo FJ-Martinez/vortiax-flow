@@ -497,7 +497,11 @@ static bool ggml_metal_fusion_check_topk_moe(
         get_rows       = gf->nodes[raw_start + base + 5];
         ids_off        = base + 4;
 
-        if (scores->op != GGML_OP_ADD || scores->src[0] != probs ||
+        // kolibri1: the bias goes on the raw logits (selection = logits + bias, weights = sigmoid(logits)); the kernel runs it
+        //   as gating 3 (ggml_metal_op_topk_moe). GGML_METAL_TOPK_MOE_RAW_BIAS=0 leaves that graph unfused
+        static const bool raw_bias_ok = [] { const char * v = getenv("GGML_METAL_TOPK_MOE_RAW_BIAS"); return v == nullptr || atoi(v) != 0; }();
+        const bool raw_bias = with_sig && raw_bias_ok && scores->op == GGML_OP_ADD && scores->src[0] == logits;
+        if (scores->op != GGML_OP_ADD || (scores->src[0] != probs && !raw_bias) ||
             (with_sp && (probs->op != GGML_OP_SQRT || probs->src[0] != first))) {
             return false;
         }

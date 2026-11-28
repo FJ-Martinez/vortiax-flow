@@ -464,12 +464,21 @@ kernel void kernel_topk_moe_f32(
         wt[i / 32] = isnan(v) ? -FLT_MAX : v;
     }
 
+    // gating 3 (kolibri1): the selection ranks the raw logits plus the bias, the weights are the sigmoid of the logits
+    float sel[32];
+    if (FC_topk_moe_gating == 3) {
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            const int expert = lane + i * 32;
+            sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
+        }
+    }
+
     if (FC_topk_moe_gating == 1) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const float v = wt[i];
             wt[i] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
         }
-    } else if (FC_topk_moe_gating == 2) {
+    } else if (FC_topk_moe_gating == 2 || FC_topk_moe_gating == 3) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             wt[i] = 1.0f / (1.0f + exp(-wt[i]));
         }
@@ -495,8 +504,7 @@ kernel void kernel_topk_moe_f32(
     }
 
     // the ranking keys add the selection bias, the output weights stay unbiased
-    float sel[32];
-    if (FC_topk_moe_pbias) {
+    if (FC_topk_moe_pbias && FC_topk_moe_gating != 3) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const int expert = lane + i * 32;
             sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
