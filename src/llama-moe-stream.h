@@ -378,6 +378,10 @@ struct llama_moe_stream {
     //   (instead of norm, matmul, softmax, top-k and gathers for each prediction) and the host op does softmax and top-k
     //   on the CPU. Same predictions up to rounding; the model output never depends on them
     bool fused_pred = true;
+    // the prefill reads the n-1 rows of the fused matrix instead of the one-ahead copy (kolibri1, when every fused matrix
+    //   holds only the n-1 rows and maybe the stacked reuse rows): same weights with the target's norm folded in, so the copy
+    //   is freed at load. Set by the loader
+    bool pred_n1_from_fused = false;
     std::vector<ggml_tensor *> pred_fused;
     ggml_context_ptr           pred_fused_ctx;
     ggml_backend_buffer_ptr    pred_fused_buf;

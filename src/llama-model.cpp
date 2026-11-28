@@ -3628,6 +3628,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     LLAMA_LOG_INFO("%s: MoE fused prediction covers every layer: separate two/three-ahead copies freed (%.1f MiB)\n",
                             __func__, freed / 1048576.0);
                 }
+                // kolibri1: with only the n-1 rows in the fused matrices (no two/three-ahead rows), the prefill reads them too
+                //   (models/kolibri1.cpp) and the one-ahead copy is freed. LLAMA_MOE_PRED_N1_FROM_FUSED=0 keeps the copy
+                const char * n1f = getenv("LLAMA_MOE_PRED_N1_FROM_FUSED");
+                bool only_n1 = arch == LLM_ARCH_KOLIBRI1 && (n1f == nullptr || atoi(n1f) != 0);
+                for (int il = 0; only_n1 && il + 1 < n_l; ++il) {
+                    if (ms->pred_fused[il] != nullptr && (two[il] || three[il])) { only_n1 = false; }
+                }
+                if (only_n1 && ms->pred_router_buf) {
+                    const size_t freed1 = ggml_backend_buffer_get_size(ms->pred_router_buf.get());
+                    ms->pred_router.clear(); ms->pred_router_buf.reset(); ms->pred_router_ctx.reset();
+                    ms->pred_n1_from_fused = true;
+                    LLAMA_LOG_INFO("%s: MoE prefill prediction from the fused rows: one-ahead copy freed (%.1f MiB)\n",
+                            __func__, freed1 / 1048576.0);
+                }
                 // the one-ahead copy is now read only by the prefill (multi-token batches): LLAMA_MOE_PRED_TYPE_N1_PREFILL
                 //   requantizes it to a smaller type. Done after fusing: the fused rows are built from this copy
                 const ggml_type tp = llama_moe_pred_type("N1_PREFILL", GGML_TYPE_Q8_0);

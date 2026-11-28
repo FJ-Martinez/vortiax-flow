@@ -694,10 +694,23 @@ void llama_model_kolibri1::graph::build_stream_pred(ggml_tensor * ffn_inp, int i
         return;
     }
 
-    ggml_tensor * w1 = mstream->pred_router_for(il + 1);
-    ggml_tensor * logits = build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)); // [n_expert, n_tokens]
-    cb(logits, "ffn_moe_pred_logits", il);
-    logits = scores(il + 1, logits);
+    ggml_tensor * logits = nullptr;
+    if (ggml_tensor * f1 = mstream->pred_n1_from_fused ? mstream->pred_fused_for(il) : nullptr) {
+        // prefill (and batches): the n-1 rows of the fused matrix (the one-ahead copy was freed, see pred_n1_from_fused)
+        logits = build_lora_mm(f1, get_x0());                                                  // [rows, n_tokens]
+        if (logits->ne[0] != (int64_t) hparams.n_expert) {
+            logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, hparams.n_expert, logits->ne[1], logits->nb[1], 0));
+        }
+        if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
+            logits = ggml_add(ctx0, logits, fbias);
+        }
+        cb(logits, "ffn_moe_pred_logits_fused", il);
+    } else {
+        ggml_tensor * w1 = mstream->pred_router_for(il + 1);
+        logits = build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)); // [n_expert, n_tokens]
+        cb(logits, "ffn_moe_pred_logits", il);
+        logits = scores(il + 1, logits);
+    }
 
     if (!mstream->prob_policy && n_tokens == 1) {
         // staircase (decode, as in lfm2moe): rows for il+2 and il+3, the host op picks the best of each row
