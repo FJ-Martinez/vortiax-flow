@@ -2996,10 +2996,17 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
         const ggml_tensor * pr = dst->src[1];
         llama_moe_stream_layer * nx = mgr->layer((int32_t) sl->il + 1);
         if (pr != nullptr && pr->type == GGML_TYPE_I32 && nx != nullptr && nx->n_slots > 8 && nx->n_slots < nx->n_expert) {
-            const int64_t k = pr->ne[0], nt = ggml_nrows(pr);
+            // pr is usually the view of ggml_argsort_top_k: ne[0] = k but rows nb[1] apart (the full argsort row), so walk it
+            //   with its stride (reading it as compact [k, nt] counted the worst-ranked experts of token 0 as token 1's)
+            const int64_t k = pr->ne[0], nt = ggml_nrows(pr), stride = (int64_t) (pr->nb[1] / sizeof(int32_t));
             std::vector<int32_t> cnt(nx->n_expert, 0);
             const int32_t * pd = (const int32_t *) pr->data;
-            for (int64_t i = 0; i < k * nt; i++) { if (pd[i] >= 0 && (uint32_t) pd[i] < nx->n_expert) { cnt[pd[i]]++; } }
+            for (int64_t t = 0; t < nt; t++) {
+                for (int64_t i = 0; i < k; i++) {
+                    const int32_t e = pd[t*stride + i];
+                    if (e >= 0 && (uint32_t) e < nx->n_expert) { cnt[e]++; }
+                }
+            }
             std::vector<uint8_t> keep(nx->n_slots, 0);
             std::vector<int32_t> want;
             for (uint32_t e = 0; e < nx->n_expert; e++) {
@@ -3016,8 +3023,9 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
                 nx->slot_origin[v] = 1;
                 nx->slot_prefetched[v] = 1;
                 keep[v] = 1;
-                mgr->q_prefetch.push_back({ nx, want[i], v, nx->slot_gen[v] });
+                mgr->push_prefetch_locked({ nx, want[i], v, nx->slot_gen[v] });   // sure: ahead of the doubtful ones
                 mgr->stats.n_prefetch++;
+                nx->lst.prefetch++;
                 nx->pf_pred++;
             }
             if (lim > 0) { (mgr->work_epoch.fetch_add(1), mgr->cv_work.notify_all()); }
