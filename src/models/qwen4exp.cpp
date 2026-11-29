@@ -491,8 +491,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
+        // make sure ple_emb and build_inp_embd are in the same graph split; with VX_PLE_ASYNC (table on disk) only its host
+        //   op goes first (build_inp_ple), the gather goes where layer 1 uses it so the GPU does not wait for the read
+        const bool ple_async = model.per_layer_tok_embd == nullptr && [] { const char * v = getenv("VX_PLE_ASYNC"); return v != nullptr && atoi(v) != 0; }();
+        if (!ple_async) {
+            ggml_build_forward_expand(gf, ple_emb);
+        }
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -1457,6 +1461,7 @@ public:
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
     ggml_tensor * data = nullptr;   // table rows read from disk [ple_head_dim, ple_n_heads * n_tokens], expert streaming only
+    ggml_tensor * disk_ids = nullptr; // VX_PLE_ASYNC: I32 table rows to read; `data` is then a host op that reads them
 
     // scratch for the rows read from disk
     std::vector<uint8_t> row_bytes;
@@ -1531,7 +1536,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    if (data != nullptr) {
+    if (data != nullptr && disk_ids != nullptr) {
+        // the host op at the start of the graph reads them while the GPU runs layer 0; the gather takes them in order
+        ggml_backend_tensor_set(disk_ids, idx.data(), 0, idx.size()*ggml_element_size(disk_ids));
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = (int32_t) i;
+        }
+    } else if (data != nullptr) {
         // the table is on disk (expert streaming): read these rows into the input and gather them in order
         llama_moe_stream * ms = model.moe_stream();
         GGML_ASSERT(ms != nullptr && ms->disk_rows.on);
@@ -1590,6 +1601,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     return conv_input;
 }
 
+// host op of VX_PLE_ASYNC: the table rows named by src[0] into dst, as set_input reads them otherwise
+static void qwen4exp_ple_read_rows(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    llama_moe_stream * ms = (llama_moe_stream *) userdata;
+    const ggml_tensor * ids = dst->src[0];
+    if (!ms->read_disk_rows((const int32_t *) ids->data, (size_t) ids->ne[0], (uint8_t *) dst->data)) {
+        GGML_ABORT("PLE n-gram table: failed to read %lld rows from disk", (long long) ids->ne[0]);
+    }
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         const llama_memory_hybrid_idx_context * mctx_hyb) {
     const int64_t n_heads = hparams.ple_n_heads;
@@ -1606,9 +1630,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     if (table == nullptr) {
         llama_moe_stream * ms = model.moe_stream();
         GGML_ASSERT(ms != nullptr && ms->disk_rows.on && ms->disk_rows.ne0 == hparams.ple_head_dim);
-        ple_inp->data = ggml_new_tensor_2d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens);
-        ggml_set_input(ple_inp->data);
-        ggml_set_name(ple_inp->data, "ple_disk_rows");
+        // VX_PLE_ASYNC=1 (2026-11-29, to measure): the rows are read by a host op placed first in the graph; with the host
+        //   op overlap the GPU runs layer 0 meanwhile (the table is only used by layer 1) instead of waiting in set_input
+        static const bool ple_async = [] { const char * v = getenv("VX_PLE_ASYNC"); return v != nullptr && atoi(v) != 0; }();
+        if (ple_async) {
+            ple_inp->disk_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+            ggml_set_input(ple_inp->disk_ids);
+            ggml_tensor * args[1] = { ple_inp->disk_ids };
+            ple_inp->data = ggml_custom_4d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens, 1, 1,
+                                           args, 1, qwen4exp_ple_read_rows, 1, ms);
+            ggml_set_name(ple_inp->data, "ple_disk_rows");
+            ggml_build_forward_expand(gf, ple_inp->data);
+        } else {
+            ple_inp->data = ggml_new_tensor_2d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens);
+            ggml_set_input(ple_inp->data);
+            ggml_set_name(ple_inp->data, "ple_disk_rows");
+        }
         table = ple_inp->data;
     }
     res->add_input(std::move(ple_inp));
