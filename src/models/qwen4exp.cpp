@@ -493,7 +493,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split; with VX_PLE_ASYNC (table on disk) only its host
         //   op goes first (build_inp_ple), the gather goes where layer 1 uses it so the GPU does not wait for the read
-        const bool ple_async = model.per_layer_tok_embd == nullptr && [] { const char * v = getenv("VX_PLE_ASYNC"); return v != nullptr && atoi(v) != 0; }();
+        const bool ple_async = model.per_layer_tok_embd == nullptr && [] { const char * v = getenv("VX_PLE_ASYNC"); return v == nullptr || atoi(v) != 0; }();
         if (!ple_async) {
             ggml_build_forward_expand(gf, ple_emb);
         }
@@ -1630,9 +1630,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     if (table == nullptr) {
         llama_moe_stream * ms = model.moe_stream();
         GGML_ASSERT(ms != nullptr && ms->disk_rows.on && ms->disk_rows.ne0 == hparams.ple_head_dim);
-        // VX_PLE_ASYNC=1 (2026-11-29, to measure): the rows are read by a host op placed first in the graph; with the host
+        // VX_PLE_ASYNC (2026-11-29, on by default, =0 turns it off; iPhone 18 Pro Max: same text and speed): the rows are read by a host op placed first in the graph; with the host
         //   op overlap the GPU runs layer 0 meanwhile (the table is only used by layer 1) instead of waiting in set_input
-        static const bool ple_async = [] { const char * v = getenv("VX_PLE_ASYNC"); return v != nullptr && atoi(v) != 0; }();
+        static const bool ple_async = [] { const char * v = getenv("VX_PLE_ASYNC"); return v == nullptr || atoi(v) != 0; }();
         if (ple_async) {
             ple_inp->disk_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
             ggml_set_input(ple_inp->disk_ids);
