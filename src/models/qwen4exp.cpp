@@ -440,10 +440,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
-    w = ggml_scale(ctx0, w, 2.0f);
+    // VX_HC_POST_SIGMOID=0 (2026-11-29): the sigmoid and the scale as their own kernels, as before (the fused op does them
+    //   inside, same operations: ~2 kernels fewer per application)
+    static const bool sig_in_op = [] { const char * v = getenv("VX_HC_POST_SIGMOID"); return v == nullptr || atoi(v) != 0; }();
 
     ggml_tensor * cur = nullptr;
+    if (cparams.fused_dsv4_hc_post && il >= 0 && sig_in_op) {
+        cur = ggml_dsv4_hc_post_sigmoid(ctx0, block_out, residual, inject, 2.0f);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+        cb(cur, "hc_combine", il);
+        return cur;
+    }
+    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+    w = ggml_scale(ctx0, w, 2.0f);
     if (cparams.fused_dsv4_hc_post && il >= 0) {
         // identity comb: every stream adds the same block output, scaled by its own weight
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);

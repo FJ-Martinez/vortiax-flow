@@ -2995,7 +2995,14 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
         //   missing ones, most wanted first, up to one wave of its capacity; its predicted residents are kept from eviction
         const ggml_tensor * pr = dst->src[1];
         llama_moe_stream_layer * nx = mgr->layer((int32_t) sl->il + 1);
-        if (pr != nullptr && pr->type == GGML_TYPE_I32 && nx != nullptr && nx->n_slots > 8 && nx->n_slots < nx->n_expert) {
+        // slots left out of the prediction for the layer's own demand: 8 (as measured so far), LLAMA_MOE_STREAM_PF_RESERVE=n,
+        //   or =k for the experts per token of the model (6 in Kolibri, 8 in Qwen 35B; 2026-11-29, to measure)
+        static const int pf_reserve_env = [] {
+            const char * v = getenv("LLAMA_MOE_STREAM_PF_RESERVE");
+            return v == nullptr ? 8 : (v[0] == 'k' ? -1 : atoi(v));
+        }();
+        const uint32_t pf_reserve = pf_reserve_env < 0 ? (uint32_t) dst->src[0]->ne[0] : (uint32_t) pf_reserve_env;
+        if (pr != nullptr && pr->type == GGML_TYPE_I32 && nx != nullptr && nx->n_slots > pf_reserve && nx->n_slots < nx->n_expert) {
             // pr is usually the view of ggml_argsort_top_k: ne[0] = k but rows nb[1] apart (the full argsort row), so walk it
             //   with its stride (reading it as compact [k, nt] counted the worst-ranked experts of token 0 as token 1's)
             const int64_t k = pr->ne[0], nt = ggml_nrows(pr), stride = (int64_t) (pr->nb[1] / sizeof(int32_t));
@@ -3015,7 +3022,7 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
                 if (it != nx->expert_slot.end()) { keep[it->second] = 1; } else { want.push_back((int32_t) e); }
             }
             std::stable_sort(want.begin(), want.end(), [&](int32_t a2, int32_t b2) { return cnt[a2] > cnt[b2]; });
-            const size_t lim = std::min<size_t>(want.size(), (nx->n_slots - 8)/2);
+            const size_t lim = std::min<size_t>(want.size(), (nx->n_slots - pf_reserve)/2);
             for (size_t i = 0; i < lim; i++) {
                 const int32_t v = mgr->pick_victim_locked(*nx, keep.data());
                 if (v < 0) { break; }

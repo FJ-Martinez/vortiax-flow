@@ -11982,6 +11982,9 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
 
+    const float post_scale = ggml_get_op_params_f32(dst, 0);
+    GGML_ASSERT(post_scale == 0.0f || comb == NULL);
+
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -11996,7 +11999,11 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t it     = ir / (n_embd * hc);
 
         const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        if (post_scale != 0.0f) {
+            pv = 1.f / (1.f + expf(-pv));   // as ggml_vec_sigmoid_f32, then SCALE (scale*x + 0)
+            pv = post_scale*pv + 0.0f;
+        }
 
         float sum = xv * pv;
         if (comb) {

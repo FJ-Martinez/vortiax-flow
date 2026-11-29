@@ -6886,6 +6886,19 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     return result;
 }
 
+struct ggml_tensor * ggml_dsv4_hc_post_sigmoid(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post_logits,
+        float                 post_scale) {
+    GGML_ASSERT(post_scale != 0.0f);
+    struct ggml_tensor * result = ggml_dsv4_hc_post(ctx, x, residual, post_logits, NULL);
+    // op_params[0]: 0 = post holds the weights; else post holds logits and the weights are post_scale*sigmoid(logits)
+    ggml_set_op_params_f32(result, 0, post_scale);
+    return result;
+}
+
 // ggml_top_k_mask
 
 struct ggml_tensor * ggml_top_k_mask(

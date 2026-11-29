@@ -2548,6 +2548,15 @@ extern "C" {
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
 
+    // the same with post = post_scale*sigmoid(post_logits) computed inside the op (identity comb only): the sigmoid and the
+    //   scale of the unfused graph, bit for bit, without their two kernels
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_sigmoid(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post_logits,
+            float                 post_scale);
+
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //
     // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k

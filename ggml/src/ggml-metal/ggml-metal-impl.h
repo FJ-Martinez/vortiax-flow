@@ -1544,6 +1544,9 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    float    post_scale; // != 0: post holds logits, weights = post_scale*sigmoid(logits) + post_bias
+    float    post_bias;  // 0 (a runtime zero: SCALE's bias)
+    uint32_t zero;       // runtime 0: XORed in so fast-math cannot merge the sigmoid with the scale or the product
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

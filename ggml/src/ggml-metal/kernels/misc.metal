@@ -1266,6 +1266,13 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_scale != 0.0f) {
+            // the sigmoid of kernel_unary (1/(1 + exp(-x))) and its SCALE (scale*x + bias), kept apart by the runtime zero
+            float u = 1 / (1 + exp(-post_lane));
+            u = as_type<float>(as_type<uint>(u) ^ args.zero);
+            u = args.post_scale * u + args.post_bias;
+            post_lane = as_type<float>(as_type<uint>(u) ^ args.zero);
+        }
     }
 
     float post_reg[hc];

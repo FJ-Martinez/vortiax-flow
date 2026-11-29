@@ -2217,7 +2217,11 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d0    =*/ op->nb[0],
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
+                    /*.post_scale =*/ ggml_get_op_params_f32(op, 0),
+                    /*.post_bias  =*/ 0.0f,
+                    /*.zero       =*/ 0,
                 };
+                GGML_ASSERT(args.post_scale == 0.0f || comb == nullptr);
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
                 ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        1);
