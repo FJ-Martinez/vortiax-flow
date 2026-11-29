@@ -2698,7 +2698,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             tb_ids = ids_cont;
         }
         if (mstream_overlap != nullptr) {
-            if (arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1) {
+            // qwen4exp (2026-11-29, under test): VX_Q4_OVERLAP_KEEP=1
+            static const bool keep_q4_inputs = [] { const char * v = getenv("VX_Q4_OVERLAP_KEEP"); return v != nullptr && atoi(v) != 0; }();
+            if (arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1 || (arch == LLM_ARCH_QWEN4EXP && keep_q4_inputs)) {
                 // the host op inputs stay allocated (output flag): the overlapped nodes would else reuse their memory,
                 //   which the CPU still reads, and Metal would wait before the first of them
                 for (int i = 0; i < GGML_MAX_SRC; i++) {
