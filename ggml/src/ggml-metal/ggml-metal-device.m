@@ -2740,6 +2740,20 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     res->use_residency_sets = props_dev->use_residency_sets;
 
+    // Vortiax (2026-11-30): GGML_METAL_RESIDENCY_ALLOC_MAX_MIB=N leaves allocated buffers larger than N MiB out of the
+    //   residency sets (Metal makes them resident per command buffer instead). Meant for the MoE expert cache: with no
+    //   memory to spare, requesting residency of its 4.8 GB at load hung the iPhone, while GGML_METAL_NO_RESIDENCY=1
+    //   (every buffer, the mapped weights too) slowed the prefill. Off by default
+    {
+        const char * v = getenv("GGML_METAL_RESIDENCY_ALLOC_MAX_MIB");
+        const long max_mib = v ? atol(v) : 0L;
+        if (max_mib > 0 && size_aligned > (size_t) max_mib*1024*1024 && res->use_residency_sets) {
+            res->use_residency_sets = false;
+            GGML_LOG_INFO("%s: buffer of %.2f MiB without a residency set (GGML_METAL_RESIDENCY_ALLOC_MAX_MIB=%ld)\n",
+                    __func__, size_aligned / 1024.0 / 1024.0, max_mib);
+        }
+    }
+
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
         free(res);
