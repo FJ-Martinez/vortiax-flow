@@ -252,7 +252,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, rs_replay_cells(inp)), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        // with rs_replay_cells the rows of a single-sequence ubatch are read where they are (the store of the new
+        //   inputs is a separate copy after the gdn op, ordered by the graph); else, as upstream, the gdn op reads a
+        //   copy, never the cache view of build_rs
+        const llm_graph_get_rows_fn cells = rs_replay_cells(inp);
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, cells, cells == nullptr), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);

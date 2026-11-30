@@ -163,7 +163,7 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, model.layers[il].attn_sinks, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
@@ -185,9 +185,9 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
 
         if (!is_moe_layer) {
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,
-                    model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-                    model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
+                    model.layers[il].ffn_up, NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    model.layers[il].ffn_down, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else if (mstream == nullptr) {
@@ -207,9 +207,9 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
             {
                 ggml_tensor * ffn_shexp =
                     build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                        model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                        model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                        model.layers[il].ffn_up_shexp, NULL,
+                        model.layers[il].ffn_gate_shexp, NULL,
+                        model.layers[il].ffn_down_shexp, NULL,
                         NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
                 cb(ffn_shexp, "ffn_shexp", il);
 
@@ -253,7 +253,7 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
             cur = build_pruned_head_full(lk);
         }
     } else {
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        cur = build_lora_mm(model.output, cur);
     }
 
     cb(cur, "result_output", -1);
@@ -469,12 +469,12 @@ ggml_tensor * llama_model_flint::graph::build_stream_moe(ggml_tensor * cur, int 
         cb(gu, "ffn_gate_up_shexp", il);
         gu = ggml_swiglu(ctx0, gu);
         cb(gu, "ffn_swiglu", il);
-        ffn_shexp = build_lora_mm(layer.ffn_down_shexp, gu, layer.ffn_down_shexp_s);
+        ffn_shexp = build_lora_mm(layer.ffn_down_shexp, gu);
     } else {
         ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, NULL, layer.ffn_up_shexp_s,
-                layer.ffn_gate_shexp, NULL, layer.ffn_gate_shexp_s,
-                layer.ffn_down_shexp, NULL, layer.ffn_down_shexp_s,
+                layer.ffn_up_shexp, NULL,
+                layer.ffn_gate_shexp, NULL,
+                layer.ffn_down_shexp, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     }
     cb(ffn_shexp, "ffn_shexp", il);
