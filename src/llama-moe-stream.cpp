@@ -804,7 +804,7 @@ void llama_moe_stream::start_workers_locked() {
 }
 
 // I/O worker: pops a reserved load, reads its expert slab(s) from the GGUF file into the cache
-// slot, and marks the slot RESIDENT (or flags load_failed); stale/duplicate items are skipped
+// slot, and marks the slot RESIDENT (and io_error if the read failed twice); stale/duplicate items are skipped
 void llama_moe_stream::worker_loop() {
 #if defined(__APPLE__)
     // named threads, so the app can split the process CPU by part (I/O, deferred passes, host-op worker)
@@ -900,6 +900,15 @@ void llama_moe_stream::worker_loop() {
         bool ok = true;
         const size_t p0 = w.part < 0 ? 0 : (size_t) w.part;
         const size_t p1 = w.part < 0 ? sl.weights.size() : (size_t) w.part + 1;
+        // a failed read is tried once more; if it fails again the slot is still marked resident (its bytes are garbage)
+        //   and io_error is set: llama_decode then fails and the app reloads the model (llama_moe_stream_io_failed),
+        //   instead of aborting the process
+        for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ok = true;
+            nread = 0;
+        }
         for (size_t p = p0; p < p1; p++) {
             const auto & wt = sl.weights[p];
             const size_t offs = wt.offs + (size_t) w.expert*wt.nb_expert;
@@ -920,6 +929,10 @@ void llama_moe_stream::worker_loop() {
                 ggml_backend_tensor_set(wt.cache, data, (size_t) w.slot*wt.nb_expert, wt.nb_expert);
             }
             nread += wt.nb_expert;
+        }
+        if (ok) {
+            break;
+        }
         }
 
         if (emulate_bytes_per_us > 0) {
@@ -956,9 +969,11 @@ void llama_moe_stream::worker_loop() {
             if (from_demand) { sl.lst.io_demand_n++; sl.lst.io_demand_start_us += t_start_wait; }
         }
 
-        if (!ok) {
-            load_failed = true;
-        } else if (still && --sl.slot_parts_left[w.slot] == 0) {
+        if (!ok && !io_error.exchange(true)) {
+            LLAMA_LOG_ERROR("%s: MoE expert streaming: expert %d read failed twice (errno %d); the next decode fails\n",
+                    __func__, w.expert, errno);
+        }
+        if (still && --sl.slot_parts_left[w.slot] == 0) {
             // the last of its weights: the expert is usable
             sl.slot_claimed[w.slot] = 0;
             sl.slot_state[w.slot] = LLAMA_MOE_STREAM_SLOT_RESIDENT;
@@ -2263,9 +2278,6 @@ void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * use
     if (any) {
         const int64_t t0 = ggml_time_us();
         mgr->cv_done.wait(lk, [&]{
-            if (mgr->load_failed) {
-                return true;
-            }
             for (int64_t i = 0; i < n; i++) {
                 if (first[i] != -1) { continue; }
                 const auto it = sl->expert_slot.find(ids[i]);
@@ -2275,9 +2287,6 @@ void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * use
             }
             return true;
         });
-        if (mgr->load_failed) {
-            GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-        }
         mgr->stats.t_stall_us += ggml_time_us() - t0;
         sl->lst.stall_us += ggml_time_us() - t0;
     }
@@ -2414,9 +2423,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         mgr->cv_pass.wait(lk, [&]{ return !mgr->pass_running && mgr->pass_q.empty(); });
     }
 
-    if (mgr->load_failed) {
-        GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-    }
 
     mgr->stats.n_calls++;
     // LLAMA_MOE_ROUTE_DUMP=<file> (analysis, 2026-11-10): every stop appends (layer, n_tokens, n_used, ids[n_used*n_tokens])
@@ -2564,9 +2570,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             while ((v = mgr->pick_victim_locked(*sl, sl->keep.data())) < 0) {
                 // every allowed slot is loading; wait for a commit and retry
                 mgr->cv_done.wait(lk);
-                if (mgr->load_failed) {
-                    GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-                }
             }
             if (!sl->seen[e]) {
                 mgr->stats.n_miss_cold++;
@@ -2653,9 +2656,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             sl->lst.ahead_n++;
         }
         mgr->cv_done.wait(lk, [&]{
-            if (mgr->load_failed) {
-                return true;
-            }
             for (const int32_t s : sl->demand_slots) {
                 if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_RESIDENT) {
                     return false;
@@ -2663,9 +2663,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
             }
             return true;
         });
-        if (mgr->load_failed) {
-            GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-        }
         mgr->stats.t_stall_us += ggml_time_us() - t0;
         if (cnt) {
             sl->lst.stall_us += ggml_time_us() - t0;
@@ -2823,9 +2820,6 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 int32_t v;
                 while ((v = pick_victim_locked(sl, sl.keep.data())) < 0) {
                     cv_done.wait(lk);
-                    if (load_failed) {
-                        GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-                    }
                 }
                 if (!sl.seen[e]) {
                     stats.n_miss_cold++;
@@ -2868,9 +2862,6 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
     if (waited) {
         const int64_t t0 = ggml_time_us();
         cv_done.wait(lk, [&]{
-            if (load_failed) {
-                return true;
-            }
             for (const int32_t s : sl.demand_slots) {
                 if (sl.slot_state[s] != LLAMA_MOE_STREAM_SLOT_RESIDENT) {
                     return false;
@@ -2878,9 +2869,6 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
             }
             return true;
         });
-        if (load_failed) {
-            GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-        }
         { const int64_t dt = ggml_time_us() - t0; stats.t_stall_wave_us += dt; sl.pf_stall_us += dt; }
     }
 
@@ -2965,9 +2953,6 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
     mgr->stats.t_wids_lock_us += t_locked - t_in;
     mgr->wave_gap_locked(t_in);
 
-    if (mgr->load_failed) {
-        GGML_ABORT("MoE expert streaming: expert load failed (I/O error)");
-    }
 
     mgr->stats.n_wave_calls++;
 

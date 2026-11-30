@@ -1903,6 +1903,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     //   iPhone: expert ids overwritten between prefill waves). Wait for it first
     if (model.moe_stream()) {
         ggml_backend_sched_synchronize(sched.get());
+        // an expert read failed (the previous ubatch ran with garbage in that slot): fail until the model is reloaded
+        if (model.moe_stream()->io_error.load()) {
+            LLAMA_LOG_ERROR("%s: MoE expert streaming: an expert read from disk failed; reload the model\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
     }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);

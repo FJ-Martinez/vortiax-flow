@@ -1768,6 +1768,9 @@ extern "C" {
 
     // false when the model does not stream experts
     LLAMA_API bool llama_moe_stream_get_stats(const struct llama_model * model, struct llama_moe_stream_stats * out);
+    // true when an expert read from disk failed twice: decodes fail from then on and the model must be reloaded
+    //   (a corrupt or truncated file, a disk error); the process is no longer aborted
+    LLAMA_API bool llama_moe_stream_io_failed(const struct llama_model * model);
     // after sampling `token` and before decoding it, refine the early layers of that next token with its embedding
     //   (LLAMA_MOE_PRED_TOKEN_FILE). Returns false when off or not loaded.
     LLAMA_API bool llama_moe_stream_hint_token(const struct llama_model * model, llama_token token);

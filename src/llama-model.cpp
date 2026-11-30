@@ -4586,6 +4586,10 @@ bool llama_moe_stream_get_stats(const llama_model * model, llama_moe_stream_stat
     return true;
 }
 
+bool llama_moe_stream_io_failed(const llama_model * model) {
+    return model && model->moe_stream() && model->moe_stream()->io_error.load();
+}
+
 int32_t llama_moe_stream_get_layer_stats(const llama_model * model, llama_moe_stream_layer_stats * out, int32_t n_max) {
     if (!model || !model->moe_stream()) {
         return 0;

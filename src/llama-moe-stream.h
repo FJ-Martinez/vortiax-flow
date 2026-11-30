@@ -714,7 +714,8 @@ struct llama_moe_stream {
     std::vector<std::thread> workers;
     bool workers_started = false;
     bool shutting_down   = false;
-    bool load_failed     = false;
+    // a read failed twice (worker_loop): the slots hold garbage, decode fails until the model is reloaded
+    std::atomic<bool> io_error{false};
 
     bool debug = false;
     // LLAMA_MOE_STREAM_EVLOG=tokFrom,tokTo - timed log of every prefetch pass and every router decision of the decode
