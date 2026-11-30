@@ -83,12 +83,21 @@ static bool ggml_metal_fusion_same_buffer(const ggml_tensor * a, const ggml_tens
     ggml_backend_buffer_t ba = a->view_src ? a->view_src->buffer : a->buffer;
     ggml_backend_buffer_t bb = b->view_src ? b->view_src->buffer : b->buffer;
 
-    if (ba != bb) {
-        return false;
-    }
+    // GGML_METAL_ADD_CHAIN_OLD=1 (diagnostic, 2026-11-30): the rule before upstream 115deee8e (STRUCTURAL did not check the
+    //   buffer, FULL compared the Metal buffers only)
+    static const bool add_chain_old = [] { const char * v = getenv("GGML_METAL_ADD_CHAIN_OLD"); return v && atoi(v) != 0; }();
+    if (add_chain_old) {
+        if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+            return true;
+        }
+    } else {
+        if (ba != bb) {
+            return false;
+        }
 
-    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
-        return true;
+        if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+            return true;
+        }
     }
 
     ggml_metal_buffer_t ca = (ggml_metal_buffer_t) ba->context;

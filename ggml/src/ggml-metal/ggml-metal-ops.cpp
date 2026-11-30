@@ -395,7 +395,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         if (is_concurrent && ctx->use_fusion()) {
             int n_fuse = 1;
             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
-            if (fusion) {
+            // GGML_METAL_FUSED_CONC_LAST=1 (diagnostic, 2026-11-30): only the last node, as before upstream f351f415d
+            static const bool conc_last = [] { const char * v = getenv("GGML_METAL_FUSED_CONC_LAST"); return v && atoi(v) != 0; }();
+            if (fusion && conc_last) {
+                is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + n_fuse - 1));
+            } else if (fusion) {
                 // every node of the group contributes sources and destinations, check all of them
                 for (int j = 0; j < n_fuse; ++j) {
                     if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
