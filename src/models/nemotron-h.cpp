@@ -223,29 +223,6 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
 
         struct ggml_tensor * inpSA = inpL;
 
-        // MoE expert streaming (2026-11-26): every MoE layer follows a Mamba or attention layer. That layer gets a
-        //   prefetch-only stop with the next MoE layer's selection scores from this layer's input (its own norm and router,
-        //   sigmoid + expert bias as the model ranks them), so the GPU runs the Mamba/attention layer while its experts
-        //   are read. Decode only. OFF by default (LLAMA_MOE_STREAM_NEMOTRON_PRED=1 turns it on): on the Mac with the iPhone 18
-        //   disk emulated it was slower (top-6: 15 % of the prefetches used, 3x the reads; top-1/2: 30-37 % used, 28,0 against
-        //   28,8 tok/s without it), the router of the next MoE layer on this layer's input predicts poorly in this model
-        static const bool nemo_pred = [] { const char * v = getenv("LLAMA_MOE_STREAM_NEMOTRON_PRED"); return v != nullptr && atoi(v) != 0; }();
-        if (nemo_pred && mstream && mstream->n_prefetch > 0 && n_tokens == 1 && il + 1 < n_layer &&
-                model.layers[il].ffn_gate_inp == nullptr && model.layers[il + 1].ffn_gate_inp != nullptr && mstream->layer(il + 1)) {
-            const auto & nx = model.layers[il + 1];
-            ggml_tensor * x  = build_norm(inpL, nx.attn_norm, NULL, LLM_NORM_RMS, il);
-            ggml_tensor * pl = build_lora_mm(nx.ffn_gate_inp, x);
-            if (nx.ffn_exp_probs_b) {
-                pl = ggml_add(ctx0, ggml_sigmoid(ctx0, pl), nx.ffn_exp_probs_b);
-            }
-            cb(pl, "ffn_moe_pred_dense", il);
-            ggml_set_output(pl);
-            ggml_tensor * pf = ggml_map_custom1(ctx0, pl, llama_moe_stream_prefetch_only, 1, mstream->dense_stop_for(il + 0));
-            ggml_set_output(pf);
-            cb(pf, "ffn_moe_prefetch_dense", il);
-            ggml_build_forward_expand(gf, pf);
-        }
-
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);

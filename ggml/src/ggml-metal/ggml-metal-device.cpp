@@ -1132,19 +1132,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
             {
-                // GGML_METAL_SMALL_MV=1: own kernel for one input column of an f32 activation and rows of at most 256 values
-                //   (8 lanes per row instead of 2 rows per simdgroup). Read on every choice, not once per process: the app
-                //   sets it only for the model that wants it, and other models must keep their kernels
-                const char * small_env = getenv("GGML_METAL_SMALL_MV");
-                const bool small_ok = small_env != nullptr && atoi(small_env) != 0 && ne11 == 1 && tsrc1 == GGML_TYPE_F32 &&
-                                      ne00 % 4 == 0 && ne00 <= 256 && op->src[0]->nb[0] == ggml_type_size(tsrc0) &&
-                                      op->src[1]->nb[0] == sizeof(float);
-                if (small_ok) {
-                    nsg = 4;
-                    nr0 = 16;
-                    nr1 = 1;
-                    suffix = "_small_short";
-                } else if (ne00 < 32) {
+                if (ne00 < 32) {
                     nsg = 1;
                     nr0 = std::min(ne01, 32);
                     nr1 = 32/nr0;
@@ -1664,18 +1652,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
 
     const bool iq3_bal = ggml_metal_iq3_balanced(tsrc0, split);
 
-    // GGML_METAL_MV_ID_GROUP=1: batches of more than one token read each IQ2_XXS / IQ2_S / IQ3_S expert once (kernel_mul_mv_id_grp)
-    //   GGML_METAL_MV_ID_GROUP=2: IQ2_XXS (const tables) and IQ2_S decode each distinct expert once for up to 3 tokens (_mc)
-    static const int mv_id_group = getenv("GGML_METAL_MV_ID_GROUP") != nullptr ? atoi(getenv("GGML_METAL_MV_ID_GROUP")) : 0;
-    const bool multi = op->src[2]->ne[1] > 1;
-    const bool grp = mv_id_group == 1 && multi &&
-        (tsrc0 == GGML_TYPE_IQ2_XXS || tsrc0 == GGML_TYPE_IQ2_S || tsrc0 == GGML_TYPE_IQ3_S);
-    const bool mc = mv_id_group == 2 && multi &&
-        ((tsrc0 == GGML_TYPE_IQ2_XXS && strcmp(suffix, "_ct") == 0) || tsrc0 == GGML_TYPE_IQ2_S);
     if (tsrc0 == GGML_TYPE_Q2_0 || tsrc0 == GGML_TYPE_Q5_0) {
         ggml_metal_mv_override(tsrc0, &nr0, &nsg);
     }
-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, grp ? "_grp" : mc ? "_mc" : "");
+    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d", base, nsg, split, iq3_bal);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

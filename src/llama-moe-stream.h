@@ -152,13 +152,6 @@ struct llama_moe_stream_layer {
     int64_t              step = 0;
     std::vector<int64_t> last_use_step; // [n_expert]
     std::vector<float>   prob_val;      // scratch: value of keeping each slot
-    // second-stage model of the one-layer-ahead pass (LLAMA_MOE_STREAM_RERANK_W): P and rank the n-3 / n-2 passes gave
-    //   each expert for this layer's next remap (valid while rr_s3/rr_s2 == step), and per expert the steps it was used and
-    //   the steps some pass predicted it with P >= 0.3 (bit k = step rr_mstep - k)
-    std::vector<float>    rr_p3, rr_p2;
-    std::vector<uint8_t>  rr_r3, rr_r2;
-    std::vector<int64_t>  rr_s3, rr_s2, rr_mstep;
-    std::vector<uint64_t> rr_use, rr_hi;
 
     // scratch for the remap callback
     std::vector<int32_t> uniq;
@@ -532,10 +525,6 @@ struct llama_moe_stream {
     int64_t stats_batch_max = 1; // LLAMA_MOE_STREAM_STATS_BATCH_MAX=N: the per-layer counters also count ubatches of up to N tokens
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     float   purge_p = 0.0f; // LLAMA_MOE_STREAM_PURGE: drop queued farther-pass prefetches a nearer pass finds below this P
-    // LLAMA_MOE_STREAM_RERANK_W = 24 weights: the one-layer-ahead pass replaces its P(used) with a logistic model over what
-    //   the n-3, n-2 and n-1 passes gave each candidate plus its recent history (layers >= rerank_from); empty = off
-    std::vector<float> rerank_w;
-    int32_t rerank_from = 3;
     int32_t cold_guard = 0; // set by the caller for one pass
     // prediction kinds for the ranking diagnostics (LLAMA_MOE_PRED_RECALL=1 prints a table when the model is freed)
     enum { PK_N1 = 0, PK_N2, PK_N3, PK_X, PK_T, PK_COUNT };

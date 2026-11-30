@@ -460,23 +460,12 @@ void llama_model_flint::graph::build_stream_pred(ggml_tensor * ffn_inp, int il, 
 ggml_tensor * llama_model_flint::graph::build_stream_moe(ggml_tensor * cur, int il) {
     const auto & layer = model.layers[il];
 
-    // LLAMA_MOE_FLINT_SHEXP_MERGE=1: gate+up of the shared expert as one matrix in decode (same text). Off by default: on the
-    //   Mac (M1 Pro) the two matrices overlapped with the stop are ~1.2 ms/token faster
-    static const bool shexp_merge = [] { const char * v = getenv("LLAMA_MOE_FLINT_SHEXP_MERGE"); return v != nullptr && atoi(v) != 0; }();
-    ggml_tensor * ffn_shexp = nullptr;
-    if (ggml_tensor * gate_up = shexp_merge && n_tokens <= flint_small_merge_max() ? mstream->shexp_gate_up_for(il) : nullptr) {
-        ggml_tensor * gu = build_lora_mm(gate_up, cur);
-        cb(gu, "ffn_gate_up_shexp", il);
-        gu = ggml_swiglu(ctx0, gu);
-        cb(gu, "ffn_swiglu", il);
-        ffn_shexp = build_lora_mm(layer.ffn_down_shexp, gu);
-    } else {
-        ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, NULL,
-                layer.ffn_gate_shexp, NULL,
-                layer.ffn_down_shexp, NULL,
-                NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    }
+    // (gate+up of the shared expert as one matrix was slower on the Mac: the two matrices overlap with the stop)
+    ggml_tensor * ffn_shexp = build_ffn(cur,
+            layer.ffn_up_shexp, NULL,
+            layer.ffn_gate_shexp, NULL,
+            layer.ffn_down_shexp, NULL,
+            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(ffn_shexp, "ffn_shexp", il);
 
     // router logits (passed to build_moe_ffn as probs_in): with an f32 router, its bf16 copy in decode (the same

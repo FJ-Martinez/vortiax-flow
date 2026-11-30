@@ -236,23 +236,6 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     }
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
     if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
-    if (const char * rw = std::getenv("LLAMA_MOE_STREAM_RERANK_W")) {
-        std::vector<float> w;
-        for (const char * q = rw; *q; ) {
-            char * end = nullptr;
-            const float v = std::strtof(q, &end);
-            if (end == q) { break; }
-            w.push_back(v);
-            q = (*end == ',') ? end + 1 : end;
-        }
-        if (w.size() == 24) {
-            rerank_w = w;
-            LLAMA_LOG_INFO("%s: one-layer-ahead P from the second-stage model (LLAMA_MOE_STREAM_RERANK_W)\n", __func__);
-        } else {
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_STREAM_RERANK_W needs 24 weights, got %zu: ignored\n", __func__, w.size());
-        }
-    }
-    if (const char * rf = std::getenv("LLAMA_MOE_STREAM_RERANK_FROM")) { rerank_from = std::max(0, std::atoi(rf)); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
     if (const char * tb = std::getenv("LLAMA_MOE_STREAM_TWO_BATCH")) { two_batch = std::atoi(tb) != 0; }
     // LLAMA_MOE_STREAM_TWO_BATCH_APPS=a-b,c,... (2026-11-23): two batches only at these applications (execution positions
@@ -671,12 +654,6 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_last_use.resize(n_slots, 0);
         sl->route_hotness.resize(n_expert, 0);
         sl->last_use_step.assign(n_expert, INT64_MIN / 2);
-        if (!rerank_w.empty()) {
-            sl->rr_p3.assign(n_expert, 0.0f); sl->rr_p2.assign(n_expert, 0.0f);
-            sl->rr_r3.assign(n_expert, 40);   sl->rr_r2.assign(n_expert, 40);
-            sl->rr_s3.assign(n_expert, -1);   sl->rr_s2.assign(n_expert, -1);
-            sl->rr_mstep.assign(n_expert, 0); sl->rr_use.assign(n_expert, 0); sl->rr_hi.assign(n_expert, 0);
-        }
         sl->seen         .resize(n_expert, 0);
         sl->keep         .resize(n_slots, 0);
         sl->slot_prefetched.resize(n_slots, 0);
@@ -1530,15 +1507,6 @@ void llama_moe_stream::idle_promote_locked() {
 
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
-// second-stage model: move an expert's history masks to step s (bit 0 = step s)
-static inline void moe_rr_advance(llama_moe_stream_layer & sl, int32_t e, int64_t s) {
-    const int64_t d = s - sl.rr_mstep[e];
-    if (d <= 0) { return; }
-    sl.rr_use[e] = d >= 64 ? 0 : sl.rr_use[e] << d;
-    sl.rr_hi[e]  = d >= 64 ? 0 : sl.rr_hi[e]  << d;
-    sl.rr_mstep[e] = s;
-}
-
 void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
     const int32_t max_issue = 16;
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
@@ -1573,49 +1541,6 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         int32_t j = i - 1;
         while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
         cand_e[j + 1] = e; cand_p[j + 1] = p;
-    }
-
-    // second-stage model (LLAMA_MOE_STREAM_RERANK_W): the farther passes leave what they saw; the nearest one rescores its
-    //   candidates with it and with each expert's recent history (same features as tools/predictor/study_rerank_candidates.py)
-    if (!rerank_w.empty() && !sl.rr_p3.empty() && (int32_t) sl.il >= rerank_from) {
-        for (int32_t i = 0; i < nc; i++) {
-            const int32_t e = cand_e[i];
-            if (horizon == 3) { sl.rr_p3[e] = cand_p[i]; sl.rr_r3[e] = (uint8_t) i; sl.rr_s3[e] = sl.step; }
-            if (horizon == 2) { sl.rr_p2[e] = cand_p[i]; sl.rr_r2[e] = (uint8_t) i; sl.rr_s2[e] = sl.step; }
-            if (cand_p[i] >= 0.3f) { moe_rr_advance(sl, e, sl.step); sl.rr_hi[e] |= 1; }
-        }
-        if (horizon == 1) {
-            const float * w = rerank_w.data();
-            const bool attn = sl.il % 4 == 3;
-            for (int32_t i = 0; i < nc; i++) {
-                const int32_t e = cand_e[i];
-                const bool h3 = sl.rr_s3[e] == sl.step, h2 = sl.rr_s2[e] == sl.step;
-                const float p3 = h3 ? sl.rr_p3[e] : 0.0f, p2 = h2 ? sl.rr_p2[e] : 0.0f, p1 = cand_p[i];
-                const float r3 = h3 ? sl.rr_r3[e] : 40.0f, r2 = h2 ? sl.rr_r2[e] : 40.0f, r1 = (float) i;
-                const int64_t d = sl.step - sl.rr_mstep[e];
-                const uint64_t use = d >= 64 ? 0 : sl.rr_use[e] << d, hi = d >= 64 ? 0 : sl.rr_hi[e] << d;
-                const float since = (float) std::min<int64_t>(99, sl.step - sl.last_use_step[e]);
-                const float fp = (float) __builtin_popcountll(hi & ~use & 0x1FFFFFFFEull);
-                const float tp = (float) __builtin_popcountll(hi & use & 0x1FFFFFFFEull);
-                const float f[23] = {
-                    p3, h3 ? logf(std::max(p3, 1e-3f)) : 0.0f, h3 ? 1.0f : 0.0f, r3 / 40.0f,
-                    p2, h2 ? logf(std::max(p2, 1e-3f)) : 0.0f, h2 ? 1.0f : 0.0f, r2 / 40.0f,
-                    p1, logf(std::max(p1, 1e-3f)), 1.0f, std::min(r1, 40.0f) / 40.0f,
-                    p1 * p3, p1 * p2, p2 * p3, attn ? 1.0f : 0.0f,
-                    since == 1.0f ? 1.0f : 0.0f, (float) __builtin_popcountll(use & 0x1Eull) / 4.0f,
-                    (float) __builtin_popcountll(use & 0x1FFFEull) / 16.0f, log1pf(since), log1pf(fp), log1pf(tp), log1pf(fp) - log1pf(tp) };
-                float z = w[23];
-                for (int k = 0; k < 23; k++) { z += w[k] * f[k]; }
-                cand_p[i] = sigmoidf_(z);
-                sl.pass_p[e] = cand_p[i];
-            }
-            for (int32_t i = 1; i < nc; i++) {   // re-sort by the new P
-                const int32_t e = cand_e[i]; const float p = cand_p[i];
-                int32_t j = i - 1;
-                while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
-                cand_e[j + 1] = e; cand_p[j + 1] = p;
-            }
-        }
     }
 
     if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
@@ -2501,7 +2426,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     for (const int32_t e : sl->uniq) {
         sat_inc(sl->route_hotness[e]);
         sl->last_use_step[e] = sl->step;
-        if (!sl->rr_use.empty()) { moe_rr_advance(*sl, e, sl->step); sl->rr_use[e] |= 1; }
     }
     sl->step++;
     if (decode1) { mgr->recall_remap_locked(*sl); }
@@ -2838,7 +2762,8 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
 
     // best-effort preload of the next wave so its loads overlap this wave's compute; never waits,
     //   whatever cannot be reserved now simply becomes the next wave's demand load
-    if (std::getenv("LLAMA_MOE_STREAM_NO_PRELOAD") == nullptr) {
+    static const bool preload = std::getenv("LLAMA_MOE_STREAM_NO_PRELOAD") == nullptr;   // read once (it was read per wave)
+    if (preload) {
         for (size_t i = nfirst; i < nfirst + ncount; i++) {
             const int32_t e = sl.uniq[i];
             if (sl.expert_slot.find(e) != sl.expert_slot.end()) {
