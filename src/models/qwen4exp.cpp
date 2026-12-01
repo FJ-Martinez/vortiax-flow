@@ -1549,7 +1549,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ms != nullptr && ms->disk_rows.on);
         row_bytes.resize(idx.size()*ms->disk_rows.row_size);
         if (!ms->read_disk_rows(idx.data(), idx.size(), row_bytes.data())) {
-            GGML_ABORT("PLE n-gram table: failed to read %zu rows from disk", idx.size());
+            // as a failed expert read: zeros for this ubatch, io_error makes the next decode fail (the app reloads the model)
+            std::fill(row_bytes.begin(), row_bytes.end(), 0);
+            if (!ms->io_error.exchange(true)) {
+                LLAMA_LOG_ERROR("%s: PLE n-gram table: failed to read %zu rows from disk; the next decode fails\n", __func__, idx.size());
+            }
         }
         ggml_backend_tensor_set(data, row_bytes.data(), 0, row_bytes.size());
         for (size_t i = 0; i < idx.size(); ++i) {
@@ -1611,7 +1615,11 @@ static void qwen4exp_ple_read_rows(ggml_tensor * dst, int ith, int nth, void * u
     llama_moe_stream * ms = (llama_moe_stream *) userdata;
     const ggml_tensor * ids = dst->src[0];
     if (!ms->read_disk_rows((const int32_t *) ids->data, (size_t) ids->ne[0], (uint8_t *) dst->data)) {
-        GGML_ABORT("PLE n-gram table: failed to read %lld rows from disk", (long long) ids->ne[0]);
+        // as a failed expert read: zeros for this ubatch, io_error makes the next decode fail (the app reloads the model)
+        memset(dst->data, 0, ggml_nbytes(dst));
+        if (!ms->io_error.exchange(true)) {
+            LLAMA_LOG_ERROR("%s: PLE n-gram table: failed to read %lld rows from disk; the next decode fails\n", __func__, (long long) ids->ne[0]);
+        }
     }
 }
 

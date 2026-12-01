@@ -684,7 +684,19 @@ void llama_model_kolibri1::graph::build_stream_pred(ggml_tensor * ffn_inp, int i
             mstream_pred_logits = ggml_view_1d(ctx0, mstream_pred_logits, mstream_pred_logits->ne[0] - mstream->pred_reuse_stacked_for(il), 0);
         }
         if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
-            mstream_pred_logits = ggml_add(ctx0, mstream_pred_logits, fbias);
+            // the bias covers the prediction rows only: with reuse rows stacked after them (probability policy, the host op
+            //   splits them off) it goes on the prediction rows and the reuse rows are passed on as they are
+            const int64_t nr = mstream_pred_logits->ne[0] - fbias->ne[0];
+            if (nr > 0) {
+                const int64_t np = fbias->ne[0];
+                ggml_tensor * pv = ggml_cont(ctx0, ggml_view_2d(ctx0, mstream_pred_logits, np, mstream_pred_logits->ne[1],
+                        mstream_pred_logits->nb[1], 0));
+                ggml_tensor * rv = ggml_cont(ctx0, ggml_view_2d(ctx0, mstream_pred_logits, nr, mstream_pred_logits->ne[1],
+                        mstream_pred_logits->nb[1], np*ggml_element_size(mstream_pred_logits)));
+                mstream_pred_logits = ggml_concat(ctx0, ggml_add(ctx0, pv, fbias), rv, 0);
+            } else {
+                mstream_pred_logits = ggml_add(ctx0, mstream_pred_logits, fbias);
+            }
         }
         cb(mstream_pred_logits, "ffn_moe_pred_fused", il);
         if (il == mstream->l0_from && mstream->pred_xtok != nullptr && n_tokens == 1) {
@@ -702,6 +714,8 @@ void llama_model_kolibri1::graph::build_stream_pred(ggml_tensor * ffn_inp, int i
             logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, hparams.n_expert, logits->ne[1], logits->nb[1], 0));
         }
         if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
+            // only the n-1 part of the bias (it also has the n-2/n-3 targets when the fused matrix stacks them)
+            if (fbias->ne[0] > logits->ne[0]) { fbias = ggml_view_1d(ctx0, fbias, logits->ne[0], 0); }
             logits = ggml_add(ctx0, logits, fbias);
         }
         cb(logits, "ffn_moe_pred_logits_fused", il);
