@@ -1223,8 +1223,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ2_XXS;
                 nr0 = N_R0_IQ2_XXS;
-                smem = 256*8+128;
                 suffix = ggml_metal_iq2xxs_suffix();
+                smem = suffix[0] != '\0' ? 16 : 256*8+128;   // _ct reads its tables from constant memory: the minimum (it declares the argument)
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
@@ -1545,8 +1545,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ2_XXS;
                 nr0 = N_R0_IQ2_XXS;
-                smem = 256*8+128;
                 suffix = ggml_metal_iq2xxs_suffix();
+                smem = suffix[0] != '\0' ? 16 : 256*8+128;   // _ct reads its tables from constant memory: the minimum (it declares the argument)
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {

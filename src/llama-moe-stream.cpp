@@ -445,7 +445,7 @@ llama_moe_stream::~llama_moe_stream() {
     if (pc_thread.joinable()) {
         pc_thread.join();
     }
-    for (auto * f : { &pc_f2, &pc_f3 }) {
+    for (auto * f : { &pc_f2, &pc_f3, &pc_fr }) {
         if (f->map) { munmap(f->map, f->size); }
     }
 }
