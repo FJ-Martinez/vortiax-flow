@@ -1192,6 +1192,9 @@ struct llm_graph_context {
     //   layer's host op takes it as src[8], so the GPU never runs past that point before the CPU has finished it (otherwise
     //   the CPU could write its output after the graph ends, into memory the next graph reuses)
     mutable ggml_tensor * mstream_static_pending = nullptr;
+    // MoE expert streaming: a per-tensor weight scale of 1 for the expert products of a streamed layer whose type needs one
+    //   (NVFP4, FP8: ggml_mul_mat_id_ext requires it); the per-expert scales are applied after the product. One per graph
+    mutable ggml_tensor * mstream_unit_scale = nullptr;
 
     const llama_hadamard * hdmd;
 

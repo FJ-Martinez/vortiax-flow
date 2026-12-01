@@ -1,3 +1,4 @@
+#include "llama-moe-stream.h"
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
@@ -81,7 +82,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -96,7 +97,18 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
 
     // output
-    output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids), as in qwen35moe: with expert
+    //   streaming only those rows are resident and the full head is never loaded
+    const auto * w_kept = ml.get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_padded}, TENSOR_SKIP);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_padded}, 0);
+    }
     prec_policy.set_acc(output, GGML_PREC_F32);
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
@@ -259,15 +271,25 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     return out;
 }
 
+// the loop controllers stored in bf16 by the repacker from weights that are exact in bf16 (the checkpoint has them in bf16):
+//   bf16 in decode (the mat-vec kernel sums as the f32 one), cast to f32 for several tokens (the matrix-matrix bf16 kernel
+//   would round the activations), so the result is that of the f32 weights
+ggml_tensor * llama_model_inkling2::graph::mm_exact16(ggml_tensor * w, ggml_tensor * cur) {
+    if (w->type == GGML_TYPE_BF16 && cur->ne[1] > 1) {
+        w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    }
+    return build_lora_mm(w, cur);
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
     // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
     ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    gate = mm_exact16(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain   = ggml_tanh(ctx0, mm_exact16(loop.ctrl_gain[ctrl],   gate));
+    ggml_tensor * forget = ggml_tanh(ctx0, mm_exact16(loop.ctrl_forget[ctrl], gate));
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
@@ -349,10 +371,33 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+        // one token: the output gate and Q in one matmul over the same bytes (the streaming loader's alias of the two
+        //   matrices, back to back in the GGUF), K and V too when they share the input; each row as before, same result.
+        //   LLAMA_MOE_PROJ_MERGE=0: separate
+        ggml_tensor * gate_logits = nullptr;
+        ggml_tensor * Qcur = nullptr;
+        ggml_tensor * Kraw = nullptr;
+        ggml_tensor * Vraw = nullptr;
+        if (ggml_tensor * gq = n_tokens == 1 && mstream ? mstream->gate_q_for(il) : nullptr) {
+            ggml_tensor * both = build_lora_mm(gq, inputs[0]);
+            const int64_t n_g = layer.wqkv_gate->ne[1];
+            gate_logits = ggml_view_2d(ctx0, both, n_g, 1, both->nb[1], 0);
+            Qcur        = ggml_view_2d(ctx0, both, layer.wq->ne[1], 1, both->nb[1], n_g*ggml_element_size(both));
+        } else {
+            Qcur = build_lora_mm(layer.wq, inputs[0]);
+        }
+        if (ggml_tensor * kv = n_tokens == 1 && mstream && inputs[1] == inputs[2] ? mstream->kv_for(il) : nullptr) {
+            ggml_tensor * both = build_lora_mm(kv, inputs[1]);
+            const int64_t n_k = layer.wk->ne[1];
+            Kraw = ggml_view_2d(ctx0, both, n_k, 1, both->nb[1], 0);
+            Vraw = ggml_view_2d(ctx0, both, layer.wv->ne[1], 1, both->nb[1], n_k*ggml_element_size(both));
+        } else {
+            Kraw = build_lora_mm(layer.wk, inputs[1]);
+            Vraw = build_lora_mm(layer.wv, inputs[2]);
+        }
+        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
@@ -389,7 +434,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate_logits ? gate_logits : build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }
@@ -412,6 +457,36 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
+    // MoE expert streaming (decode): the router of the next layer application, on this one's FFN input normalized with
+    //   that layer's norm, predicts its experts; the stop of this layer prefetches them (looped: the next application
+    //   in execution order, llama_moe_stream::app_order)
+    if (mstream && mstream->n_prefetch > 0 && n_tokens == 1 && !mstream->app_order.empty() &&
+            (size_t) il < mstream->app_index.size() && mstream->app_index[il] >= 0 &&
+            mstream->app_index[il] + 1 < (int32_t) mstream->app_order.size()) {
+        const int32_t t  = mstream->app_order[mstream->app_index[il] + 1];
+        const int32_t ts = mstream->app_slot[mstream->app_index[il] + 1];   // slot of the target application
+        const auto & lt = model.layers[t];
+        if (mstream->layer(t) != nullptr && lt.ffn_gate_inp != nullptr) {
+            // learned n-1 of that application (LLAMA_MOE_PRED_ROUTER_FILE, indexed by slot), else the router copy
+            ggml_tensor * w = mstream->pred_router_for(ts) ? mstream->pred_router_for(ts) : mstream->pred_router_for(t);
+            ggml_tensor * logits = build_lora_mm(w ? w : lt.ffn_gate_inp, build_norm(ffn_inp, lt.ffn_norm, nullptr, LLM_NORM_RMS, il));
+            if (lt.ffn_exp_probs_b != nullptr) {
+                logits = ggml_add(ctx0, ggml_sigmoid(ctx0, logits), lt.ffn_exp_probs_b);
+            }
+            cb(logits, "ffn_moe_pred_logits", il);
+            if (mstream->prob_policy && mstream->cpu_topk) {
+                mstream_pred = logits;   // softmax and top-k in the host op
+            } else if (mstream->prob_policy) {
+                const int64_t n_cand = std::min<int64_t>(llama_moe_stream::prob_candidates, logits->ne[0]);
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, n_cand);
+                ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+                mstream_pred_p = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, probs->ne[0], probs->ne[1]), mstream_pred), n_cand, n_tokens);
+            } else {
+                mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+            }
+        }
+    }
+
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             nullptr,
@@ -426,6 +501,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             il,
             nullptr,
             layer.ffn_gate_up_exps);
+    mstream_pred = nullptr;
+    mstream_pred_p = nullptr;
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);
@@ -452,6 +529,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     res->t_embd = cur;
 
     // lm_head
+    // pruned head (output.kept, see qwen35moe): kept logits over -inf for the rest of the vocabulary, or compact logits
+    //   (also while sizing the memory without allocating: the head has the kept rows but vocab_head is not set yet)
+    const bool pruned = model.output->ne[1] < hparams.n_vocab_unpadded;
     cur = build_lora_mm(model.output, cur);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
@@ -460,14 +540,21 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (pruned) {
+        if (!vocab_compact && mstream && mstream->vocab_head == model.output) {
+            cur = build_pruned_head_full(cur);
+        }
+    } else {
+        // drop the padded vocabulary
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    vocab_compact = params.vocab_compact;
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;

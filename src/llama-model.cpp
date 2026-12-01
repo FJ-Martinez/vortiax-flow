@@ -1837,16 +1837,18 @@ static bool llama_moe_stream_is_exps(llm_tensor tensor) {
 // like select_weight_buft, but only consider each device's default buffer type: extra buffer
 //   types (e.g. CPU weight repacking) may not support the partial writes that slot-wise expert
 //   cache updates require
-static ggml_backend_buffer_type_t llama_moe_stream_select_buft(const llama_hparams & hparams, ggml_tensor * meta, const buft_list_t * buft_list) {
+// scale_meta: the weight's quant scale (<name>.scale), which MUL_MAT_ID needs for the types that carry one (NVFP4, FP8)
+static ggml_backend_buffer_type_t llama_moe_stream_select_buft(const llama_hparams & hparams, ggml_tensor * meta,
+        const ggml_tensor * scale_meta, const buft_list_t * buft_list) {
     for (const auto & [dev, buft] : *buft_list) {
         if (buft != ggml_backend_dev_buffer_type(dev)) {
             continue;
         }
-        if (weight_buft_supported(hparams, meta, nullptr, GGML_OP_MUL_MAT_ID, buft, dev)) {
+        if (weight_buft_supported(hparams, meta, scale_meta, GGML_OP_MUL_MAT_ID, buft, dev)) {
             return buft;
         }
     }
-    return select_weight_buft(hparams, meta, nullptr, GGML_OP_MUL_MAT_ID, buft_list);
+    return select_weight_buft(hparams, meta, scale_meta, GGML_OP_MUL_MAT_ID, buft_list);
 }
 
 static bool llama_moe_stream_is_exps_name(const std::string & name) {
@@ -3897,7 +3899,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
                 tn, ne, flags | TENSOR_STREAMED);
 
-            ggml_backend_buffer_type_t buft = llama_moe_stream_select_buft(hparams, w->tensor, buft_list_layer);
+            const ggml_tensor * scale_meta = nullptr;
+            if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
+                scale_meta = ml.get_tensor_meta((name.substr(0, name.size() - 7) + ".scale").c_str());
+            }
+            ggml_backend_buffer_type_t buft = llama_moe_stream_select_buft(hparams, w->tensor, scale_meta, buft_list_layer);
             if (buft == nullptr) {
                 throw std::runtime_error(format("failed to find a buffer type for streamed tensor %s", name.c_str()));
             }

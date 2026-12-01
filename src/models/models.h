@@ -2701,7 +2701,7 @@ struct llama_model_inkling2 : public llama_model_base {
     protected:
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
-        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) { vocab_compact = params.vocab_compact; }
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();

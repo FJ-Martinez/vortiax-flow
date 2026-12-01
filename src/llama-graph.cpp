@@ -1984,7 +1984,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_mul_mat_id_ext(ctx0, moe_cache->get_experts(w), cur_mm, slots,
             w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr,
             x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr) :
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, slots, nullptr, x_s);
+        ggml_mul_mat_id_ext(ctx0, w, cur_mm, slots, ggml_needs_scale(w->type) ? [&] {
+            if (mstream_unit_scale == nullptr) {
+                mstream_unit_scale = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 1.0f);
+            }
+            return mstream_unit_scale;
+        }() : nullptr, x_s);
     GGML_ASSERT(!streamed_slots || x_s == nullptr || x_s->ne[0] == 1); // a per-expert input scale would be read at the slots
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -4792,6 +4797,34 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    // Vortiax: the bias goes into the mask, one mask per head built by one op (ggml_rel_bias_mask) from the bias table by
+    //   distance, in F32 and rounded once to F16 for flash attention (Metal has no flash attention with an indexed bias:
+    //   without this the whole model runs without it). VX_INKLING_REL_FUSED=0: the indexed bias of llama.cpp
+    if (rel_bias_fused() && bias != nullptr && cparams.flash_attn) {
+        ggml_tensor * kq_mask = attn_mask.raw;
+        // bias = table - sinks [1, n_head, n_tokens] with table = W padded by one zero row x r: the gather does the SUB (same
+        //   expression) and reads 0 past the rows of W x r, so neither the PAD nor the SUB are separate kernels;
+        //   VX_REL_BIAS_SINK=0: as written
+        static const bool sink_fused = [] { const char * v = getenv("VX_REL_BIAS_SINK"); return v == nullptr || atoi(v) != 0; }();
+        ggml_tensor * table = bias->op == GGML_OP_SUB ? bias->src[0] : nullptr;
+        ggml_tensor * sk    = bias->op == GGML_OP_SUB ? bias->src[1] : nullptr;
+        if (sink_fused && table && sk->type == GGML_TYPE_F32 && ggml_is_contiguous(sk) && ggml_is_contiguous(table) &&
+                sk->ne[0] == 1 && sk->ne[1] == table->ne[1] && sk->ne[2] == table->ne[2] && sk->ne[3] == 1 && table->ne[3] == 1) {
+            ggml_tensor * pad = table->op == GGML_OP_MUL_MAT ? table->src[0] : nullptr;
+            const int32_t * pp = pad ? (const int32_t *) pad->op_params : nullptr;
+            if (pad && pad->op == GGML_OP_PAD && pp[0] == 0 && pp[1] == 0 && pp[2] == 0 && pp[3] == 1 && pp[8] == 0 &&
+                    pad->ne[0] == pad->src[0]->ne[0] && pad->ne[2] == pad->src[0]->ne[2] && pad->ne[3] == pad->src[0]->ne[3]) {
+                table = ggml_mul_mat(ctx0, pad->src[0], table->src[1]);
+            }
+            kq_mask = ggml_rel_bias_mask_sink(ctx0, table, bias_idxs, kq_mask, sk, GGML_TYPE_F16);
+        } else {
+            kq_mask = ggml_rel_bias_mask(ctx0, bias, bias_idxs, kq_mask, GGML_TYPE_F16);
+        }
+        cb(kq_mask, "kq_mask_rel_pos", il);
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr,
+                sinks, nullptr, kq_scale, il, nullptr, nullptr);
+    }
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);
