@@ -2696,6 +2696,7 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
         ggml_tensor * mm_exact16(ggml_tensor * w, ggml_tensor * cur);
+        ggml_tensor * mix_col(ggml_tensor * mixed, int64_t j);
         bool vocab_compact = false;   // compact logits of the pruned head (llm_graph_params::vocab_compact)
 
     protected:

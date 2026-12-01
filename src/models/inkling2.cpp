@@ -212,9 +212,35 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+
+    // Vortiax: one token, softmax + transposed copy + weighted sum in one op (ggml_depth_mix, the expressions of the mat-vec
+    //   of short rows: a plain sum in order). It gives [n_embd, n_queries]; the upstream layout is [n_queries, n_embd,
+    //   n_tokens]: with one query the same memory, with several a transposed view, which mix_col reads row by row.
+    //   Off by default (VX_INKLING_DEPTH_MIX=1 turns it on): upstream now multiplies with the scores as src0 (396ed2cce), a
+    //   different sum order, and the text changes with long prompts (2026-12-01; it was exact against the old order)
+    static const bool depth_fused = [] { const char * v = getenv("VX_INKLING_DEPTH_MIX"); return v != nullptr && atoi(v) != 0; }();
+    if (depth_fused && n_tokens == 1 && states->ne[1] <= 32 && ggml_is_contiguous(states)) {
+        ggml_tensor * out = ggml_depth_mix(ctx0, ggml_reshape_2d(ctx0, scores, scores->ne[0], scores->ne[1]),
+                ggml_reshape_2d(ctx0, states, n_embd, states->ne[1]), 1.0f/sqrtf(n_embd));
+        return out->ne[1] == 1 ? ggml_reshape_3d(ctx0, out, 1, n_embd, 1) : ggml_transpose(ctx0, out);
+    }
+
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
     return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+}
+
+// column j of a mix() result as [n_embd, n_tokens]: a row of the fused depth mix as it is (contiguous), else the copy of
+//   upstream
+ggml_tensor * llama_model_inkling2::graph::mix_col(ggml_tensor * mixed, int64_t j) {
+    if (mixed->op == GGML_OP_TRANSPOSE && mixed->src[0]->op == GGML_OP_DEPTH_MIX) {
+        ggml_tensor * dm = mixed->src[0];
+        return ggml_view_2d(ctx0, dm, n_embd, 1, dm->nb[1], j*dm->nb[1]);
+    }
+    if (mixed->ne[0] == 1 && ggml_is_contiguous(mixed)) {
+        return ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);   // one query: already [n_embd, n_tokens] in memory
+    }
+    return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], j*mixed->nb[0])), n_embd, n_tokens);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -238,6 +264,20 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+
+    // Vortiax: one token, one sequence, static taps: concat + state store + ssm_conv + add + scale in one op
+    //   (ggml_short_conv_step, the same expressions), which also writes the new state where build_conv_state_store would;
+    //   VX_INKLING_CONV_FUSED=0: the ops
+    static const bool conv_fused = [] { const char * v = getenv("VX_INKLING_CONV_FUSED"); return v == nullptr || atoi(v) != 0; }();
+    if (conv_fused && !dynamic && n_seq_tokens == 1 && n_seqs == 1 && n_conv == 4 && cparams.n_rs_seq == 0 &&
+            ggml_is_contiguous(cur) && cur->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32) {
+        const size_t cell_offs = inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state);
+        ggml_tensor * cell = ggml_view_1d(ctx0, state, (n_conv - 1)*n_channels, cell_offs);
+        ggml_tensor * p2   = ggml_view_2d(ctx0, history, n_conv - 1, n_channels, history->nb[1], offset*history->nb[1]);
+        ggml_tensor * out  = ggml_short_conv_step(ctx0, ggml_reshape_2d(ctx0, cur, n_channels, 1), p2, weight, cell, 1.0f/sqrtf(n_conv + 1));
+        ggml_build_forward_expand(gf, out);
+        return out;
+    }
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
@@ -282,14 +322,35 @@ ggml_tensor * llama_model_inkling2::graph::mm_exact16(ggml_tensor * w, ggml_tens
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
+// VX_INKLING_LOOP_MIX=0: the loop controllers with the separate ops (norm, concat, tanh, products, sums)
+static bool inkling_loop_fused() {
+    static const bool v = [] { const char * e = getenv("VX_INKLING_LOOP_MIX"); return e == nullptr || atoi(e) != 0; }();
+    return v;
+}
+
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
-    // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
-    gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+    const bool fused = inkling_loop_fused() && ggml_is_contiguous(cur) && ggml_is_contiguous(message) &&
+                       cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32;
+    ggml_tensor * gate = nullptr;
+    if (fused && cur->ne[0] % 4 == 0) {
+        // Vortiax: the two norms and the concat in one op (ggml_rms_norm_cat, the same per-row reductions)
+        gate = ggml_rms_norm_cat(ctx0, cur, message, 1e-6f);
+    } else {
+        // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
+        gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
+        gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+    }
     gate = mm_exact16(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, mm_exact16(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, mm_exact16(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain   = mm_exact16(loop.ctrl_gain[ctrl],   gate);
+    ggml_tensor * forget = mm_exact16(loop.ctrl_forget[ctrl], gate);
+
+    if (fused) {
+        // Vortiax: the tanh, products and sums in one op (ggml_loop_mix, the same expressions)
+        return ggml_loop_mix(ctx0, cur, message, gain, forget);
+    }
+    gain   = ggml_tanh(ctx0, gain);
+    forget = ggml_tanh(ctx0, forget);
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
@@ -331,7 +392,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        return mix_col(messages, ctrl);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -345,7 +406,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+            // Vortiax: a SWA layer mixes one input, one copy for the three
+            inputs[j] = is_swa && j > 0 ? inputs[0] : mix_col(mixed, is_swa ? 0 : j);
         }
     }
 
