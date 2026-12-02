@@ -729,6 +729,11 @@ struct llama_moe_stream {
     //   the old order (sure before doubtful, nearer layer first inside each class). Workers take the first item they may
     //   start (a doubtful one is skipped while prio_low_max are reading).
     bool    edf = true;
+    // VX_EDF_PROMOTE_PARTS (on): a doubtful load found sure later is promoted with all its live items, also the gate/up/down
+    //   parts of a load already started, and a worker is woken; before only a whole load not yet claimed was promoted
+    bool    edf_promote_parts = true;
+    // VX_EDF_PICK_PRUNE (on): the pick drops stale items (purged or passed loads) instead of scanning them every time
+    bool    edf_pick_prune = true;
     int32_t cur_il = 0; // next layer to be decided (the latest remap's layer + 1)
     int32_t deadline_of(const llama_moe_stream_work & w) const {
         const int32_t n = (int32_t) layers.size();

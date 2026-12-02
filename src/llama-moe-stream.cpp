@@ -293,6 +293,12 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * ed = std::getenv("LLAMA_MOE_STREAM_EDF")) {
         edf = std::atoi(ed) != 0;
     }
+    if (const char * pp = std::getenv("VX_EDF_PROMOTE_PARTS")) {
+        edf_promote_parts = std::atoi(pp) != 0;
+    }
+    if (const char * pr = std::getenv("VX_EDF_PICK_PRUNE")) {
+        edf_pick_prune = std::atoi(pr) != 0;
+    }
     if (const char * ev = std::getenv("LLAMA_MOE_STREAM_EVLOG")) {
         long long a = 0, b = -1;
         if (std::sscanf(ev, "%lld,%lld", &a, &b) == 2 && b >= a) {
@@ -823,15 +829,17 @@ void llama_moe_stream::worker_loop() {
         if (shutting_down) {
             break;
         }
-        if (!demand_ok() && prefetch_pick_locked() == q_prefetch.end()) {
+        // one pick per wake-up (it scans the whole queue; nothing changes under the lock between the two uses)
+        const bool from_demand = demand_ok();
+        const auto pf = from_demand ? q_prefetch.end() : prefetch_pick_locked();
+        if (!from_demand && pf == q_prefetch.end()) {
             idle_promote_locked();   // the disk is free: one item of the idle queue takes a slot (or is discarded)
             continue;
         }
 
         // demand loads stall the GPU right now; prefetches only when none is waiting
-        const bool from_demand = demand_ok();
         auto & q = from_demand ? q_demand : q_prefetch;
-        auto qit = from_demand ? q.begin() : prefetch_pick_locked();
+        auto qit = from_demand ? q.begin() : pf;
         llama_moe_stream_work w = *qit;
         q.erase(qit);
 
@@ -1108,9 +1116,22 @@ std::deque<llama_moe_stream_work>::iterator llama_moe_stream::prefetch_pick_lock
     //   (they used to be pushed to the front). Ties keep the arrival order.
     auto best = q_prefetch.end();
     std::tuple<int, int, int, int, int> kbest {};
-    for (auto it = q_prefetch.begin(); it != q_prefetch.end(); ++it) {
+    for (auto it = q_prefetch.begin(); it != q_prefetch.end(); ) {
+        // a stale item (its slot was purged, passed or reused) would only be dropped by the worker that picks it
+        if (edf_pick_prune) {
+            const auto & sl = *it->sl;
+            if (it->gen != sl.slot_gen[it->slot] || sl.slot_state[it->slot] != LLAMA_MOE_STREAM_SLOT_LOADING ||
+                    sl.slot_expert[it->slot] != it->expert) {
+                const bool was_best = best != q_prefetch.end();
+                const auto ib = was_best ? best - q_prefetch.begin() : 0;
+                it = q_prefetch.erase(it);
+                if (was_best) { best = q_prefetch.begin() + ib; }
+                continue;
+            }
+        }
         const int32_t d = deadline_of(*it);
         if (it->low && n_busy_low >= low_max) {
+            ++it;
             continue;
         }
         // the next layer to decide first (sure before doubtful), then the rest (sure before doubtful, nearer first)
@@ -1120,6 +1141,7 @@ std::deque<llama_moe_stream_work>::iterator llama_moe_stream::prefetch_pick_lock
             best = it;
             kbest = k;
         }
+        ++it;
     }
     return best;
 }
@@ -1646,13 +1668,17 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
             //   sure becomes sure: it is no longer held back by prio_low_max and goes with the sure ones (never the reverse)
             const int32_t s = es->second;
             if (edf && prio_hi > 0.0f && cand_p[i] >= prio_hi &&
-                    sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING && !sl.slot_claimed[s]) {
+                    sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING && (edf_promote_parts || !sl.slot_claimed[s])) {
+                bool promoted = false;
                 for (auto & q : q_prefetch) {
-                    if (q.sl == &sl && q.slot == s && q.gen == sl.slot_gen[s] && q.part < 0 && q.low) {
+                    if (q.sl == &sl && q.slot == s && q.gen == sl.slot_gen[s] && (edf_promote_parts || q.part < 0) && q.low) {
                         q.low = false;
                         sl.lst.promoted++;
+                        promoted = true;
                     }
                 }
+                // a promoted item may have been held back by prio_low_max: a waiting worker can take it now
+                if (promoted && edf_promote_parts) { (work_epoch.fetch_add(1), cv_work.notify_one()); }
             }
             continue; // already resident or loading
         }
