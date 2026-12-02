@@ -1991,6 +1991,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             return mstream_unit_scale;
         }() : nullptr, x_s);
     GGML_ASSERT(!streamed_slots || x_s == nullptr || x_s->ne[0] == 1); // a per-expert input scale would be read at the slots
+    if (mm_id_no_neg && res->op == GGML_OP_MUL_MAT_ID) {
+        res->op_params[0] = 1;   // its ids are never -1 (see mm_id_no_neg)
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -2004,8 +2007,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         const int64_t n_expert = w_s->ne[0];
         const int64_t n_tokens = cur->ne[2];
         ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
-        // one token: the repeat would only copy the scales
-        if (n_tokens > 1) {
+        // one token: the repeat would only copy the scales. Not with 0 tokens (2026-12-02): the last layer of a prefill
+        //   ubatch without outputs has none, and get_rows needs the scales repeated to 0 tokens (abort in Gemma 4 with
+        //   prompts longer than one ubatch)
+        if (n_tokens != 1) {
             s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
         }
         s = ggml_get_rows(ctx0, s, ids);
@@ -2649,6 +2654,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //   no host op at all, the expert GEMMs read the router ids (slot e holds expert e), in any batch
     const bool static_no_op = msl && msl->static_ids && n_stream_waves == 1 &&
         mstream_pred_logits == nullptr && mstream_pred == nullptr && mstream_xtok_logits == nullptr && mstream_reuse_logits == nullptr;
+    // a full static layer whose host op only predicts: the expert GEMMs read the router ids (slot e = expert e) and the host op
+    //   is left for the next streamed layer's host op to depend on (src[8]), so the GPU does not wait for it here
+    auto static_bypass = [&](ggml_tensor * ids_cont) {
+        if (!msl->static_ids || msl->mgr == nullptr) { return; }
+        bool later = false;   // a later streamed layer that is not static, to carry the dependency
+        for (int32_t j = il + 1; j < (int32_t) msl->mgr->layers.size() && !later; j++) {
+            const auto * lj = msl->mgr->layer(j);
+            later = lj != nullptr && !lj->static_ids;
+        }
+        if (!later) { return; }
+        // its inputs stay allocated (output flag): a later node reusing their memory would make Metal wait
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (ids_gemm->src[i] != nullptr) { ggml_set_output(ids_gemm->src[i]); }
+        }
+        ggml_build_forward_expand(gf, ids_gemm);
+        mstream_static_pending = ids_gemm;
+        ids_gemm = ids_cont;
+    };
     if (static_no_op) {
         // ids_gemm stays selected_experts
     } else if (msl && n_stream_waves == 1) {
@@ -2665,25 +2688,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
                     args, mstream_static_pending ? 9 : reuse ? 8 : xtok ? 7 : 2, llama_moe_stream_remap_prefetch, 1, msl);
             mstream_static_pending = nullptr;
-            // full static layer (llama_moe_stream_fix_full_layers; only with the fused prediction, i.e. decode and small
-            //   batches): slot e holds expert e, so the expert GEMMs read the router ids and nothing waits for this host op,
-            //   which still runs for the next layer's prediction. The next streamed layer's host op depends on it (src[8])
-            if (msl->static_ids && msl->mgr != nullptr) {
-                bool later = false;   // a later streamed layer that is not static, to carry the dependency
-                for (int32_t j = il + 1; j < (int32_t) msl->mgr->layers.size() && !later; j++) {
-                    const auto * lj = msl->mgr->layer(j);
-                    later = lj != nullptr && !lj->static_ids;
-                }
-                if (later) {
-                    // its inputs stay allocated (output flag): a later node reusing their memory would make Metal wait
-                    for (int i = 0; i < GGML_MAX_SRC; i++) {
-                        if (ids_gemm->src[i] != nullptr) { ggml_set_output(ids_gemm->src[i]); }
-                    }
-                    ggml_build_forward_expand(gf, ids_gemm);
-                    mstream_static_pending = ids_gemm;
-                    ids_gemm = ids_cont;
-                }
-            }
+            // full static layer (llama_moe_stream_fix_full_layers): slot e holds expert e, so the expert GEMMs read the router
+            //   ids and nothing waits for this host op, which still runs for the next layer's prediction. The next streamed
+            //   layer's host op depends on it (src[8])
+            static_bypass(ids_cont);
         } else if (mstream_pred != nullptr && mstream_pred->ne[1] == n_tokens) {
             // with cpu_topk the passes come as raw f32 logits (contiguous matmul outputs, no cont) and no probabilities
             const bool pred_raw  = mstream_pred->type == GGML_TYPE_F32;
@@ -2708,6 +2716,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ids_gemm = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1,
                         args, reuse ? 8 : xtok ? 7 : ahead2 ? 6 : (mstream_pred_p ? 3 : 2), llama_moe_stream_remap_prefetch, 1, msl);
             }
+            // the same bypass without the fused prediction (Qwen3.8: its whole layer 0 stopped the GPU for the predictions of
+            //   layer 1). VX_STATIC_UNFUSED=0 keeps the stop
+            static const bool static_unfused = [] { const char * v = getenv("VX_STATIC_UNFUSED"); return v == nullptr || atoi(v) != 0; }();
+            if (static_unfused) { static_bypass(ids_cont); }
         } else if (mstream_static_pending != nullptr) {
             // same as the plain remap (no prediction sources), carrying the dependency on the static layer's host op
             ggml_tensor * args9[9] = { ids_cont, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mstream_static_pending };
@@ -2977,13 +2989,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
             ggml_tensor * e_w = build_experts(cur, selected_experts, ids_w, false);
 
-            ggml_tensor * margs[2] = { ids_cont, ids_w };
-            ggml_tensor * mask_w = ggml_custom_4d(ctx0, GGML_TYPE_F32,
-                    1, n_expert_used, n_tokens, 1,
-                    margs, 2, llama_moe_stream_wave_mask, 1, msl->wave_userdata(w, stream_wave_cap));
-            cb(mask_w, "ffn_moe_wave_mask", il);
+            if (!msl->mgr->wave_neg) {
+                ggml_tensor * margs[2] = { ids_cont, ids_w };
+                ggml_tensor * mask_w = ggml_custom_4d(ctx0, GGML_TYPE_F32,
+                        1, n_expert_used, n_tokens, 1,
+                        margs, 2, llama_moe_stream_wave_mask, 1, msl->wave_userdata(w, stream_wave_cap));
+                cb(mask_w, "ffn_moe_wave_mask", il);
 
-            e_w = ggml_mul(ctx0, e_w, mask_w); // zero the pairs that belong to other waves
+                e_w = ggml_mul(ctx0, e_w, mask_w); // zero the pairs that belong to other waves
+            }   // else the pairs of the other waves are -1 in ids_w and come out as zeros
 
             experts = experts == nullptr ? e_w : ggml_add(ctx0, experts, e_w);
             ggml_build_forward_expand(gf, experts);
@@ -3002,15 +3016,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         experts = ggml_add(ctx0, experts, build_experts(cur, selected_experts, ids_late, false));
         cb(experts, "ffn_moe_down_two_batch", il);
     } else if (msl) {
-        // streamed layer: the experts are read at the remapped ids (cache slots) from the expert tensor itself
+        // streamed layer: the experts are read at the remapped ids (cache slots) from the expert tensor itself (never -1
+        //   here: the remap writes -1 only for the two-batch stop)
+        mm_id_no_neg = true;
         experts = build_experts(cur, selected_experts, ids_gemm, false);
+        mm_id_no_neg = false;
     } else {
+        mm_id_no_neg = cache.slots == nullptr;   // the top-k of the router: never -1
         experts = cache.slots == nullptr ?
             build_experts(cur, selected_experts, nullptr, true) :
             moe_cache->build_experts(*this, cache, cur, selected_experts,
                     [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                         return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                     }, &build_experts);
+        mm_id_no_neg = false;
     }
 
     if (down_exps_b) {

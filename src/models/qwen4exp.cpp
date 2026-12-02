@@ -1306,6 +1306,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     mstream_pred2_p = nullptr;
     mstream_pred_logits = nullptr;
     mstream_xtok_logits = nullptr;
+    // prefill (batches of more than one token, the 18's ubatch of 512): the same one-ahead prediction, top-k per token
+    //   as in qwen35moe, so the next layer starts reading during this one (the gate to one token came from the 16's
+    //   ubatch of 1). VX_Q38_PREFILL_PRED=0 = decode only, as before
+    static const bool prefill_pred = [] { const char * v = getenv("VX_Q38_PREFILL_PRED"); return v == nullptr || atoi(v) != 0; }();
+    if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
+            model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] > 1 && prefill_pred) {
+        ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
+        ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, n_tokens]
+        cb(logits, "ffn_moe_pred_logits", il);
+        mstream_pred = ggml_argsort_top_k(ctx0, logits, mstream->n_prefetch);
+        cb(mstream_pred, "ffn_moe_pred_next", il);
+    }
     if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
             model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] == 1) {
         // the prediction copy of the router (f16 or q8_0) if there is one, else the router itself

@@ -282,6 +282,8 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
             LLAMA_LOG_INFO("%s: demand-miss eviction weights from LLAMA_MOE_STREAM_EVICT_W: %s\n", __func__, ew);
         }
     }
+    if (const char * wn = std::getenv("VX_WAVE_NEG")) { wave_neg = std::atoi(wn) != 0; }
+    if (const char * ro = std::getenv("LLAMA_MOE_STREAM_EVICT_REC0")) { evict_rec_off = std::atoi(ro) != 0 ? 1 : 0; }
     if (const char * lf = std::getenv("LLAMA_MOE_STREAM_L0_FROM")) {
         l0_from = std::atoi(lf);
     }
@@ -751,10 +753,16 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
     }
 
 #if defined(__APPLE__)
-    // emulating a slower device: keep the desktop's large page cache from serving the reads
-    if (emulate_bytes_per_us > 0) {
+    // emulating a slower device: keep the desktop's large page cache from serving the reads.
+    // LLAMA_MOE_STREAM_FD_NOCACHE=1: the same per descriptor, for the expert reads only (instead of the app's
+    //   F_GLOBAL_NOCACHE on the whole file, which also reaches the mapped resident prefix)
+    static const bool fd_nocache = getenv("LLAMA_MOE_STREAM_FD_NOCACHE") != nullptr && atoi(getenv("LLAMA_MOE_STREAM_FD_NOCACHE")) != 0;
+    if (emulate_bytes_per_us > 0 || fd_nocache) {
         for (auto & f : files) {
             fcntl(f->file_id(), F_NOCACHE, 1);
+        }
+        if (fd_nocache) {
+            LLAMA_LOG_INFO("%s: MoE expert reads bypass the page cache (F_NOCACHE on the streaming descriptors)\n", __func__);
         }
     }
 #endif
@@ -975,7 +983,8 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
             if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { continue; }
             if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { return s; }
             const int32_t e = sl.slot_expert[s];
-            const float rec  = (float) std::min<int64_t>(512, std::max<int64_t>(0, (sl.step - 1) - sl.last_use_step[e]));
+            // evict_rec_off: the previous token at recency 0, as the training of the weights counts it (see evict_rec_off)
+            const float rec  = (float) std::min<int64_t>(512, std::max<int64_t>(0, (sl.step - 1) - sl.last_use_step[e] - evict_rec_off));
             const float prev = sl.last_use_step[e] == sl.step - 2 ? 1.0f : 0.0f;
             float z = evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev;
             if (sl.reuse_tok >= decode_tok && (size_t) e < sl.reuse_lp.size()) { z += evict_w[3]*sl.reuse_lp[e]; }
@@ -1594,7 +1603,8 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
         if (evict_w_prob && sl.reuse_tok >= decode_tok && (size_t) e < sl.reuse_lp.size()) {
             // the eviction model with this token's reuse prediction (P of use in the next tokens)
             const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
-            reuse = sigmoidf_(evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec) + evict_w[2]*prev
+            const float rec_e = std::max(0.0f, rec - (float) evict_rec_off);
+            reuse = sigmoidf_(evict_w[0]*log1pf((float) sl.route_hotness[e]) - evict_w[1]*log1pf(rec_e) + evict_w[2]*prev
                               + evict_w[3]*sl.reuse_lp[e] + evict_w[4]);
         } else {
             reuse = sigmoidf_(k_reuse_w[0]*log1pf((float) sl.route_hotness[e]) + k_reuse_w[1]*log1pf(rec) + k_reuse_w[2]);
@@ -2180,8 +2190,45 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
     auto * mgr = ds->mgr;
     std::unique_lock<std::mutex> lk(mgr->mtx);
     mgr->start_workers_locked();
-    mgr->cur_il = ds->il;   // the deadlines of the queue count from here
-    llama_moe_stream_staircase_locked(mgr, ds->il, a);
+    // VX_DENSE_STOP_PROB=0: as before (deadlines from the dense layer, the plain staircase that asks for the best k of each row
+    //   without weighing what it evicts). Otherwise as at a streamed stop: the deadlines count from the next layer and, with
+    //   the probabilistic policy, the rows go through the same top-k with probabilities and prefetch_prob_locked (tau, value
+    //   of the residents), the farther rows as ahead2
+    static const bool dense_prob = [] { const char * v = getenv("VX_DENSE_STOP_PROB"); return v == nullptr || atoi(v) != 0; }();
+    if (!dense_prob) {
+        mgr->cur_il = ds->il;
+        llama_moe_stream_staircase_locked(mgr, ds->il, a);
+        return;
+    }
+    mgr->cur_il = (ds->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
+    const llama_moe_stream_layer * first = mgr->ahead(ds->il, -1, 1);
+    if (!mgr->prob_policy || a->type != GGML_TYPE_F32 || first == nullptr) {
+        llama_moe_stream_staircase_locked(mgr, ds->il, a);
+        return;
+    }
+    GGML_ASSERT(ggml_is_contiguous(a));
+    const int32_t ne = (int32_t) first->n_expert;
+    GGML_ASSERT(ne <= 1024 && a->ne[0] % ne == 0);
+    int32_t idx[1024];
+    int32_t ids[llama_moe_stream::prob_candidates];
+    float   pr [llama_moe_stream::prob_candidates];
+    for (int64_t r = 0; r < a->ne[0] / ne && r < 3; r++) {
+        auto * tgt = mgr->ahead(ds->il, -1, 1 + (int32_t) r);
+        if (tgt == nullptr || (r == 0 ? mgr->n_prefetch : mgr->ahead2_k) <= 0) { continue; }
+        const float * l = (const float *) a->data + r * ne;
+        // softmax and top-k as in llama_moe_stream_passes_locked
+        float mx = l[0];
+        for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, l[i]); }
+        float sum = 0.0f;
+        for (int32_t i = 0; i < ne; i++) { sum += expf(l[i] - mx); }
+        for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
+        const int32_t k = std::min<int32_t>(llama_moe_stream::prob_candidates, ne);
+        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
+        for (int32_t j = 0; j < k; j++) { ids[j] = idx[j]; pr[j] = expf(l[idx[j]] - mx) / sum; }
+        if (r == 2) { mgr->pass3 = true; }
+        mgr->prefetch_prob_locked(*tgt, ids, pr, k, r > 0);
+        mgr->pass3 = false;
+    }
 }
 
 void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * userdata) {
@@ -2826,11 +2873,16 @@ void llama_moe_stream::emit_wave_slots(llama_moe_stream_layer & sl, const int32_
             }
         }
 
-        // pass 2: the remaining (masked) pairs -> the next pool slot not yet used in this row
+        // pass 2: the remaining (masked) pairs -> the next pool slot not yet used in this row; with wave_neg -1, which the
+        //   expert GEMMs (mul_mm_id map0, mul_mv_id) skip and write as zeros, and no mask op
         size_t pi = 0;
         for (uint32_t kk = 0; kk < n_ids; kk++) {
             const int64_t i = t*n_ids + kk;
             if (sl.expert_wave[ids[i]] == (uint8_t) w) {
+                continue;
+            }
+            if (wave_neg) {
+                out[i] = -1;
                 continue;
             }
             while (std::find(sl.pool_used.begin(), sl.pool_used.end(), sl.plan_pool[pi]) != sl.pool_used.end()) {

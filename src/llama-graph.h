@@ -1195,6 +1195,9 @@ struct llm_graph_context {
     // MoE expert streaming: a per-tensor weight scale of 1 for the expert products of a streamed layer whose type needs one
     //   (NVFP4, FP8: ggml_mul_mat_id_ext requires it); the per-expert scales are applied after the product. One per graph
     mutable ggml_tensor * mstream_unit_scale = nullptr;
+    // set around build_experts calls whose ids are never -1 (no two-batch or wave ids): build_lora_mm_id marks their
+    //   MUL_MAT_ID nodes (op_params[0] = 1) and Metal compiles them without the -1 branch (GGML_METAL_MV_ID_NONEG)
+    mutable bool mm_id_no_neg = false;
 
     const llama_hadamard * hdmd;
 

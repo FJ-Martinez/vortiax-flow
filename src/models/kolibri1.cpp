@@ -707,12 +707,9 @@ void llama_model_kolibri1::graph::build_stream_pred(ggml_tensor * ffn_inp, int i
     }
 
     ggml_tensor * logits = nullptr;
-    if (ggml_tensor * f1 = mstream->pred_n1_from_fused ? mstream->pred_fused_for(il) : nullptr) {
+    if (ggml_tensor * f1 = mstream->pred_n1_rows(ctx0, il, hparams.n_expert)) {
         // prefill (and batches): the n-1 rows of the fused matrix (the one-ahead copy was freed, see pred_n1_from_fused)
-        logits = build_lora_mm(f1, get_x0());                                                  // [rows, n_tokens]
-        if (logits->ne[0] != (int64_t) hparams.n_expert) {
-            logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, hparams.n_expert, logits->ne[1], logits->nb[1], 0));
-        }
+        logits = build_lora_mm(f1, get_x0());                                                  // [n_expert, n_tokens]
         if (ggml_tensor * fbias = mstream->pred_fused_bias_for(il)) {
             // only the n-1 part of the bias (it also has the n-2/n-3 targets when the fused matrix stacks them)
             if (fbias->ne[0] > logits->ne[0]) { fbias = ggml_view_1d(ctx0, fbias, logits->ne[0], 0); }

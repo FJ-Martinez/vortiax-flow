@@ -375,6 +375,15 @@ struct llama_moe_stream {
     //   holds only the n-1 rows and maybe the stacked reuse rows): same weights with the target's norm folded in, so the copy
     //   is freed at load. Set by the loader
     bool pred_n1_from_fused = false;
+    // the n-1 rows (the first n_expert) of the fused prediction matrix of layer il, as a view of the weights, when the
+    //   one-ahead copy was freed (pred_n1_from_fused); nullptr otherwise. The prefill reads them instead of the copy
+    ggml_tensor * pred_n1_rows(ggml_context * ctx, int il, int64_t n_expert) const {
+        ggml_tensor * f = pred_n1_from_fused ? pred_fused_for(il) : nullptr;
+        if (f == nullptr || f->ne[1] < n_expert) {
+            return nullptr;
+        }
+        return f->ne[1] == n_expert ? f : ggml_view_2d(ctx, f, f->ne[0], n_expert, f->nb[1], 0);
+    }
     std::vector<ggml_tensor *> pred_fused;
     ggml_context_ptr           pred_fused_ctx;
     ggml_backend_buffer_ptr    pred_fused_buf;
@@ -572,6 +581,13 @@ struct llama_moe_stream {
     //   prefetch makes room (instead of the built-in reuse model), while this token's reuse prediction is fresh
     float evict_w[5] = { 0.803f, 0.350f, 0.871f, 0.0f, 0.0f };
     bool  evict_w_prob = false;
+    // LLAMA_MOE_STREAM_EVICT_REC0=1: the recency of the eviction model one less, so an expert of the previous token has
+    //   recency 0 and log1p 0, as tools/predictor/train_*_reuse.py and study_gemma_eviction.py count it when they fit or
+    //   simulate these weights (the engine counted it as 1: -w1·ln 2 for every expert of the previous token). Off by default
+    int32_t evict_rec_off = 0;
+    // prefill waves: the pairs of the other waves get id -1 (the expert GEMMs write zeros) instead of a parking slot and a
+    //   0/1 mask multiplied afterwards: one host op and one MUL less per wave, same values. VX_WAVE_NEG=0 = the mask
+    bool    wave_neg = true;
     ggml_tensor * pred_router_for(int32_t il) const {
         return il >= 0 && (size_t) il < pred_router.size() ? pred_router[il] : nullptr;
     }

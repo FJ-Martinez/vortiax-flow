@@ -1980,9 +1980,13 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
     // standard curve: a layer that is at least LLAMA_MOE_STREAM_FULL_FROM (0.75) of the way to whole is made whole (no misses,
     //   and its stop goes away with llama_moe_stream_fix_full_layers), taking the slots from the layers worth least per slot
     //   (also on a learned curve: with another cache size its whole layers would otherwise come out a few slots short)
-    if (strcmp(spec, "auto") == 0 || getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS") == nullptr) {
-        double from = 0.75;
-        if (const char * ff = getenv("LLAMA_MOE_STREAM_FULL_FROM")) { from = atof(ff); }
+    // On a curve given in LLAMA_MOE_STREAM_LAYER_WEIGHTS (the app's) only from LLAMA_MOE_STREAM_FULL_FROM_CURVE (0.90; 0 = off):
+    //   the layers that curve makes whole with the usual cache (the 35B's 0-3 and 7 on the 18) stay whole with a little less
+    //   (the vision reserve, less free RAM), where they would come out a few slots short and lose their no-stop shortcut
+    const bool given_curve = strcmp(spec, "auto") != 0 && getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS") != nullptr;
+    {
+        double from = given_curve ? 0.90 : 0.75;
+        if (const char * ff = getenv(given_curve ? "LLAMA_MOE_STREAM_FULL_FROM_CURVE" : "LLAMA_MOE_STREAM_FULL_FROM")) { from = atof(ff); }
         for (uint32_t il = 0; il < n_layer && from > 0.0 && from <= 1.0; il++) {
             if (nb[il] == 0 || out[il] >= hi || out[il] < from*hi) { continue; }
             const uint32_t need = hi - out[il];
@@ -2000,7 +2004,10 @@ static std::vector<uint32_t> llama_moe_stream_layer_slots(const char * spec, uin
                 if (worst < 0) { ok = false; break; }
                 out[worst]--; used -= nb[worst]; to_free -= nb[worst];
             }
-            if (ok) { out[il] = hi; used += (double) need*nb[il]; } else { out = save; used = used_save; }
+            if (ok) {
+                out[il] = hi; used += (double) need*nb[il];
+                if (given_curve && need > 0) { LLAMA_LOG_INFO("%s: layer %u made whole (%u slots short on the given curve)\n", __func__, il, need); }
+            } else { out = save; used = used_save; }
         }
     }
     std::string desc;
@@ -3443,13 +3450,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     LLAMA_LOG_INFO("%s: MoE fused prediction covers every layer: separate two/three-ahead copies freed (%.1f MiB)\n",
                             __func__, freed / 1048576.0);
                 }
-                // kolibri1: with only the n-1 rows in the fused matrices (no two/three-ahead rows), the prefill reads them too
-                //   (models/kolibri1.cpp) and the one-ahead copy is freed. LLAMA_MOE_PRED_N1_FROM_FUSED=0 keeps the copy
+                // the prefill reads the n-1 rows of the fused matrices too (their first n_expert rows, a view of the weights:
+                //   models/qwen35moe.cpp, flint.cpp, kolibri1.cpp, pred_n1_rows) and the one-ahead copy is freed, also
+                //   with two/three-ahead rows stacked after them (2026-12-02, audit O2; before only kolibri1 without them).
+                //   LLAMA_MOE_PRED_N1_FROM_FUSED=0 keeps the copy
                 const char * n1f = getenv("LLAMA_MOE_PRED_N1_FROM_FUSED");
-                bool only_n1 = arch == LLM_ARCH_KOLIBRI1 && (n1f == nullptr || atoi(n1f) != 0);
-                for (int il = 0; only_n1 && il + 1 < n_l; ++il) {
-                    if (ms->pred_fused[il] != nullptr && (two[il] || three[il])) { only_n1 = false; }
-                }
+                bool only_n1 = (n1f == nullptr || atoi(n1f) != 0);
+                (void) two; (void) three;
                 if (only_n1 && ms->pred_router_buf) {
                     const size_t freed1 = ggml_backend_buffer_get_size(ms->pred_router_buf.get());
                     ms->pred_router.clear(); ms->pred_router_buf.reset(); ms->pred_router_ctx.reset();

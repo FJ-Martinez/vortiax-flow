@@ -401,8 +401,14 @@ void llama_model_flint::graph::build_stream_pred(ggml_tensor * ffn_inp, int il, 
         return;
     }
 
-    ggml_tensor * w1 = mstream->pred_router_for(il + 1);
-    ggml_tensor * logits = build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)); // [n_expert, n_tokens]
+    ggml_tensor * logits = nullptr;
+    if (ggml_tensor * f1 = mstream->pred_n1_rows(ctx0, il, hparams.n_expert)) {
+        // the one-ahead copy was freed (pred_n1_from_fused): the n-1 rows of the fused matrix on the norm without weight
+        logits = build_lora_mm(f1, get_x0());                                                  // [n_expert, n_tokens]
+    } else {
+        ggml_tensor * w1 = mstream->pred_router_for(il + 1);
+        logits = build_lora_mm(w1 ? w1 : model.layers[il + 1].ffn_gate_inp, router_in(il + 1)); // [n_expert, n_tokens]
+    }
     cb(logits, "ffn_moe_pred_logits", il);
     logits = scores(il + 1, logits);
 

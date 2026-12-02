@@ -294,11 +294,18 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
             cb(mstream_pred_logits, "ffn_moe_pred_mtp", il);
         } else if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
                 model.layers[il + 1].ffn_gate_inp && model.layers[il + 1].attn_post_norm) {
-            ggml_tensor * x = build_norm(ffn_residual, model.layers[il + 1].attn_post_norm, nullptr, LLM_NORM_RMS, il);
-            // the prediction may read a smaller copy of the router (f16 by default, lossless for these
-            //   weights); the real routing below keeps the f32 one
-            ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
-            ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, x); // [n_expert, n_tokens]
+            ggml_tensor * logits = nullptr;
+            if (ggml_tensor * f1 = mstream->pred_n1_rows(ctx0, il, hparams.n_expert)) {
+                // the one-ahead copy was freed (pred_n1_from_fused): the n-1 rows of the fused matrix, whose norm weight is
+                //   folded in, on the norm without weight
+                logits = build_lora_mm(f1, ggml_rms_norm(ctx0, ffn_residual, hparams.f_norm_rms_eps)); // [n_expert, n_tokens]
+            } else {
+                ggml_tensor * x = build_norm(ffn_residual, model.layers[il + 1].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+                // the prediction may read a smaller copy of the router (f16 by default, lossless for these
+                //   weights); the real routing below keeps the f32 one
+                ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
+                logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, x); // [n_expert, n_tokens]
+            }
             cb(logits, "ffn_moe_pred_logits", il); // diagnostic name: router logits of layer il+1, traceable
             if (mstream->prob_policy && n_tokens == 1 && mstream->cpu_topk) {
                 // raw logits to the host op, which takes softmax and top-k on the CPU (llama_moe_stream::cpu_topk)
