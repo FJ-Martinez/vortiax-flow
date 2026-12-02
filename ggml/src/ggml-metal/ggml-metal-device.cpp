@@ -1096,14 +1096,6 @@ static const char * ggml_metal_iq2xxs_suffix() {
     return ct ? "_ct" : "";
 }
 
-// GGML_METAL_IQ_CONST_TABLES=1 or GGML_METAL_IQ4_CONST_TABLES=1: the iq4_nl / iq4_xs mat-vec kernels that read their 16 values from constant memory (suffix
-//   _ct, same results, no copy to threadgroup memory and no barrier); read when the pipeline is first requested
-static const char * ggml_metal_iq4_suffix() {
-    static const bool ct = (getenv("GGML_METAL_IQ_CONST_TABLES") && atoi(getenv("GGML_METAL_IQ_CONST_TABLES")) != 0) ||
-                           (getenv("GGML_METAL_IQ4_CONST_TABLES") && atoi(getenv("GGML_METAL_IQ4_CONST_TABLES")) != 0);
-    return ct ? "_ct" : "";
-}
-
 // GGML_METAL_IQ3XXS_BALANCED=1: the non-split iq3_xxs mat-vec kernels give the last blocks of rows of 32*k + 16 blocks
 //   to all the lanes (same sums per row, see kernel_mul_mv_iq3_xxs_f32_bal); read when the pipeline is built
 static bool ggml_metal_iq3_balanced(ggml_type t, bool split) {
@@ -1114,22 +1106,10 @@ static bool ggml_metal_iq3_balanced(ggml_type t, bool split) {
     return v != nullptr && atoi(v) != 0;
 }
 
-// GGML_METAL_IQ_CONST_TABLES=1 turns on both families below; GGML_METAL_IQ4_CONST_TABLES / GGML_METAL_IQ3_CONST_TABLES one each
-static bool ggml_metal_env_on(const char * name) {
-    const char * v = getenv(name);
-    return v != nullptr && atoi(v) != 0;
-}
-
 // GGML_METAL_Q8_0_SG=1: q8_0 mat-vec without threadgroup memory or barriers, the same bits (kernel_mul_mv_q8_0_f32_sg)
 static bool ggml_metal_q8_0_sg() {
     static const bool on = getenv("GGML_METAL_Q8_0_SG") != nullptr && atoi(getenv("GGML_METAL_Q8_0_SG")) != 0;
     return on;
-}
-
-// GGML_METAL_IQ_CONST_TABLES=1 or GGML_METAL_IQ3_CONST_TABLES=1, iq3_xxs: its tables from constant memory (function constant FC_MUL_MV + 7, same results)
-static bool ggml_metal_iq3_ct(ggml_type t) {
-    static const bool ct = ggml_metal_env_on("GGML_METAL_IQ_CONST_TABLES") || ggml_metal_env_on("GGML_METAL_IQ3_CONST_TABLES");
-    return ct && t == GGML_TYPE_IQ3_XXS;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
@@ -1283,7 +1263,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ3_XXS;
                 nr0 = N_R0_IQ3_XXS;
-                smem = ggml_metal_iq3_ct(GGML_TYPE_IQ3_XXS) ? 16 : 256*4+128;
+                smem = 256*4+128;
 
                 // split the rows across threads when there are fewer than 32 chunks per row
                 const int nb32 = ne00/32;
@@ -1342,15 +1322,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ4_NL;
                 nr0 = N_R0_IQ4_NL;
-                suffix = ggml_metal_iq4_suffix();
-                smem = suffix[0] != '\0' ? 16 : 32*sizeof(float);
+                smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
                 nr0 = N_R0_IQ4_XS;
-                suffix = ggml_metal_iq4_suffix();
-                smem = suffix[0] != '\0' ? 16 : 32*sizeof(float);
+                smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
             {
@@ -1375,8 +1353,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const bool iq3_bal = ggml_metal_iq3_balanced(tsrc0, split);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    const bool iq3_ct = ggml_metal_iq3_ct(tsrc0);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_bal=%d_ct=%d", base, nsg, ne12, r2, r3, split, iq3_bal, iq3_ct);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_bal=%d", base, nsg, ne12, r2, r3, split, iq3_bal);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1388,7 +1365,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
         ggml_metal_cv_set_bool (cv, iq3_bal,        FC_MUL_MV + 6);
-        ggml_metal_cv_set_bool (cv, iq3_ct,         FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1617,7 +1593,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ3_XXS;
                 nr0 = N_R0_IQ3_XXS;
-                smem = ggml_metal_iq3_ct(GGML_TYPE_IQ3_XXS) ? 16 : 256*4+128;
+                smem = 256*4+128;
 
                 // split the rows across threads when there are fewer than 32 chunks per row
                 const int nb32 = ne00/32;
@@ -1676,15 +1652,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ4_NL;
                 nr0 = N_R0_IQ4_NL;
-                suffix = ggml_metal_iq4_suffix();
-                smem = suffix[0] != '\0' ? 16 : 32*sizeof(float);
+                smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
                 nr0 = N_R0_IQ4_XS;
-                suffix = ggml_metal_iq4_suffix();
-                smem = suffix[0] != '\0' ? 16 : 32*sizeof(float);
+                smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
             {
@@ -1704,12 +1678,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_mv_override(tsrc0, &nr0, &nsg);
     }
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    const bool iq3_ct = ggml_metal_iq3_ct(tsrc0);
     // GGML_METAL_MV_ID_NONEG (default 1): nodes the graph marks as never -1 compile without the -1 branch; 0 = always the
     //   branch; 2 = every node without it (benchmarks only: test-backend-ops does not mark its nodes)
     static const int noneg_mode = getenv("GGML_METAL_MV_ID_NONEG") ? atoi(getenv("GGML_METAL_MV_ID_NONEG")) : 1;
     const bool id_neg = !(noneg_mode == 2 || (noneg_mode == 1 && op->op_params[0] == 1));
-    snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d_ct=%d_neg=%d", base, nsg, split, iq3_bal, iq3_ct, id_neg);
+    snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d_neg=%d", base, nsg, split, iq3_bal, id_neg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1721,7 +1694,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split, FC_MUL_MV + 5);
         ggml_metal_cv_set_bool (cv, iq3_bal, FC_MUL_MV + 6);
-        ggml_metal_cv_set_bool (cv, iq3_ct,  FC_MUL_MV + 7);
         ggml_metal_cv_set_bool (cv, id_neg,  FC_MUL_MV + 8);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
