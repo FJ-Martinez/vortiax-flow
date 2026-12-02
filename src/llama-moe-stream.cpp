@@ -305,6 +305,9 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * mu = std::getenv("VX_MTP_PREFETCH_UNION")) {
         mtp_prefetch_union = std::atoi(mu) != 0;
     }
+    if (const char * le = std::getenv("VX_LOOP_EDF")) {
+        loop_edf = std::atoi(le) != 0;
+    }
     if (const char * ev = std::getenv("LLAMA_MOE_STREAM_EVLOG")) {
         long long a = 0, b = -1;
         if (std::sscanf(ev, "%lld,%lld", &a, &b) == 2 && b >= a) {
@@ -779,13 +782,23 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
     }
 #endif
 
-    // one token drives ~one remap per streamed layer, so decaying every 64 tokens is
-    //   64 * n_streamed_layers remap calls (computed once here, off the hot path)
-    int64_t n_streamed = 0;
-    for (const auto & sl : layers) {
-        n_streamed += sl != nullptr;
+    // one token drives ~one remap per streamed layer (or app_order.size() for looped models), so decaying every 64 tokens
+    //   is 64 * calls_per_token remap calls (computed once here, off the hot path)
+    refresh_hot_decay();
+}
+
+void llama_moe_stream::refresh_hot_decay() {
+    int64_t calls_per_tok = 0;
+    if (loop_edf && !app_order.empty()) {
+        for (const int32_t il : app_order) {
+            calls_per_tok += layer(il) != nullptr;
+        }
+    } else {
+        for (const auto & sl : layers) {
+            calls_per_tok += sl != nullptr;
+        }
     }
-    hot_decay_interval = MOE_STREAM_HOT_DECAY_TOKENS * n_streamed;
+    hot_decay_interval = MOE_STREAM_HOT_DECAY_TOKENS * calls_per_tok;
 }
 
 // spawn the I/O thread pool on first use (from the remap callback, under mtx)
@@ -1507,8 +1520,7 @@ void llama_moe_stream::idle_promote_locked() {
     // the nearest layer first (deadline as in the prefetch queue), the most probable inside it
     size_t bi = 0;
     for (size_t i = 1; i < q_idle.size(); i++) {
-        const int32_t n = (int32_t) layers.size();
-        const int32_t da = ((int32_t) q_idle[i].sl->il - cur_il + n) % n, db = ((int32_t) q_idle[bi].sl->il - cur_il + n) % n;
+        const int32_t da = deadline_of_layer((int32_t) q_idle[i].sl->il), db = deadline_of_layer((int32_t) q_idle[bi].sl->il);
         if (da < db || (da == db && q_idle[i].p > q_idle[bi].p)) { bi = i; }
     }
     const idle_item w = q_idle[bi];
@@ -2097,8 +2109,10 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         };
         if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
             if (decode1) {
+                const bool looped = mgr->loop_edf && !mgr->app_order.empty() && app_pos >= 0;
+                const int32_t stale_d = looped ? (int32_t) mgr->app_order.size() - 1 - app_pos : 0;
                 for (const auto & w : mgr->q_prefetch) {
-                    if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
+                    if (looped ? (mgr->deadline_of(w) >= stale_d) : (w.sl->il <= sl->il)) { next->lst.stale_ahead_sum++; }
                 }
                 next->lst.stale_ahead_n++;
             }
@@ -2132,8 +2146,10 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         GGML_ASSERT(pred->type == GGML_TYPE_I32 && ggml_is_contiguous(pred));
         if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1)) {
             if (decode1) {
+                const bool looped = mgr->loop_edf && !mgr->app_order.empty() && app_pos >= 0;
+                const int32_t stale_d = looped ? (int32_t) mgr->app_order.size() - 1 - app_pos : 0;
                 for (const auto & w : mgr->q_prefetch) {
-                    if (w.sl->il <= sl->il) { next->lst.stale_ahead_sum++; }
+                    if (looped ? (mgr->deadline_of(w) >= stale_d) : (w.sl->il <= sl->il)) { next->lst.stale_ahead_sum++; }
                 }
                 next->lst.stale_ahead_n++;
             }
@@ -2414,72 +2430,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         pred  = &pred_v;
         reuse = &reuse_v;
     }
-    if (a->ne[1] == 1) {
-        if ((int32_t) sl->il <= mgr->last_il) { // a new decode token starts at the first streamed layer
-            mgr->decode_tok++;
-            if (!mgr->learn_path.empty() && mgr->decode_tok % 256 == 0) {
-                std::lock_guard<std::mutex> lk(mgr->mtx);
-                mgr->learn_step_locked();
-            }
-            if (mgr->auto_tau && mgr->auto_speed && mgr->decode_tok > 160) {
-                if (mgr->decode_tok % 64 == 0) {
-                    std::lock_guard<std::mutex> lk(mgr->mtx);
-                    mgr->auto_tau_speed_locked();   // then: follow the measured speed
-                }
-            } else if (mgr->auto_tau && mgr->decode_tok % 32 == 0) {
-                std::lock_guard<std::mutex> lk(mgr->mtx);
-                mgr->auto_tau_step_locked();        // start: follow the disk
-            }
-            if (mgr->pc_stats && mgr->pred_cpu && mgr->decode_tok % 32 == 0) {
-                std::lock_guard<std::mutex> lk(mgr->mtx);
-                const double jobs = (double) std::max<int64_t>(mgr->pc_jobs, 1), pas = (double) std::max<int64_t>(mgr->pc_done + mgr->pc_late, 1);
-                LLAMA_LOG_INFO("[cpustats] tok %lld: jobs %lld, wait %.0f us/job, %.0f us/pass, n-2 %lld ok %lld late, n-3 %lld ok %lld late, "
-                               "margin(layers) 0:%lld 1:%lld 2:%lld 3:%lld 4+:%lld, qmax %zu, reuse %lld done %lld stale %.0f us/pass, skipped %lld, n3 shed %lld\n",
-                    (long long) mgr->decode_tok, (long long) mgr->pc_jobs, mgr->pc_wait_us / jobs, mgr->pc_us / pas,
-                    (long long) mgr->pc_done_d[2], (long long) mgr->pc_late_d[2], (long long) mgr->pc_done_d[3], (long long) mgr->pc_late_d[3],
-                    (long long) mgr->pc_margin[0], (long long) mgr->pc_margin[1], (long long) mgr->pc_margin[2], (long long) mgr->pc_margin[3],
-                    (long long) mgr->pc_margin[4], mgr->pc_qmax, (long long) mgr->pc_reuse_done, (long long) mgr->pc_reuse_stale,
-                    mgr->pc_reuse_us / (double) std::max<int64_t>(mgr->pc_reuse_done, 1), (long long) mgr->pc_skipped, (long long) mgr->pc_n3_shed);
-            }
-            // LLAMA_MOE_STREAM_IDLE_P_NOW (2026-11-12): the idle-queue threshold changed while running (the app closes the
-            //   queue when the device is hot: there the GPU is the limit and the extra reads only add heat); read once per token
-            if (const char * ipn = std::getenv("LLAMA_MOE_STREAM_IDLE_P_NOW")) {
-                const float p = (float) std::atof(ipn);
-                std::lock_guard<std::mutex> lk(mgr->mtx);
-                if (p != mgr->idle_p) {
-                    mgr->idle_p = p;
-                    mgr->q_idle.clear();
-                }
-            }
-        }
-        mgr->last_il = (int32_t) sl->il;
-    }
-    // reuse prediction of the NEXT layer (src[7], decode): its log-softmax for that layer's evictions in this
-    //   token (graph order puts this stop before that layer's); it expires with the token (decode_tok)
-    if (reuse != nullptr && reuse->type == GGML_TYPE_F32) {
-        if (auto * nl = mgr->layer(sl->il + 1)) {
-            const int64_t ne = reuse->ne[0];
-            // a small batch has one row per token: the last one (the most recent state)
-            const float * z = (const float *) ((const char *) reuse->data + (ggml_nrows(reuse) - 1) * reuse->nb[1]);
-            const std::vector<float> * bias = (size_t) (sl->il + 1) < mgr->pred_reuse_bias.size() &&
-                    (int64_t) mgr->pred_reuse_bias[sl->il + 1].size() == ne ? &mgr->pred_reuse_bias[sl->il + 1] : nullptr;
-            std::lock_guard<std::mutex> lk(mgr->mtx);
-            nl->reuse_lp.resize(ne);
-            if (bias != nullptr) {
-                // fraction of the next tokens in which each expert is used (file with a bias column): its log
-                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = logf(std::max(z[e] + (*bias)[e], 1e-3f)); }
-                nl->reuse_tok = INT64_MAX;   // refreshed at every stop of the previous layer, batches included
-            } else {
-                float mx = -INFINITY;
-                for (int64_t e = 0; e < ne; e++) { mx = std::max(mx, z[e]); }
-                double sum = 0.0;
-                for (int64_t e = 0; e < ne; e++) { sum += std::exp((double) (z[e] - mx)); }
-                const float lse = mx + (float) std::log(sum);
-                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = z[e] - lse; }
-                nl->reuse_tok = mgr->decode_tok;
-            }
-        }
-    }
     struct prof_guard {
         llama_moe_stream * mgr; int64_t t_enter;
         ~prof_guard() {
@@ -2508,6 +2458,73 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         mgr->cv_pass.wait(lk, [&]{ return !mgr->pass_running && mgr->pass_q.empty(); });
     }
 
+    // the execution position of this application (looped models: app_order), used for deadlines, token counting and passes
+    const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
+    const bool decode1 = a->ne[1] == 1;
+    if (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= 4)) {
+        const bool new_tok = (mgr->loop_edf && !mgr->app_order.empty() && app_pos >= 0)
+            ? (app_pos <= mgr->last_app_pos)
+            : ((int32_t) sl->il <= mgr->last_il);
+        if (new_tok) { // a new decode token starts at the first streamed layer (or start of app_order)
+            mgr->decode_tok++;
+            if (!mgr->learn_path.empty() && mgr->decode_tok % 256 == 0) {
+                mgr->learn_step_locked();
+            }
+            if (mgr->auto_tau && mgr->auto_speed && mgr->decode_tok > 160) {
+                if (mgr->decode_tok % 64 == 0) {
+                    mgr->auto_tau_speed_locked();   // then: follow the measured speed
+                }
+            } else if (mgr->auto_tau && mgr->decode_tok % 32 == 0) {
+                mgr->auto_tau_step_locked();        // start: follow the disk
+            }
+            if (mgr->pc_stats && mgr->pred_cpu && mgr->decode_tok % 32 == 0) {
+                const double jobs = (double) std::max<int64_t>(mgr->pc_jobs, 1), pas = (double) std::max<int64_t>(mgr->pc_done + mgr->pc_late, 1);
+                LLAMA_LOG_INFO("[cpustats] tok %lld: jobs %lld, wait %.0f us/job, %.0f us/pass, n-2 %lld ok %lld late, n-3 %lld ok %lld late, "
+                               "margin(layers) 0:%lld 1:%lld 2:%lld 3:%lld 4+:%lld, qmax %zu, reuse %lld done %lld stale %.0f us/pass, skipped %lld, n3 shed %lld\n",
+                    (long long) mgr->decode_tok, (long long) mgr->pc_jobs, mgr->pc_wait_us / jobs, mgr->pc_us / pas,
+                    (long long) mgr->pc_done_d[2], (long long) mgr->pc_late_d[2], (long long) mgr->pc_done_d[3], (long long) mgr->pc_late_d[3],
+                    (long long) mgr->pc_margin[0], (long long) mgr->pc_margin[1], (long long) mgr->pc_margin[2], (long long) mgr->pc_margin[3],
+                    (long long) mgr->pc_margin[4], mgr->pc_qmax, (long long) mgr->pc_reuse_done, (long long) mgr->pc_reuse_stale,
+                    mgr->pc_reuse_us / (double) std::max<int64_t>(mgr->pc_reuse_done, 1), (long long) mgr->pc_skipped, (long long) mgr->pc_n3_shed);
+            }
+            // LLAMA_MOE_STREAM_IDLE_P_NOW (2026-11-12): the idle-queue threshold changed while running (the app closes the
+            //   queue when the device is hot: there the GPU is the limit and the extra reads only add heat); read once per token
+            if (const char * ipn = std::getenv("LLAMA_MOE_STREAM_IDLE_P_NOW")) {
+                const float p = (float) std::atof(ipn);
+                if (p != mgr->idle_p) {
+                    mgr->idle_p = p;
+                    mgr->q_idle.clear();
+                }
+            }
+        }
+        mgr->last_il = (int32_t) sl->il;
+        if (app_pos >= 0) { mgr->last_app_pos = app_pos; }
+    }
+    // reuse prediction of the NEXT layer (src[7], decode): its log-softmax for that layer's evictions in this
+    //   token (graph order puts this stop before that layer's); it expires with the token (decode_tok)
+    if (reuse != nullptr && reuse->type == GGML_TYPE_F32) {
+        if (auto * nl = mgr->ahead((int32_t) sl->il, app_pos, 1)) {
+            const int64_t ne = reuse->ne[0];
+            // a small batch has one row per token: the last one (the most recent state)
+            const float * z = (const float *) ((const char *) reuse->data + (ggml_nrows(reuse) - 1) * reuse->nb[1]);
+            const std::vector<float> * bias = (size_t) nl->il < mgr->pred_reuse_bias.size() &&
+                    (int64_t) mgr->pred_reuse_bias[nl->il].size() == ne ? &mgr->pred_reuse_bias[nl->il] : nullptr;
+            nl->reuse_lp.resize(ne);
+            if (bias != nullptr) {
+                // fraction of the next tokens in which each expert is used (file with a bias column): its log
+                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = logf(std::max(z[e] + (*bias)[e], 1e-3f)); }
+                nl->reuse_tok = INT64_MAX;   // refreshed at every stop of the previous layer, batches included
+            } else {
+                float mx = -INFINITY;
+                for (int64_t e = 0; e < ne; e++) { mx = std::max(mx, z[e]); }
+                double sum = 0.0;
+                for (int64_t e = 0; e < ne; e++) { sum += std::exp((double) (z[e] - mx)); }
+                const float lse = mx + (float) std::log(sum);
+                for (int64_t e = 0; e < ne; e++) { nl->reuse_lp[e] = z[e] - lse; }
+                nl->reuse_tok = mgr->decode_tok;
+            }
+        }
+    }
 
     mgr->stats.n_calls++;
     // LLAMA_MOE_ROUTE_DUMP=<file> (analysis, 2026-11-10): every stop appends (layer, n_tokens, n_used, ids[n_used*n_tokens])
@@ -2525,7 +2542,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         }
     }
     mgr->start_workers_locked();
-    const bool decode1 = a->ne[1] == 1;
     // per-layer counters: single-token decode, and small batches up to LLAMA_MOE_STREAM_STATS_BATCH_MAX (speculative
     //   verification: the caller takes the difference around its decode)
     const bool cnt = decode1 || a->ne[1] <= mgr->stats_batch_max;
@@ -2533,6 +2549,9 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // deadlines count from the NEXT layer to decide: this layer's router is resolving now, so a prefetch for it that has not
     //   started is either duplicated as a demand load or useless, and must go last, not first
     mgr->cur_il = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
+    if (app_pos >= 0 && !mgr->app_order.empty()) {
+        mgr->cur_app = (app_pos + 1) % (int32_t) mgr->app_order.size();
+    }
     // event log: decode tokens are counted at the first streamed layer
     if (mgr->ev_on && decode1) {
         if (mgr->ev_first_il < 0) {
@@ -2605,8 +2624,6 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
 
     // two-batch stop (decode of one token, see llama_moe_stream::two_batch): no wait here, the experts that are not
     //   resident yet go to the second batch (llama_moe_stream_remap_late)
-    // the execution position of this application (looped models: app_order), also for the passes below
-    const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
     const bool tb = a->ne[1] == 1 && mgr->two_batch_at(app_pos >= 0 ? app_pos : (int32_t) sl->il);
     bool waited = false;
     bool had_miss = false;

@@ -741,11 +741,26 @@ struct llama_moe_stream {
     bool    edf_promote_parts = true;
     // VX_EDF_PICK_PRUNE (on): the pick drops stale items (purged or passed loads) instead of scanning them every time
     bool    edf_pick_prune = true;
+    // VX_LOOP_EDF (on): loop-aware EDF deadlines, token counter, and hotness decay using app_order (Inkling 24x48 loop)
+    bool    loop_edf = true;
     int32_t cur_il = 0; // next layer to be decided (the latest remap's layer + 1)
-    int32_t deadline_of(const llama_moe_stream_work & w) const {
+    int32_t cur_app = 0; // next position in app_order (looped models)
+    int32_t last_app_pos = 1 << 30;
+    int32_t deadline_of_layer(int32_t il) const {
+        if (loop_edf && !app_order.empty()) {
+            const int32_t n = (int32_t) app_order.size();
+            for (int32_t d = 0; d < n; d++) {
+                if (app_order[(cur_app + d) % n] == il) { return d; }
+            }
+            return n;
+        }
         const int32_t n = (int32_t) layers.size();
-        return n > 0 ? ((int32_t) w.sl->il - cur_il + n) % n : 0;
+        return n > 0 ? (il - cur_il + n) % n : 0;
     }
+    int32_t deadline_of(const llama_moe_stream_work & w) const {
+        return deadline_of_layer((int32_t) w.sl->il);
+    }
+    void    refresh_hot_decay();
     std::deque<llama_moe_stream_work>::iterator prefetch_pick_locked();
     bool    ev_on = false;
     int64_t ev_tok_from = 0, ev_tok_to = -1, ev_tok = -1, ev_t0 = 0;

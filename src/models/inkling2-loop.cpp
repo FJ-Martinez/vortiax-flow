@@ -86,6 +86,7 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
             ms->app_order.push_back(layer_phys(slots[k]));
             ms->app_index[slots[k]] = k;
         }
+        ms->refresh_hot_decay();
     }
 }
 
