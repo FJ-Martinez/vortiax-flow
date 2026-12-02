@@ -921,40 +921,116 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "mtp_attn_post_norm", il);
 
     // MoE FFN — routed experts plus gated shared expert (mirrors qwen35moe).
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
-            layer.ffn_gate_inp,
-            layer.ffn_up_exps,
-            layer.ffn_gate_exps,
-            layer.ffn_down_exps,
-            nullptr,
-            n_expert, n_expert_used,
-            LLM_FFN_SILU, true,
-            hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps);
-    cb(moe_out, "mtp_ffn_moe_out", il);
+    // VX_MTP_OVERLAP (default on): mirror trunk's merged shared-expert/router matrices and overlap the shared expert
+    //   with the streaming host-op stop of the MTP layer; VX_MTP_OVERLAP=0 keeps the original unmerged sequential path.
+    static const bool mtp_overlap = [] { const char * v = std::getenv("VX_MTP_OVERLAP"); return v == nullptr || atoi(v) != 0; }();
+    ggml_tensor * moe_out = nullptr;
+    ggml_tensor * ffn_shexp = nullptr;
+    if (mtp_overlap) {
+        ggml_tensor * rsg = nullptr;
+        const int64_t n_tok_r = cur->ne[1];
+        ggml_tensor * r16 = mstream && n_tok_r <= qwen35moe_small_merge_max() ? mstream->router_f16_for(il) : nullptr;
+        if (r16 != nullptr && r16->ne[1] > n_expert) {
+            rsg = build_lora_mm(r16, cur);
+            cb(rsg, "mtp_ffn_moe_logits_shgate", il);
+        } else if (ggml_tensor * rs = mstream && n_tok_r <= qwen35moe_small_merge_max() && r16 == nullptr ? mstream->router_shgate_for(il) : nullptr) {
+            rsg = build_lora_mm(rs, cur);
+            cb(rsg, "mtp_ffn_moe_logits_shgate", il);
+        }
+        ggml_tensor * gate_up = mstream ? mstream->shexp_gate_up_for(il) : nullptr;
+        if (gate_up != nullptr) {
+            ggml_tensor * gu = build_lora_mm(gate_up, cur);
+            cb(gu, "mtp_ffn_gate_up_shexp", il);
+            gu = ggml_swiglu(ctx0, gu);
+            cb(gu, "mtp_ffn_swiglu", il);
+            ffn_shexp = build_lora_mm(layer.ffn_down_shexp, gu);
+            cb(ffn_shexp, "mtp_ffn_shexp", il);
+        }
+        if (gate_up == nullptr && layer.ffn_up_shexp != nullptr) {
+            ffn_shexp =
+                build_ffn(cur,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "mtp_ffn_shexp", il);
+        }
+        if (ffn_shexp != nullptr) {
+            ggml_tensor * shared_gate = nullptr;
+            if (rsg != nullptr) {
+                shared_gate = ggml_view_2d(ctx0, rsg, 1, n_tok_r, rsg->nb[1], ggml_row_size(rsg->type, n_expert));
+                if (n_tok_r > 1) { shared_gate = ggml_cont(ctx0, shared_gate); }
+            } else {
+                ggml_tensor * sg = layer.ffn_gate_inp_shexp;
+                if (sg->type == GGML_TYPE_BF16 && cur->ne[1] > 1) {
+                    sg = ggml_cast(ctx0, sg, GGML_TYPE_F32);
+                }
+                shared_gate = build_lora_mm(sg, cur);
+            }
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "mtp_shared_expert_gate_sigmoid", il);
 
-    if (layer.ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                layer.ffn_up_shexp,   nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
+        }
+        const char * overlap_env = std::getenv("LLAMA_MOE_STREAM_OVERLAP");
+        const bool overlap = overlap_env == nullptr || atoi(overlap_env) != 0;
+        mstream_overlap = overlap ? ffn_shexp : nullptr;
+        ggml_tensor * gate_inp = r16 != nullptr && r16->ne[1] == n_expert ? r16 : layer.ffn_gate_inp;
+        moe_out =
+            build_moe_ffn(cur,
+                gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
                 nullptr,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "mtp_ffn_shexp", il);
-
-        ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "mtp_shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
-
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                n_expert, n_expert_used,
+                LLM_FFN_SILU, true,
+                hparams.expert_weights_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+                rsg ? (n_tok_r != 1 ? ggml_cont(ctx0, ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0))
+                                    : ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0)) : nullptr,
+                layer.ffn_gate_up_exps);
+        cb(moe_out, "mtp_ffn_moe_out", il);
+        mstream_overlap = nullptr;
+        cur = ffn_shexp != nullptr ? ggml_add(ctx0, moe_out, ffn_shexp) : moe_out;
     } else {
-        cur = moe_out;
+        moe_out =
+            build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                nullptr,
+                n_expert, n_expert_used,
+                LLM_FFN_SILU, true,
+                hparams.expert_weights_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+                nullptr, layer.ffn_gate_up_exps);
+        cb(moe_out, "mtp_ffn_moe_out", il);
+
+        if (layer.ffn_up_shexp != nullptr) {
+            ffn_shexp =
+                build_ffn(cur,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "mtp_ffn_shexp", il);
+
+            ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "mtp_shared_expert_gate_sigmoid", il);
+
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
+
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        } else {
+            cur = moe_out;
+        }
     }
     cb(cur, "mtp_ffn_out", il);
 
