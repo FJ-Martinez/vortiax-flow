@@ -299,6 +299,12 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * pr = std::getenv("VX_EDF_PICK_PRUNE")) {
         edf_pick_prune = std::atoi(pr) != 0;
     }
+    if (const char * md = std::getenv("VX_MTP_DEFER_PASSES")) {
+        mtp_defer_passes = std::atoi(md) != 0;
+    }
+    if (const char * mu = std::getenv("VX_MTP_PREFETCH_UNION")) {
+        mtp_prefetch_union = std::atoi(mu) != 0;
+    }
     if (const char * ev = std::getenv("LLAMA_MOE_STREAM_EVLOG")) {
         long long a = 0, b = -1;
         if (std::sscanf(ev, "%lld,%lld", &a, &b) == 2 && b >= a) {
@@ -1538,41 +1544,11 @@ void llama_moe_stream::idle_promote_locked() {
 
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
-void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
-    const int32_t max_issue = 16;
+void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p,
+        int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max) {
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
-    n = std::min<int64_t>(n, (int64_t) prob_candidates);
-    // the two-ahead pass issues at most its ahead2_k most probable candidates (all n value the residents)
-    const int32_t issue_max = ahead2 ? ahead2_k_for(sl.il) : prob_candidates;
     const float tau = ahead2 ? ahead2_tau_for(sl.il) : prob_tau_for(sl.il);
-
-    // P(selected) of each candidate (ids come sorted by router logit, descending)
-    int32_t cand_e[prob_candidates];
-    float   cand_p[prob_candidates];
-    int32_t nc = 0;
-    for (int64_t i = 0; i < n; i++) {
-        const int32_t e = ids[i];
-        if (e < 0 || (uint32_t) e >= sl.n_expert) {
-            continue;
-        }
-        const float rec  = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
-        const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
-        const float z = k_prob_w[0]*logf(std::max(probs[i], 1e-6f)) + k_prob_w[1]*(float) i
-                      + k_prob_w[2]*log1pf((float) sl.route_hotness[e]) + k_prob_w[3]*log1pf(rec)
-                      + k_prob_w[4]*prev + k_prob_w[5];
-        cand_e[nc] = e;
-        cand_p[nc] = sigmoidf_(z);
-        sl.pass_p[e] = cand_p[nc];
-        sl.pass_step[e] = sl.step;
-        nc++;
-    }
-    // sort candidates by probability, descending (n <= 32: insertion sort)
-    for (int32_t i = 1; i < nc; i++) {
-        const int32_t e = cand_e[i]; const float p = cand_p[i];
-        int32_t j = i - 1;
-        while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
-        cand_e[j + 1] = e; cand_p[j + 1] = p;
-    }
+    nc = std::min<int32_t>(nc, prob_union_max);
 
     if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
         // one pass per row of a small batch: the candidates of the step are those of all its rows
@@ -1640,7 +1616,7 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
     int32_t issued = 0;
     // event log: what became of each candidate (I issued, R already resident/loading, T below the threshold,
     //   X over the per-pass cap, V no slot to take)
-    char disp[prob_candidates + 1];
+    char disp[prob_union_max + 1];
     for (int32_t i = 0; i < nc; i++) { disp[i] = 'X'; }
     disp[nc] = 0;
     const bool ev = ev_active();
@@ -1724,6 +1700,95 @@ void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const i
     if (issued > 0) {
         (work_epoch.fetch_add(1), cv_work.notify_all());
     }
+}
+
+void llama_moe_stream::prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2) {
+    n = std::min<int64_t>(n, (int64_t) prob_candidates);
+    // the two-ahead pass issues at most its ahead2_k most probable candidates (all n value the residents)
+    const int32_t issue_max = ahead2 ? ahead2_k_for(sl.il) : prob_candidates;
+
+    // P(selected) of each candidate (ids come sorted by router logit, descending)
+    int32_t cand_e[prob_candidates];
+    float   cand_p[prob_candidates];
+    int32_t nc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const int32_t e = ids[i];
+        if (e < 0 || (uint32_t) e >= sl.n_expert) {
+            continue;
+        }
+        const float rec  = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
+        const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
+        const float z = k_prob_w[0]*logf(std::max(probs[i], 1e-6f)) + k_prob_w[1]*(float) i
+                      + k_prob_w[2]*log1pf((float) sl.route_hotness[e]) + k_prob_w[3]*log1pf(rec)
+                      + k_prob_w[4]*prev + k_prob_w[5];
+        cand_e[nc] = e;
+        cand_p[nc] = sigmoidf_(z);
+        sl.pass_p[e] = cand_p[nc];
+        sl.pass_step[e] = sl.step;
+        nc++;
+    }
+    // sort candidates by probability, descending (n <= 32: insertion sort)
+    for (int32_t i = 1; i < nc; i++) {
+        const int32_t e = cand_e[i]; const float p = cand_p[i];
+        int32_t j = i - 1;
+        while (j >= 0 && cand_p[j] < p) { cand_e[j + 1] = cand_e[j]; cand_p[j + 1] = cand_p[j]; j--; }
+        cand_e[j + 1] = e; cand_p[j + 1] = p;
+    }
+
+    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, 16, issue_max);
+}
+
+void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, const float * base, size_t nb1, int64_t n_cols,
+        int32_t row_off, bool ahead2) {
+    const int32_t ne = (int32_t) sl.n_expert;
+    GGML_ASSERT(ne <= 1024);
+    const int32_t k = std::min<int32_t>(prob_candidates, ne);
+
+    float p_union[1024];
+    int32_t idx[1024];
+    for (int32_t e = 0; e < ne; e++) { p_union[e] = 0.0f; }
+
+    for (int64_t col = 0; col < n_cols; col++) {
+        const float * l = (const float *) ((const char *) base + col * nb1) + row_off;
+        float mx = l[0];
+        for (int32_t i = 1; i < ne; i++) { mx = std::max(mx, l[i]); }
+        float sum = 0.0f;
+        for (int32_t i = 0; i < ne; i++) { sum += expf(l[i] - mx); }
+        for (int32_t i = 0; i < ne; i++) { idx[i] = i; }
+        std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
+        for (int32_t i = 0; i < k; i++) {
+            const int32_t e = idx[i];
+            const float pr   = expf(l[e] - mx) / sum;
+            const float rec  = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
+            const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
+            const float z = k_prob_w[0]*logf(std::max(pr, 1e-6f)) + k_prob_w[1]*(float) i
+                          + k_prob_w[2]*log1pf((float) sl.route_hotness[e]) + k_prob_w[3]*log1pf(rec)
+                          + k_prob_w[4]*prev + k_prob_w[5];
+            const float pc = sigmoidf_(z);
+            p_union[e] = 1.0f - (1.0f - p_union[e]) * (1.0f - pc);
+        }
+    }
+
+    int32_t nz = 0;
+    for (int32_t e = 0; e < ne; e++) {
+        if (p_union[e] > 0.0f) { idx[nz++] = e; }
+    }
+    const int32_t nc = std::min<int32_t>(nz, prob_union_max);
+    std::partial_sort(idx, idx + nc, idx + nz, [&](int32_t x, int32_t y) { return p_union[x] > p_union[y]; });
+
+    int32_t cand_e[prob_union_max];
+    float   cand_p[prob_union_max];
+    for (int32_t i = 0; i < nc; i++) {
+        const int32_t e = idx[i];
+        cand_e[i] = e;
+        cand_p[i] = p_union[e];
+        sl.pass_p[e] = cand_p[i];
+        sl.pass_step[e] = sl.step;
+    }
+
+    const int32_t max_issue = std::min<int32_t>(32, 16 * (int32_t) n_cols);
+    const int32_t issue_max = ahead2 ? std::min<int32_t>(prob_union_max, ahead2_k_for(sl.il) * (int32_t) n_cols) : prob_union_max;
+    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, max_issue, issue_max);
 }
 
 void llama_moe_stream::get_stats(llama_moe_stream_stats & out) const {
@@ -1993,8 +2058,30 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         //   half); softmax and top-k here instead of on the GPU, then the same probabilistic passes as before
         GGML_ASSERT(pred->nb[0] == sizeof(float));   // rows contiguous; columns nb[1] apart (stacked reuse rows after them)
         const int32_t ne = (int32_t) sl->n_expert;
+        const int64_t n_cols = ggml_nrows(pred);
+        GGML_ASSERT(ne <= 1024);
+        if (n_cols > 1 && mgr->mtp_prefetch_union) {
+            // small verification batch (MTP): combine columns with P_union = 1 - prod(1 - P_t) in one pass per horizon so
+            //   earlier tokens cannot evict residents needed by later tokens in the same batch
+            const float * base = (const float *) pred->data;
+            if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
+                mgr->prefetch_prob_union_locked(*next, base, pred->nb[1], n_cols, 0, false);
+            }
+            if (pred->ne[0] >= 2*ne && mgr->ahead2_k > 0) {
+                if (auto * next2 = mgr->ahead((int32_t) sl->il, app_pos, 2)) {
+                    mgr->prefetch_prob_union_locked(*next2, base, pred->nb[1], n_cols, ne, true);
+                }
+            }
+            if (pred->ne[0] >= 3*ne && mgr->ahead2_k > 0 && sl->il + 3 < (int32_t) mgr->layers.size()) {
+                if (auto * next3 = mgr->ahead((int32_t) sl->il, app_pos, 3)) {
+                    mgr->pass3 = true;
+                    mgr->prefetch_prob_union_locked(*next3, base, pred->nb[1], n_cols, 2*ne, true);
+                    mgr->pass3 = false;
+                }
+            }
+        } else {
         // one column per token of a small batch: the same passes for each, in order
-        for (int64_t col = 0; col < ggml_nrows(pred); col++) {
+        for (int64_t col = 0; col < n_cols; col++) {
         const float * lg = (const float *) ((const char *) pred->data + col * pred->nb[1]);
         int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids[llama_moe_stream::prob_candidates];
@@ -2008,7 +2095,6 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             std::partial_sort(idx, idx + k, idx + ne, [&](int32_t x, int32_t y) { return l[x] > l[y]; });
             for (int32_t j = 0; j < k; j++) { ids[j] = idx[j]; pr[j] = expf(l[idx[j]] - mx) / sum; }
         };
-        GGML_ASSERT(ne <= 1024);
         if (auto * next = mgr->ahead((int32_t) sl->il, app_pos, 1); next && mgr->n_prefetch > 0 && pred->ne[0] >= ne) {
             if (decode1) {
                 for (const auto & w : mgr->q_prefetch) {
@@ -2039,6 +2125,7 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
                 mgr->prefetch_prob_locked(*next3, ids, pr, k3, true);
                 mgr->pass3 = false;
             }
+        }
         }
         }
     } else if (pred != nullptr && mgr->n_prefetch > 0) {
@@ -2624,7 +2711,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
     //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
     //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
-    if (mgr->defer_passes && (!waited || tb) && decode1) {
+    if (mgr->defer_passes && (!waited || tb) && (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= 4))) {
         llama_moe_stream::deferred_passes d;
         d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1]; d.app_pos = app_pos;
         const ggml_tensor * src[5] = { pred, pred_p, pred2, pred2_p, xtok };

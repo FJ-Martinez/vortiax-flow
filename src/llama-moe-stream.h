@@ -610,6 +610,10 @@ struct llama_moe_stream {
     // prediction passes of a stop with nothing to wait for run on the pass thread after the GPU goes on
     //   (LLAMA_MOE_STREAM_DEFER, default on); the next stop waits for them first, so the decisions and their order are the same
     bool defer_passes = true;
+    // VX_MTP_DEFER_PASSES (default on): defer prediction passes to pass_thread also in small verification batches (n_tokens <= 4)
+    bool mtp_defer_passes = true;
+    // VX_MTP_PREFETCH_UNION (default on): combine small-batch prediction columns with P_union = 1 - prod(1 - P_t) in one pass
+    bool mtp_prefetch_union = true;
     // LLAMA_MOE_STREAM_TWO_BATCH=1 (2026-11-13, decode of one token): the stop does not wait for its loads; the expert GEMMs
     //   run in two batches, first the experts already resident (the others read as -1: zeros) while the loads finish, then
     //   the rest after llama_moe_stream_remap_late waits for them. Same products per pair, summed as x + 0: same results
@@ -708,8 +712,11 @@ struct llama_moe_stream {
     int64_t             learn_tok0 = 0;
     void    learn_step_locked();
     static constexpr int32_t prob_candidates = 32;
+    static constexpr int32_t prob_union_max  = 64;
     void push_prefetch_locked(const llama_moe_stream_work & w);
+    void prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p, int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max);
     void prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2 = false);
+    void prefetch_prob_union_locked(llama_moe_stream_layer & sl, const float * base, size_t nb1, int64_t n_cols, int32_t row_off, bool ahead2 = false);
 
 
     // reads paced to emulate a slower device (LLAMA_MOE_STREAM_EMULATE_MBPS), for tuning on a desktop
