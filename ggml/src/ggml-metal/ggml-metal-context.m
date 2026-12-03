@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 
 #import <Metal/Metal.h>
+#import <pthread.h>
 
 static void ggml_metal_gpu_time_hook(id<MTLCommandBuffer> cb);
 
@@ -56,7 +57,8 @@ struct ggml_metal {
     // command buffer state
     int n_cb;           // number of extra threads used to submit the command buffers
 
-    uint64_t host_base; // first host-op event value of the graph being encoded
+    uint64_t host_base;  // first host-op event value of the graph being encoded
+    void *   host_event; // per-context MTLSharedEvent (VX_PREENCODE_MULTI; NULL = device default)
     // first node of each extra command buffer, then the end of the graph
     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
@@ -210,6 +212,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pre_sem   = dispatch_semaphore_create(0);
         res->pre_queue = dispatch_queue_create("ggml-metal-preencode", DISPATCH_QUEUE_SERIAL);
+        const char * pm = getenv("VX_PREENCODE_MULTI");
+        res->host_event = (pm == NULL || atoi(pm) != 0) ? ggml_metal_device_host_event_new(dev) : NULL;
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
@@ -218,11 +222,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 }
 
 static void ggml_metal_preencode_drop(ggml_metal_t ctx);
+static void ggml_metal_preencode_unreg(ggml_metal_t ctx);
 static int64_t g_pre_kicks, g_pre_hits, g_pre_drops;
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
+    ggml_metal_preencode_unreg(ctx);
     ggml_metal_preencode_drop(ctx);
     if (getenv("GGML_METAL_PREENCODE")) {
         fprintf(stderr, "ggml_metal_preencode: %lld started, %lld committed, %lld dropped\n",
@@ -277,6 +283,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
     ggml_metal_device_event_free(ctx->dev, ctx->ev_sync);
+    ggml_metal_device_host_event_free(ctx->host_event);
+    ctx->host_event = NULL;
 
     free(ctx);
 }
@@ -557,7 +565,34 @@ static void ggml_metal_graph_plan(ggml_metal_t ctx, struct ggml_cgraph * gf, int
 //   GGML_METAL_PREENCODE=2 also checks a hash of every node before committing (testing). Needs GGML_METAL_HOST_OPS_POLL
 //   (the listener's host calls cannot be withdrawn)
 static int64_t     g_pre_kicks = 0, g_pre_hits = 0, g_pre_drops = 0;
-static ggml_metal_t g_pre_ctx  = NULL;
+static pthread_mutex_t g_pre_mtx = PTHREAD_MUTEX_INITIALIZER;
+static ggml_metal_t    g_pre_ctxs[64];
+static int             g_pre_n_ctxs = 0;
+
+static void ggml_metal_preencode_reg(ggml_metal_t ctx) {
+    pthread_mutex_lock(&g_pre_mtx);
+    for (int i = 0; i < g_pre_n_ctxs; ++i) {
+        if (g_pre_ctxs[i] == ctx) {
+            pthread_mutex_unlock(&g_pre_mtx);
+            return;
+        }
+    }
+    if (g_pre_n_ctxs < 64) {
+        g_pre_ctxs[g_pre_n_ctxs++] = ctx;
+    }
+    pthread_mutex_unlock(&g_pre_mtx);
+}
+
+static void ggml_metal_preencode_unreg(ggml_metal_t ctx) {
+    pthread_mutex_lock(&g_pre_mtx);
+    for (int i = 0; i < g_pre_n_ctxs; ++i) {
+        if (g_pre_ctxs[i] == ctx) {
+            g_pre_ctxs[i] = g_pre_ctxs[--g_pre_n_ctxs];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pre_mtx);
+}
 
 static uint64_t ggml_metal_graph_sig(const struct ggml_cgraph * gf) {
     uint64_t h = 1469598103934665603ull ^ (uint64_t) gf->n_nodes;
@@ -586,8 +621,8 @@ static void ggml_metal_preencode_drop(ggml_metal_t ctx) {
         return;
     }
     ctx->pre_pending = false;
-    ggml_metal_device_host_calls_discard(ctx->dev, ctx->pre_host_base, ctx->pre_host_base + 2*(uint64_t) ctx->pre_n_nodes + 2,
-            ggml_metal_host_call_free);
+    ggml_metal_device_host_calls_discard_ev(ctx->dev, ctx->host_event, ctx->pre_host_base,
+            ctx->pre_host_base + 2*(uint64_t) ctx->pre_n_nodes + 2, ggml_metal_host_call_free);
     for (int i = 0; i <= ctx->pre_n_cb; ++i) {
         if (ctx->pre_bufs[i]) {
             [ctx->pre_bufs[i] release];
@@ -626,7 +661,7 @@ static void ggml_metal_preencode_maybe(ggml_metal_t ctx, struct ggml_cgraph * gf
     ctx->pre_n_cb    = n_cb;
     ctx->pre_running = true;
     ctx->pre_pending = true;
-    g_pre_ctx = ctx;
+    ggml_metal_preencode_reg(ctx);
     g_pre_kicks++;
 
     dispatch_async(ctx->pre_queue, ^{
@@ -671,6 +706,11 @@ static bool ggml_metal_preencode_take(ggml_metal_t ctx, struct ggml_cgraph * gf)
     }
     ctx->pre_pending = false;
     ggml_metal_device_rsets_keep_alive(ctx->dev);
+    // release staged host calls of this pre-encoded graph into the worker right before committing
+    if (ctx->host_event != NULL) {
+        ggml_metal_device_host_calls_activate(ctx->dev, ctx->host_event, ctx->pre_host_base,
+                ctx->pre_host_base + 2*(uint64_t) ctx->pre_n_nodes + 2);
+    }
     // same order as the usual path: the main thread's buffer first
     const int n_cb = ctx->n_cb;
     for (int k = 0; k <= n_cb; ++k) {
@@ -696,8 +736,16 @@ void ggml_backend_metal_preencode_report(int64_t out[3], bool reset) {
 }
 
 void ggml_backend_metal_preencode_drop_all(void) {
-    if (g_pre_ctx) {
-        ggml_metal_preencode_drop(g_pre_ctx);
+    ggml_metal_t copy[64];
+    int n = 0;
+    pthread_mutex_lock(&g_pre_mtx);
+    n = g_pre_n_ctxs;
+    for (int i = 0; i < n; ++i) {
+        copy[i] = g_pre_ctxs[i];
+    }
+    pthread_mutex_unlock(&g_pre_mtx);
+    for (int i = 0; i < n; ++i) {
+        ggml_metal_preencode_drop(copy[i]);
     }
 }
 
@@ -840,6 +888,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+                ggml_metal_op_set_host_state(ctx_op, ctx->host_base, ctx->host_event, false);
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -1079,7 +1128,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
-        ggml_metal_op_set_host_base(ctx_op, ctx->host_base);
+        ggml_metal_op_set_host_state(ctx_op, ctx->host_base, ctx->host_event, ctx->enc_hold && ctx->host_event != NULL);
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);

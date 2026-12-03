@@ -24,6 +24,7 @@ ggml_metal_op_t ggml_metal_op_init(
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 void ggml_metal_op_set_host_base(ggml_metal_op_t ctx, uint64_t host_base);
+void ggml_metal_op_set_host_state(ggml_metal_op_t ctx, uint64_t host_base, void * host_event, bool host_staged);
 int  ggml_metal_op_host(ggml_metal_op_t ctx, int idx);
 // frees the data of a host call that will never run (see ggml_metal_device_host_calls_discard)
 void ggml_metal_host_call_free(void * data);

@@ -108,7 +108,7 @@ struct ggml_metal_op {
         ggml_mem_ranges_free(this->mem_ranges);
         if (host_pending) {
             // the command buffer ends before anything depended on the op: wait for it here
-            ggml_metal_device_encode_host_wait(dev, cmd_buf, host_value);
+            ggml_metal_device_encode_host_wait_ext(dev, cmd_buf, host_event, host_value);
             host_pending = false;
         }
         if (host_ranges) {
@@ -169,7 +169,9 @@ struct ggml_metal_op {
     ggml_metal_encoder_t enc;
 
     // first host-op event value of this graph (ggml_metal_device_host_values_reserve)
-    uint64_t host_base = 0;
+    uint64_t host_base   = 0;
+    void *   host_event  = nullptr; // per-context MTLSharedEvent (NULL = device default)
+    bool     host_staged = false;   // true while pre-encoding into uncommitted command buffers
 
     // host op overlap - the signaled op not yet waited for (its event value and memory ranges)
     bool              host_overlap = false;
@@ -334,7 +336,7 @@ static void ggml_metal_op_host_flush(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_end_encoding(ctx->enc);
         ggml_metal_encoder_free(ctx->enc);
     }
-    ggml_metal_device_encode_host_wait(ctx->dev, ctx->cmd_buf, ctx->host_value);
+    ggml_metal_device_encode_host_wait_ext(ctx->dev, ctx->cmd_buf, ctx->host_event, ctx->host_value);
     ctx->enc = ctx->new_enc();
     if (ctx->mem_ranges) {
         ggml_mem_ranges_reset(ctx->mem_ranges);
@@ -757,6 +759,12 @@ void ggml_metal_op_set_host_base(ggml_metal_op_t ctx, uint64_t host_base) {
     ctx->host_base = host_base;
 }
 
+void ggml_metal_op_set_host_state(ggml_metal_op_t ctx, uint64_t host_base, void * host_event, bool host_staged) {
+    ctx->host_base   = host_base;
+    ctx->host_event  = host_event;
+    ctx->host_staged = host_staged;
+}
+
 // the call runs asynchronously, when the GPU reaches it - possibly after the caller already built the
 //   next graph in the same memory (llama_decode does not wait between ubatches/calls), so the node and
 //   its sources are copied at encode time. Only the metadata is copied: the data lives in device buffers
@@ -867,8 +875,8 @@ int ggml_metal_op_host(ggml_metal_op_t ctx, int idx) {
     ggml_metal_host_call * call = new ggml_metal_host_call(op);
     call->slot = ctx->host_spin_frac > 0.0f ? ctx->graph_idx(idx) % GGML_METAL_HOST_EMA_N : -1;
     ctx->host_slot = call->slot;
-    ggml_metal_device_encode_host_call(ctx->dev, ctx->cmd_buf, value, ggml_metal_host_call_run, call,
-            /*wait =*/ !ctx->host_overlap);
+    ggml_metal_device_encode_host_call_ext(ctx->dev, ctx->cmd_buf, ctx->host_event, value, ggml_metal_host_call_run, call,
+            /*wait =*/ !ctx->host_overlap, ctx->host_staged);
     if (ctx->host_overlap) {
         ctx->host_pending = true;
         ctx->host_value   = value;

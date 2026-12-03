@@ -1557,9 +1557,11 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
 //   value order (command buffers are encoded in parallel), so the worker always waits on the smallest
 //   pending value.
 struct ggml_metal_host_call_entry {
-    uint64_t value;
+    uint64_t           value;
+    id<MTLSharedEvent> event;
     void (*fn)(void *);
-    void * data;
+    void *             data;
+    bool               staged;
 };
 
 struct ggml_metal_host_worker {
@@ -1586,10 +1588,10 @@ static void ggml_metal_host_worker_set_flag(struct ggml_metal_host_worker * w, v
     w->flag = flag;
 }
 
-// wait until the GPU signals `value`: optionally sleep for ~65% of the EMA wait, then spin 64 reads and sleep 10 us
+// wait until the GPU signals `value` on `ev`: optionally sleep for ~65% of the EMA wait, then spin 64 reads and sleep 10 us
 //   between reads. Returns false when a call with a smaller value shows up meanwhile, or this one is withdrawn
-static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint64_t value) {
-    if (w->event.signaledValue >= value) {
+static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, id<MTLSharedEvent> ev, uint64_t value) {
+    if (ev.signaledValue >= value) {
         if (w->ema_on) {
             w->ema_us *= 0.75f;
         }
@@ -1601,7 +1603,7 @@ static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint6
         const float target = w->ema_us * 0.65f;
         const useconds_t sl = (useconds_t) (target > 1200.0f ? 1200.0f : target);
         usleep(sl);
-        if (w->event.signaledValue >= value) {
+        if (ev.signaledValue >= value) {
             // woke slightly after the GPU arrived: decay downward quickly (e.g. verify -> draft switch)
             w->ema_us *= 0.75f;
             return true;
@@ -1609,7 +1611,7 @@ static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint6
     }
 
     for (int spin = 0; ; spin++) {
-        if (w->event.signaledValue >= value) {
+        if (ev.signaledValue >= value) {
             if (w->ema_on) {
                 const float dt = (float) (ggml_time_us() - t0);
                 if (dt > 0.0f && dt < 20000.0f) {
@@ -1626,7 +1628,7 @@ static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint6
         if ((spin & 15) == 15) {
             pthread_mutex_lock(&w->mtx);
             const int j = ggml_metal_host_worker_min_locked(w);
-            const bool changed = j < 0 || w->calls[j].value != value;
+            const bool changed = j < 0 || w->calls[j].value != value || w->calls[j].event != ev;
             pthread_mutex_unlock(&w->mtx);
             if (changed) {
                 return false;
@@ -1638,6 +1640,9 @@ static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint6
 static int ggml_metal_host_worker_min_locked(struct ggml_metal_host_worker * w) {
     int imin = -1;
     for (int i = 0; i < w->n_calls; i++) {
+        if (w->calls[i].staged) {
+            continue;
+        }
         if (imin < 0 || w->calls[i].value < w->calls[imin].value) {
             imin = i;
         }
@@ -1652,23 +1657,29 @@ static void * ggml_metal_host_worker_main(void * arg) {
 
     pthread_mutex_lock(&w->mtx);
     while (true) {
-        while (!w->stop && w->n_calls == 0) {
+        int i = -1;
+        while (!w->stop && (i = ggml_metal_host_worker_min_locked(w)) < 0) {
             pthread_cond_wait(&w->cv, &w->mtx);
         }
         if (w->stop) {
             break;
         }
-        int i = ggml_metal_host_worker_min_locked(w);
-        const uint64_t value = w->calls[i].value;
+        const uint64_t     value = w->calls[i].value;
+        id<MTLSharedEvent> ev    = [w->calls[i].event retain];
         pthread_mutex_unlock(&w->mtx);
 
-        const bool reached = ggml_metal_host_worker_wait(w, value);
+        const bool reached = ggml_metal_host_worker_wait(w, ev, value);
 
         pthread_mutex_lock(&w->mtx);
         if (!reached) {
+            [ev release];
             continue;
         }
         i = ggml_metal_host_worker_min_locked(w);
+        if (i < 0 || w->calls[i].value != value || w->calls[i].event != ev) {
+            [ev release];
+            continue;
+        }
         struct ggml_metal_host_call_entry call = w->calls[i];
         w->calls[i] = w->calls[--w->n_calls];
         pthread_mutex_unlock(&w->mtx);
@@ -1676,7 +1687,9 @@ static void * ggml_metal_host_worker_main(void * arg) {
         call.fn(call.data);
         atomic_thread_fence(memory_order_release);
         if (w->flag) { __atomic_store_n(w->flag, (uint32_t) (call.value + 1), __ATOMIC_RELEASE); }
-        w->event.signaledValue = call.value + 1;
+        call.event.signaledValue = call.value + 1;
+        [call.event release];
+        [ev release];
 
         pthread_mutex_lock(&w->mtx);
     }
@@ -1704,20 +1717,27 @@ static void ggml_metal_host_worker_free(struct ggml_metal_host_worker * w) {
     pthread_cond_signal(&w->cv);
     pthread_mutex_unlock(&w->mtx);
     pthread_join(w->thread, NULL);
+    for (int i = 0; i < w->n_calls; i++) {
+        [w->calls[i].event release];
+    }
     pthread_mutex_destroy(&w->mtx);
     pthread_cond_destroy(&w->cv);
     free(w->calls);
     free(w);
 }
 
-static void ggml_metal_host_worker_push(struct ggml_metal_host_worker * w, uint64_t value, void (*fn)(void *), void * data) {
+static void ggml_metal_host_worker_push(struct ggml_metal_host_worker * w, id<MTLSharedEvent> ev, uint64_t value,
+        void (*fn)(void *), void * data, bool staged) {
+    [ev retain];
     pthread_mutex_lock(&w->mtx);
     if (w->n_calls == w->cap_calls) {
         w->cap_calls *= 2;
         w->calls = realloc(w->calls, w->cap_calls*sizeof(struct ggml_metal_host_call_entry));
     }
-    w->calls[w->n_calls++] = (struct ggml_metal_host_call_entry) { value, fn, data };
-    pthread_cond_signal(&w->cv);
+    w->calls[w->n_calls++] = (struct ggml_metal_host_call_entry) { value, ev, fn, data, staged };
+    if (!staged) {
+        pthread_cond_signal(&w->cv);
+    }
     pthread_mutex_unlock(&w->mtx);
 }
 
@@ -1873,17 +1893,31 @@ uint64_t ggml_metal_device_host_values_reserve(ggml_metal_device_t dev, uint64_t
     return atomic_fetch_add(&dev->host_value, n) + 1;
 }
 
-void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value, void (*fn)(void *), void * data, bool wait) {
+void * ggml_metal_device_host_event_new(ggml_metal_device_t dev) {
+    if (!dev || !dev->props.use_host_ops) {
+        return NULL;
+    }
+    return (void *) [dev->mtl_device newSharedEvent];
+}
+
+void ggml_metal_device_host_event_free(void * ev) {
+    if (ev != NULL) {
+        [(id<MTLSharedEvent>) ev release];
+    }
+}
+
+void ggml_metal_device_encode_host_call_ext(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, void * ev_raw,
+        uint64_t value, void (*fn)(void *), void * data, bool wait, bool staged) {
     GGML_ASSERT(dev->props.use_host_ops);
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
-    id<MTLSharedEvent>   event   = dev->host_event;
+    id<MTLSharedEvent>   event   = ev_raw != NULL ? (id<MTLSharedEvent>) ev_raw : dev->host_event;
     volatile uint32_t *  flag    = (volatile uint32_t *) dev->host_flag.contents;
 
     // read on every call so it can be switched between graphs (never while a graph is in flight)
     const char * poll = getenv("GGML_METAL_HOST_OPS_POLL");
     if (poll != NULL && atoi(poll) != 0) {
-        ggml_metal_host_worker_push(dev->host_worker, value, fn, data);
+        ggml_metal_host_worker_push(dev->host_worker, event, value, fn, data, staged);
     } else {
         [event notifyListener:dev->host_listener atValue:value block:^(id<MTLSharedEvent> ev, uint64_t v) {
             GGML_UNUSED(v);
@@ -1901,21 +1935,51 @@ void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_
     }
 }
 
-void ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, uint64_t hi, void (*free_fn)(void *)) {
+void ggml_metal_device_encode_host_call(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value, void (*fn)(void *), void * data, bool wait) {
+    ggml_metal_device_encode_host_call_ext(dev, cmd_buf_raw, NULL, value, fn, data, wait, false);
+}
+
+void ggml_metal_device_host_calls_activate(ggml_metal_device_t dev, void * ev_raw, uint64_t lo, uint64_t hi) {
     struct ggml_metal_host_worker * w = dev->host_worker;
     if (w == NULL) {
         return;
     }
+    id<MTLSharedEvent> target = ev_raw != NULL ? (id<MTLSharedEvent>) ev_raw : dev->host_event;
+    bool woke = false;
+    pthread_mutex_lock(&w->mtx);
+    for (int i = 0; i < w->n_calls; i++) {
+        if (w->calls[i].staged && w->calls[i].event == target && w->calls[i].value >= lo && w->calls[i].value < hi) {
+            w->calls[i].staged = false;
+            woke = true;
+        }
+    }
+    if (woke) {
+        pthread_cond_signal(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mtx);
+}
+
+void ggml_metal_device_host_calls_discard_ev(ggml_metal_device_t dev, void * ev_raw, uint64_t lo, uint64_t hi, void (*free_fn)(void *)) {
+    struct ggml_metal_host_worker * w = dev->host_worker;
+    if (w == NULL) {
+        return;
+    }
+    id<MTLSharedEvent> target = ev_raw != NULL ? (id<MTLSharedEvent>) ev_raw : dev->host_event;
     pthread_mutex_lock(&w->mtx);
     for (int i = 0; i < w->n_calls; ) {
-        if (w->calls[i].value >= lo && w->calls[i].value < hi) {
+        if (w->calls[i].event == target && w->calls[i].value >= lo && w->calls[i].value < hi) {
             free_fn(w->calls[i].data);
+            [w->calls[i].event release];
             w->calls[i] = w->calls[--w->n_calls];
         } else {
             i++;
         }
     }
     pthread_mutex_unlock(&w->mtx);
+}
+
+void ggml_metal_device_host_calls_discard(ggml_metal_device_t dev, uint64_t lo, uint64_t hi, void (*free_fn)(void *)) {
+    ggml_metal_device_host_calls_discard_ev(dev, NULL, lo, hi, free_fn);
 }
 
 // rounds per us of kernel_host_spin on this GPU at full clock, measured once (GPU timestamps of a few warm runs; the
@@ -1978,9 +2042,14 @@ bool ggml_metal_device_host_flag(ggml_metal_device_t dev, struct ggml_metal_buff
     return true;
 }
 
-void ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value) {
+void ggml_metal_device_encode_host_wait_ext(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, void * ev_raw, uint64_t value) {
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
-    [cmd_buf encodeWaitForEvent:dev->host_event value:value + 1];
+    id<MTLSharedEvent>   event   = ev_raw != NULL ? (id<MTLSharedEvent>) ev_raw : dev->host_event;
+    [cmd_buf encodeWaitForEvent:event value:value + 1];
+}
+
+void ggml_metal_device_encode_host_wait(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value) {
+    ggml_metal_device_encode_host_wait_ext(dev, cmd_buf_raw, NULL, value);
 }
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
