@@ -648,11 +648,13 @@ static void ggml_metal_preencode_maybe(ggml_metal_t ctx, struct ggml_cgraph * gf
     const bool verify = atoi(pe) >= 2;
     const int  n_cb   = ctx->n_cb;
 
-    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-    for (int i = 0; i <= n_cb; ++i) {
-        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-        [cmd_buf retain];
-        ctx->pre_bufs[i] = cmd_buf;
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        for (int i = 0; i <= n_cb; ++i) {
+            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            ctx->pre_bufs[i] = cmd_buf;
+        }
     }
     const int n_main = MAX(64, 0.1*gf->n_nodes);
     ctx->pre_gf      = gf;
@@ -712,17 +714,19 @@ static bool ggml_metal_preencode_take(ggml_metal_t ctx, struct ggml_cgraph * gf)
                 ctx->pre_host_base + 2*(uint64_t) ctx->pre_n_nodes + 2);
     }
     // same order as the usual path: the main thread's buffer first
-    const int n_cb = ctx->n_cb;
-    for (int k = 0; k <= n_cb; ++k) {
-        const int i = k == 0 ? n_cb : k - 1;
-        if (ctx->cmd_bufs[i].obj) {
-            [ctx->cmd_bufs[i].obj release];
+    @autoreleasepool {
+        const int n_cb = ctx->n_cb;
+        for (int k = 0; k <= n_cb; ++k) {
+            const int i = k == 0 ? n_cb : k - 1;
+            if (ctx->cmd_bufs[i].obj) {
+                [ctx->cmd_bufs[i].obj release];
+            }
+            ctx->cmd_bufs[i].obj = ctx->pre_bufs[i];
+            ctx->pre_bufs[i] = nil;
+            ggml_metal_gpu_time_hook(ctx->cmd_bufs[i].obj);
+            [ctx->cmd_bufs[i].obj commit];
+            ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
         }
-        ctx->cmd_bufs[i].obj = ctx->pre_bufs[i];
-        ctx->pre_bufs[i] = nil;
-        ggml_metal_gpu_time_hook(ctx->cmd_bufs[i].obj);
-        [ctx->cmd_bufs[i].obj commit];
-        ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
     }
     g_pre_hits++;
     return true;
