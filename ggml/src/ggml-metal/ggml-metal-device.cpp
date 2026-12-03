@@ -1112,6 +1112,12 @@ static bool ggml_metal_q8_0_sg() {
     return on;
 }
 
+// GGML_METAL_Q2_0_VEC=1: vectorized q2_0 mat-vec (float4 y + uint16_t qs + 4-way parallel select/add)
+static bool ggml_metal_q2_0_vec() {
+    const char * v = getenv("GGML_METAL_Q2_0_VEC");
+    return v != nullptr && atoi(v) != 0;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1160,6 +1166,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q2_0;
                 nr0 = N_R0_Q2_0;
+                if (ggml_metal_q2_0_vec() && ne00 % ggml_blck_size(tsrc0) == 0) {
+                    suffix = "_vec";
+                }
             } break;
         case GGML_TYPE_Q4_0:
             {
@@ -1493,6 +1502,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q2_0;
                 nr0 = N_R0_Q2_0;
+                if (ggml_metal_q2_0_vec() && ne00 % ggml_blck_size(tsrc0) == 0) {
+                    suffix = "_vec";
+                }
             } break;
         case GGML_TYPE_Q4_0:
             {
