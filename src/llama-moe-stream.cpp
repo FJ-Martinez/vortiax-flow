@@ -3082,11 +3082,18 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
     }
 
     if (w == 0) {
+        const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
+        mgr->cur_il = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
+        if (app_pos >= 0 && !mgr->app_order.empty()) {
+            mgr->cur_app = (app_pos + 1) % (int32_t) mgr->app_order.size();
+        }
         mgr->plan_waves_locked(*sl, ids, n);
         // prefill prediction for the next layer (see build_moe_ffn): count its predicted experts over the batch and queue the
         //   missing ones, most wanted first, up to one wave of its capacity; its predicted residents are kept from eviction
         const ggml_tensor * pr = dst->src[1];
-        llama_moe_stream_layer * nx = mgr->layer((int32_t) sl->il + 1);
+        llama_moe_stream_layer * nx = (mgr->loop_edf && !mgr->app_order.empty())
+            ? mgr->ahead((int32_t) sl->il, app_pos, 1)
+            : mgr->layer((int32_t) sl->il + 1);
         // slots left out of the prediction for the layer's own demand: 8 (as measured so far), LLAMA_MOE_STREAM_PF_RESERVE=n,
         //   or =k for the experts per token of the model (6 in Kolibri, 8 in Qwen 35B; 2026-11-29, to measure)
         static const int pf_reserve_env = [] {
