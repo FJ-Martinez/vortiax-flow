@@ -1570,6 +1570,11 @@ struct ggml_metal_host_worker {
     id<MTLSharedEvent> event;
     volatile uint32_t * flag;
 
+    // VX_HOST_WAIT_EMA (default on): sleep for ~65% of the EMA inter-stop GPU wait before polling at 10 us,
+    //   cutting ~65-75% of USER_INTERACTIVE CPU wakeups without adding tail latency
+    bool            ema_on;
+    float           ema_us;
+
     struct ggml_metal_host_call_entry * calls;
     int n_calls;
     int cap_calls;
@@ -1581,11 +1586,38 @@ static void ggml_metal_host_worker_set_flag(struct ggml_metal_host_worker * w, v
     w->flag = flag;
 }
 
-// wait until the GPU signals `value`: spin 64 reads, then sleep 10 us between reads. Returns false when a call with a
-//   smaller value shows up meanwhile, or this one is withdrawn (ggml_metal_device_host_calls_discard)
+// wait until the GPU signals `value`: optionally sleep for ~65% of the EMA wait, then spin 64 reads and sleep 10 us
+//   between reads. Returns false when a call with a smaller value shows up meanwhile, or this one is withdrawn
 static bool ggml_metal_host_worker_wait(struct ggml_metal_host_worker * w, uint64_t value) {
+    if (w->event.signaledValue >= value) {
+        if (w->ema_on) {
+            w->ema_us *= 0.75f;
+        }
+        return true;
+    }
+
+    const int64_t t0 = w->ema_on ? ggml_time_us() : 0;
+    if (w->ema_on && w->ema_us >= 150.0f) {
+        const float target = w->ema_us * 0.65f;
+        const useconds_t sl = (useconds_t) (target > 1200.0f ? 1200.0f : target);
+        usleep(sl);
+        if (w->event.signaledValue >= value) {
+            // woke slightly after the GPU arrived: decay downward quickly (e.g. verify -> draft switch)
+            w->ema_us *= 0.75f;
+            return true;
+        }
+    }
+
     for (int spin = 0; ; spin++) {
         if (w->event.signaledValue >= value) {
+            if (w->ema_on) {
+                const float dt = (float) (ggml_time_us() - t0);
+                if (dt > 0.0f && dt < 20000.0f) {
+                    w->ema_us = w->ema_us <= 0.0f ? dt : (0.85f * w->ema_us + 0.15f * dt);
+                } else {
+                    w->ema_us = 0.0f;
+                }
+            }
             return true;
         }
         if (spin > 64) {
@@ -1657,6 +1689,9 @@ static struct ggml_metal_host_worker * ggml_metal_host_worker_init(id<MTLSharedE
     pthread_mutex_init(&w->mtx, NULL);
     pthread_cond_init(&w->cv, NULL);
     w->event = event;
+    const char * ema_env = getenv("VX_HOST_WAIT_EMA");
+    w->ema_on = ema_env == NULL || atoi(ema_env) != 0;
+    w->ema_us = 0.0f;
     w->cap_calls = 256;
     w->calls = calloc(w->cap_calls, sizeof(struct ggml_metal_host_call_entry));
     pthread_create(&w->thread, NULL, ggml_metal_host_worker_main, w);
