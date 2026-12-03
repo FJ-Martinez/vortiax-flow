@@ -212,8 +212,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pre_sem   = dispatch_semaphore_create(0);
         res->pre_queue = dispatch_queue_create("ggml-metal-preencode", DISPATCH_QUEUE_SERIAL);
+        // VX_PREENCODE_MULTI=1 (opt-in, 2026-12-03): own host-op event per context, so that a graph pre-encoded in one context
+        //   (staged calls) does not hold the host worker while another context runs - only needed for the pre-encode with MTP,
+        //   which gave nothing on the iPhone 18 (batches of 1-3 tokens: 34 of 78 graphs dropped). Off: the device event, as before
         const char * pm = getenv("VX_PREENCODE_MULTI");
-        res->host_event = (pm == NULL || atoi(pm) != 0) ? ggml_metal_device_host_event_new(dev) : NULL;
+        res->host_event = (pm != NULL && atoi(pm) != 0) ? ggml_metal_device_host_event_new(dev) : NULL;
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
@@ -579,6 +582,8 @@ static void ggml_metal_preencode_reg(ggml_metal_t ctx) {
     }
     if (g_pre_n_ctxs < 64) {
         g_pre_ctxs[g_pre_n_ctxs++] = ctx;
+    } else {
+        GGML_LOG_WARN("%s: more than 64 contexts pre-encode: this one is left out of ggml_backend_metal_preencode_drop_all\n", __func__);
     }
     pthread_mutex_unlock(&g_pre_mtx);
 }
@@ -740,17 +745,13 @@ void ggml_backend_metal_preencode_report(int64_t out[3], bool reset) {
 }
 
 void ggml_backend_metal_preencode_drop_all(void) {
-    ggml_metal_t copy[64];
-    int n = 0;
+    // under the registry lock: ggml_metal_free unregisters its context (same lock) before freeing it, so a context cannot
+    //   be freed while it is being dropped here
     pthread_mutex_lock(&g_pre_mtx);
-    n = g_pre_n_ctxs;
-    for (int i = 0; i < n; ++i) {
-        copy[i] = g_pre_ctxs[i];
+    for (int i = 0; i < g_pre_n_ctxs; ++i) {
+        ggml_metal_preencode_drop(g_pre_ctxs[i]);
     }
     pthread_mutex_unlock(&g_pre_mtx);
-    for (int i = 0; i < n; ++i) {
-        ggml_metal_preencode_drop(copy[i]);
-    }
 }
 
 // GGML_METAL_GPU_TIME=N: every N graphs, the mean GPU time of their command buffers (GPUEndTime - GPUStartTime, summed)

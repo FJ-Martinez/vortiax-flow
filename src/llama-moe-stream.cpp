@@ -788,6 +788,20 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
 }
 
 void llama_moe_stream::refresh_hot_decay() {
+    // looped models: distance (in applications) from each app_order position to the next application of each layer, so that
+    //   deadline_of_layer is a lookup and not a scan of app_order for every queued item under the lock
+    app_dist.clear();
+    app_dist_nl = (int32_t) layers.size();
+    if (loop_edf && !app_order.empty() && app_dist_nl > 0) {
+        const int32_t n = (int32_t) app_order.size();
+        app_dist.assign((size_t) n * app_dist_nl, n);
+        for (int32_t c = 0; c < n; c++) {
+            for (int32_t d = n - 1; d >= 0; d--) {   // nearest last: it wins
+                const int32_t il = app_order[(c + d) % n];
+                if (il >= 0 && il < app_dist_nl) { app_dist[(size_t) c * app_dist_nl + il] = d; }
+            }
+        }
+    }
     int64_t calls_per_tok = 0;
     if (loop_edf && !app_order.empty()) {
         for (const int32_t il : app_order) {
@@ -3083,8 +3097,10 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
 
     if (w == 0) {
         const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
-        mgr->cur_il = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
-        if (app_pos >= 0 && !mgr->app_order.empty()) {
+        // looped models (VX_LOOP_EDF): the deadlines of the prefill waves follow the execution order. The other models keep
+        //   the deadlines of the latest stop, as before (moving cur_il here is unmeasured for them)
+        if (mgr->loop_edf && app_pos >= 0 && !mgr->app_order.empty()) {
+            mgr->cur_il  = ((int32_t) sl->il + 1) % std::max<int32_t>(1, (int32_t) mgr->layers.size());
             mgr->cur_app = (app_pos + 1) % (int32_t) mgr->app_order.size();
         }
         mgr->plan_waves_locked(*sl, ids, n);

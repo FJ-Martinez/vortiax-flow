@@ -746,9 +746,14 @@ struct llama_moe_stream {
     int32_t cur_il = 0; // next layer to be decided (the latest remap's layer + 1)
     int32_t cur_app = 0; // next position in app_order (looped models)
     int32_t last_app_pos = 1 << 30;
+    std::vector<int32_t> app_dist;      // [cur_app * app_dist_nl + il] (refresh_hot_decay), looped models
+    int32_t              app_dist_nl = 0;
     int32_t deadline_of_layer(int32_t il) const {
         if (loop_edf && !app_order.empty()) {
             const int32_t n = (int32_t) app_order.size();
+            if (!app_dist.empty() && cur_app >= 0 && cur_app < n && il >= 0 && il < app_dist_nl) {
+                return app_dist[(size_t) cur_app * app_dist_nl + il];
+            }
             for (int32_t d = 0; d < n; d++) {
                 if (app_order[(cur_app + d) % n] == il) { return d; }
             }
