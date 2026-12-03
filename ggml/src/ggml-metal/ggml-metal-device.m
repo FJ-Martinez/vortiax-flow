@@ -1572,8 +1572,9 @@ struct ggml_metal_host_worker {
     id<MTLSharedEvent> event;
     volatile uint32_t * flag;
 
-    // VX_HOST_WAIT_EMA (default on): sleep for ~65% of the EMA inter-stop GPU wait before polling at 10 us,
-    //   cutting ~65-75% of USER_INTERACTIVE CPU wakeups without adding tail latency
+    // VX_HOST_WAIT_EMA=1 (opt-in, default off): sleep for ~65% of the EMA inter-stop GPU wait before polling at 10 us.
+    //   Measured on iPhone 18 PM: +0.8 ms/tok on Inkling (48 stops) and +0.1-0.2 ms/tok on 35B MTP due to iOS usleep
+    //   wakeup jitter; the app already switches to event-driven wait in serious thermal state, so keep opt-in.
     bool            ema_on;
     float           ema_us;
 
@@ -1703,7 +1704,7 @@ static struct ggml_metal_host_worker * ggml_metal_host_worker_init(id<MTLSharedE
     pthread_cond_init(&w->cv, NULL);
     w->event = event;
     const char * ema_env = getenv("VX_HOST_WAIT_EMA");
-    w->ema_on = ema_env == NULL || atoi(ema_env) != 0;
+    w->ema_on = ema_env != NULL && atoi(ema_env) != 0;
     w->ema_us = 0.0f;
     w->cap_calls = 256;
     w->calls = calloc(w->cap_calls, sizeof(struct ggml_metal_host_call_entry));

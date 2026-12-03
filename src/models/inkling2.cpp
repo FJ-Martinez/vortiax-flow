@@ -519,10 +519,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
-    // MoE expert streaming (decode + multi-wave prefill): the router of the next layer application, on this one's FFN input
-    //   normalized with that layer's norm, predicts its experts; the stop (or wave 0 in prefill) of this layer prefetches them
-    //   (looped: the next application in execution order, llama_moe_stream::app_order). VX_INKLING_PREFILL_PRED=0 = decode only
-    static const bool prefill_pred = [] { const char * v = std::getenv("VX_INKLING_PREFILL_PRED"); return v == nullptr || std::atoi(v) != 0; }();
+    // MoE expert streaming (decode + opt-in multi-wave prefill): the router of the next layer application, on this
+    //   one's FFN input normalized with that layer's norm, predicts its experts; the stop (or wave 0 in prefill) of this
+    //   layer prefetches them (looped: llama_moe_stream::app_order). VX_INKLING_PREFILL_PRED=1 enables in prefill
+    //   (default off: +5.1% on Mac SSD, -2.0% on iPhone 18 PM 1764-tok prefill due to cache contention).
+    static const bool prefill_pred = [] { const char * v = std::getenv("VX_INKLING_PREFILL_PRED"); return v != nullptr && std::atoi(v) != 0; }();
     if (mstream && mstream->n_prefetch > 0 && (n_tokens == 1 || prefill_pred) && !mstream->app_order.empty() &&
             (size_t) il < mstream->app_index.size() && mstream->app_index[il] >= 0 &&
             mstream->app_index[il] + 1 < (int32_t) mstream->app_order.size()) {
