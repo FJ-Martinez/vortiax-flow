@@ -741,7 +741,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // draft head in fewer bits (LLAMA_MTP_DRAFT_HEAD), as in qwen35moe: same rows as the pruned head, only for the draft
+    //   step (the iPhone 18 profile: the q5_K head was 69 % of the draft's GPU)
+    ggml_tensor * head_w = model.output;
+    if (mstream && mstream->mtp_draft_head && model.output == mstream->vocab_head) {
+        head_w = mstream->mtp_draft_head;
+    }
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
