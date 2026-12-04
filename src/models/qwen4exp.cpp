@@ -7,6 +7,17 @@
 #include <algorithm>
 #include <cinttypes>
 
+// LLAMA_MOE_SMALL_MERGE_MAX=N (speculative verification batches): up to N tokens per ubatch use the merged matrices of
+//   single-token decode (alpha+beta, router+shared gate), as in qwen35moe. Default 1
+static int64_t qwen4exp_small_merge_max() {
+    static const int64_t n = [] {
+        const char * v = getenv("LLAMA_MOE_SMALL_MERGE_MAX");
+        const int x = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+    }();
+    return n;
+}
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -386,9 +397,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // w_norm_s = w_norm / hc (a power of two): xn/hc straight from the norm, so the 1/hc scale of the down+inject rows and
     //   of the stream mean go away (80 SCALE nodes per token). Exact: scaling by a power of two commutes with rounding, so
     //   (W·xn)/hc, mean(xn·g)/hc and the inject rows have the same bits. Only with the merged rows and the fused HC_PRE,
-    //   and only for one token: the batched matmuls (mul_mm, mul_mv_ext) read src1 as half, where xn/hc can fall into
-    //   the subnormals and lose bits (the text changed with it in the prefill)
-    const bool prescaled = w_norm_s != nullptr && w_down_inject != nullptr && cparams.fused_dsv4_hc_pre && il >= 0 && nt == 1;
+    //   and not in the prefill: mul_mm reads src1 as half, where xn/hc can fall into the subnormals and lose bits (the text
+    //   changed with it). VX_HC_PRESCALE_MAX=N (default 4): batches of up to N tokens (MTP verification); 1 = one token
+    static const int64_t prescale_max = [] { const char * v = getenv("VX_HC_PRESCALE_MAX"); return (int64_t) (v ? atoi(v) : 4); }();
+    const bool prescaled = w_norm_s != nullptr && w_down_inject != nullptr && cparams.fused_dsv4_hc_pre && il >= 0 &&
+                           nt >= 1 && nt <= std::max<int64_t>(1, prescale_max);
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
@@ -702,12 +715,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
     cb(res_hc, "mtp_eh_proj", il);
 
-    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il,
+            layer.hc_attn_norm_s);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il,
+            layer.hc_ffn_norm_s);
     cur    = ffn_mix.cur;
     cur    = build_layer_ffn(cur, il);
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
@@ -1194,15 +1209,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
         alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
-    } else if (ggml_tensor * ab = mstream && cur->ne[1] == 1 ? mstream->ssm_ab_for(il) : nullptr) {
-        // single-token decode with alpha and beta back to back in the file: one matmul over the same bytes (alpha rows
-        //   first), as in qwen35moe; row by row the same result
+    } else if (ggml_tensor * ab = mstream && cur->ne[1] <= qwen4exp_small_merge_max() ? mstream->ssm_ab_for(il) : nullptr) {
+        // decode or a small verification batch (LLAMA_MOE_SMALL_MERGE_MAX) with alpha and beta back to back in the file:
+        //   one matmul over the same bytes (alpha rows first), as in qwen35moe; row by row the same result. Strided views
+        //   as the ssm_beta_alpha_cat path above, no copies
         ggml_tensor * ab_out = build_lora_mm(ab, cur);
         cb(ab_out, "alpha_beta", il);
-        beta  = ggml_view_2d(ctx0, ab_out, num_v_heads, 1, ab_out->nb[1], ggml_row_size(ab_out->type, num_v_heads));
-        beta  = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-        alpha = ggml_view_2d(ctx0, ab_out, num_v_heads, 1, ab_out->nb[1], 0);
-        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+        beta  = ggml_view_4d(ctx0, ab_out, 1, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_element_size(ab_out), ab_out->nb[1], ab_out->nb[1] * n_seq_tokens, ggml_row_size(ab_out->type, num_v_heads));
+        alpha = ggml_view_3d(ctx0, ab_out, num_v_heads, n_seq_tokens, n_seqs,
+                ab_out->nb[1], ab_out->nb[1] * n_seq_tokens, 0);
     } else {
         beta = build_lora_mm(model.layers[il].ssm_beta, cur);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -1241,8 +1257,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
     //   thread's state row before writing that same row back, so reading and writing in place gives the same result.
     //   Prefill keeps the copy.
-    llm_graph_get_rows_fn state_in_place = nullptr;
-    if (inp->main_in_place && n_seq_tokens == 1 && !cparams.n_rs_seq) {
+    // rs_replay (MTP verification): the state of the cell in place for any ubatch length (rs_replay_cells), as in qwen35moe;
+    //   without it each verification pass gathered a copy of the state of the 30 delta-net layers.
+    //   LLAMA_RS_INPLACE_SNAPSHOTS=1: also single-token ubatches with rollback snapshots (n_rs_seq > 0)
+    static const bool inplace_with_snapshots = [] {
+        const char * v = getenv("LLAMA_RS_INPLACE_SNAPSHOTS");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    llm_graph_get_rows_fn state_in_place = rs_replay_cells(inp);
+    if (state_in_place == nullptr && inp->main_in_place && n_seq_tokens == 1 && (!cparams.n_rs_seq || inplace_with_snapshots)) {
         const uint32_t head = inp->mctx->get_head();
         state_in_place = [head, n_seqs](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
             GGML_UNUSED(ids);
@@ -1416,7 +1439,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // single-token decode, router and shared gate back to back in the file (no 16-bit router copy, i.e. routers already
     //   in bf16 in the GGUF or f32 without the copy): one matmul, routing logits = first n_expert rows, gate = last row
     ggml_tensor * rsg = nullptr;
-    if (ggml_tensor * rs = mstream && cur->ne[1] == 1 && mstream->router_f16_for(il) == nullptr ? mstream->router_shgate_for(il) : nullptr) {
+    // small verification batches too (LLAMA_MOE_SMALL_MERGE_MAX), as in qwen35moe: the logits go contiguous to the router
+    const int64_t n_tok_r = cur->ne[1];
+    if (ggml_tensor * rs = mstream && n_tok_r <= qwen4exp_small_merge_max() && mstream->router_f16_for(il) == nullptr ? mstream->router_shgate_for(il) : nullptr) {
         rsg = build_lora_mm(rs, cur);
         cb(rsg, "ffn_moe_logits_shgate", il);
     }
@@ -1444,7 +1469,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         // in bf16 (repacker, vortiax.router_bf16) the prefill casts it to f32 first, as the router (see build_moe_ffn)
         ggml_tensor * shared_gate = nullptr;
         if (rsg != nullptr) {
-            shared_gate = ggml_view_2d(ctx0, rsg, 1, 1, rsg->nb[1], ggml_row_size(rsg->type, n_expert));   // last row
+            shared_gate = ggml_view_2d(ctx0, rsg, 1, n_tok_r, rsg->nb[1], ggml_row_size(rsg->type, n_expert));   // last row
         } else {
             ggml_tensor * sg = model.layers[il].ffn_gate_inp_shexp;
             if (sg->type == GGML_TYPE_BF16 && cur->ne[1] > 1) {
@@ -1477,7 +1502,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            rsg ? ggml_view_2d(ctx0, rsg, n_expert, 1, rsg->nb[1], 0) : nullptr, model.layers[il].ffn_gate_up_exps);
+            rsg ? (n_tok_r != 1 ? ggml_cont(ctx0, ggml_view_2d(ctx0, rsg, n_expert, n_tok_r, rsg->nb[1], 0))
+                               : ggml_view_2d(ctx0, rsg, n_expert, 1, rsg->nb[1], 0)) : nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
     mstream_overlap = nullptr;
 

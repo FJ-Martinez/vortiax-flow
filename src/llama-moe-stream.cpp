@@ -237,6 +237,9 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * xc = std::getenv("LLAMA_MOE_STREAM_XTOK_COLD")) { xtok_cold_steps = std::max(0, std::atoi(xc)); }
     if (const char * pg = std::getenv("LLAMA_MOE_STREAM_PURGE")) { purge_p = (float) std::atof(pg); }
     if (const char * dp = std::getenv("LLAMA_MOE_STREAM_DROP_PASSED")) { drop_passed = std::atoi(dp) != 0; }
+    // LLAMA_MOE_STREAM_STEP_TOKENS=1: the recency of the eviction value (step - last_use_step) counts tokens, not passes, in the
+    //   verification batches of MTP (2-4 tokens per pass): with a pass per step the residents looked ~2x more recent
+    if (const char * st = std::getenv("LLAMA_MOE_STREAM_STEP_TOKENS")) { step_tokens = std::atoi(st) != 0; }
     if (const char * tb = std::getenv("LLAMA_MOE_STREAM_TWO_BATCH")) { two_batch = std::atoi(tb) != 0; }
     // LLAMA_MOE_STREAM_TWO_BATCH_APPS=a-b,c,... (2026-11-23): two batches only at these applications (execution positions
     //   in looped models, layer ids otherwise); turns two_batch on. Where a stop rarely misses, the second stop only costs
@@ -2667,7 +2670,8 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         sat_inc(sl->route_hotness[e]);
         sl->last_use_step[e] = sl->step;
     }
-    sl->step++;
+    const int64_t step_inc = mgr->step_tokens && a->ne[1] > 1 && a->ne[1] <= 4 ? a->ne[1] : 1;
+    sl->step += step_inc;
     if (decode1) { mgr->recall_remap_locked(*sl); }
     if (mgr->hot_decay_interval > 0 && mgr->stats.n_calls % mgr->hot_decay_interval == 0) {
         for (auto & sl2 : mgr->layers) {
@@ -2740,7 +2744,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
                 had_miss = true;
                 // the prediction for this layer was made at the previous layer's stop of this token (step - 1:
                 //   this layer's step was already advanced above)
-                const int64_t this_token = sl->step - 1;
+                const int64_t this_token = sl->step - step_inc;
                 if (sl->n_evict - sl->evict_seq[e] < mgr->learn_ghost_n) { sl->lst.ghost++; }
                 if (sl->purge_step[e] == this_token) { sl->lst.cls_regret[sl->purge_o[e]][sl->purge_c[e]]++; }
                 if (sl->evict_step[e] >= this_token && sl->evict_was_pref[e]) {
@@ -2772,7 +2776,8 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     }
     // LLAMA_MOE_STREAM_DROP_PASSED: this layer is decided; what is still queued for it and was not selected only takes disk
     //   from the next layers (otherwise it stays at the back of the queue, for the next token)
-    if (mgr->drop_passed && decode1) {
+    // also the small verification batches of MTP (touched = the experts of every column)
+    if (mgr->drop_passed && (decode1 || a->ne[1] <= 4)) {
         for (uint32_t s = 0; s < sl->n_slots; s++) {
             if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl->slot_claimed[s] || !sl->slot_prefetched[s]) { continue; }
             const int32_t e = sl->slot_expert[s];

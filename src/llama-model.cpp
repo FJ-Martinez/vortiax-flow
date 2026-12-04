@@ -1884,6 +1884,12 @@ static uint32_t llama_moe_stream_resolve_slots(const llama_model_params & params
         // derive the per-layer slot count from the total byte budget
         size_t nb_expert_sum = 0; // bytes of one expert across every streamable layer
         for (const auto & [name, w] : ml.weights_map) {
+            // the MTP layers (blk.N with N >= n_layer()) only take slots when they are loaded: Qwen4 without MTP lost ~240 MiB
+            //   of the budget to its q4_K blk.40
+            int il_t = -1;
+            if (!ml.load_mtp && hparams.n_layer_nextn > 0 && sscanf(name.c_str(), "blk.%d.", &il_t) == 1 && il_t >= (int) hparams.n_layer()) {
+                continue;
+            }
             if (llama_moe_stream_is_exps_name(name) && w.tensor->ne[2] == hparams.n_expert) {
                 nb_expert_sum += ggml_nbytes(w.tensor)/w.tensor->ne[2];
             }

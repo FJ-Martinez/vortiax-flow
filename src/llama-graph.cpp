@@ -2779,7 +2779,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (mstream_overlap != nullptr) {
             // qwen4exp (2026-11-29): on by default (iPhone 18 Pro Max, same text, -1.2 ms/token); VX_Q4_OVERLAP_KEEP=0 turns it off
             static const bool keep_q4_inputs = [] { const char * v = getenv("VX_Q4_OVERLAP_KEEP"); return v == nullptr || atoi(v) != 0; }();
-            if (arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1 || (arch == LLM_ARCH_QWEN4EXP && keep_q4_inputs)) {
+            // only for a host op: a static layer (static_bypass) leaves ids_gemm = ids_cont, and flagging its source (the
+            //   argsort) as output broke the fused top-k of that layer (qwen4exp: the text changed)
+            if ((arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1 || (arch == LLM_ARCH_QWEN4EXP && keep_q4_inputs)) &&
+                    ids_gemm != ids_cont) {
                 // the host op inputs stay allocated (output flag): the overlapped nodes would else reuse their memory,
                 //   which the CPU still reads, and Metal would wait before the first of them
                 for (int i = 0; i < GGML_MAX_SRC; i++) {
