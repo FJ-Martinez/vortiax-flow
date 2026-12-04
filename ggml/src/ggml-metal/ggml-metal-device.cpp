@@ -1219,6 +1219,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
+                // GGML_METAL_Q4K_K1=1: rows of a single block (Qwen4's hyper-connection gate) with each group of 8 lanes of the
+                //   simdgroup on rows of its own (kernel_mul_mv_q4_K_f32_k1, the same bits; Mac 8192x256: 50 -> 21 us). Rows per
+                //   lane group: 2 (=1), 1 (=11), 4 or 8; GGML_METAL_NSG_q4_K sets the simdgroups. Read when the pipeline is built
+                static const int q4k_k1 = getenv("GGML_METAL_Q4K_K1") != nullptr ? atoi(getenv("GGML_METAL_Q4K_K1")) : 0;
+                if (q4k_k1 > 0 && ne00 == 256) {
+                    const int r = q4k_k1 == 11 ? 1 : q4k_k1 == 4 ? 4 : q4k_k1 == 8 ? 8 : N_R0_Q4_K;
+                    nr0 = 4*r;
+                    suffix = r == N_R0_Q4_K ? "_k1" : r == 1 ? "_k1r1" : r == 4 ? "_k1r4" : "_k1r8";
+                    if (const char * v = getenv("GGML_METAL_NSG_q4_K")) { if (atoi(v) > 0) { nsg = atoi(v); } }
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {
