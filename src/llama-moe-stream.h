@@ -503,7 +503,7 @@ struct llama_moe_stream {
     struct pred_cpu_file { void * map = nullptr; size_t size = 0; std::vector<const uint16_t *> rows; };
     pred_cpu_file pc_f2, pc_f3;
     int32_t pc_n_in = 0, pc_n_out = 0;
-    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; int64_t tok; int64_t t_enq = 0; };
+    struct pred_cpu_job { int32_t il; std::vector<float> x; int64_t step2, step3; int64_t tok; int64_t t_enq = 0; int32_t n_cols = 1; };   // n_cols: columns of a small verification batch (x holds them one after another)
     std::deque<pred_cpu_job> pc_q;
     // LLAMA_MOE_PRED_REUSE_CPU_FILE (VPR1, one row per expert: router input weights + one bias column; needs LLAMA_MOE_PRED_CPU):
     //   per layer, the share of the next tokens in which each expert is used at that same layer, guessed from this token's

@@ -1337,8 +1337,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     //   as in qwen35moe, so the next layer starts reading during this one (the gate to one token came from the 16's
     //   ubatch of 1). VX_Q38_PREFILL_PRED=0 = decode only, as before
     static const bool prefill_pred = [] { const char * v = getenv("VX_Q38_PREFILL_PRED"); return v == nullptr || atoi(v) != 0; }();
+    // LLAMA_MOE_PRED_BATCH_MAX=N (speculative verification, batches of 2..N tokens): the decode prediction for every column,
+    //   raw logits to the host op (needs cpu_topk), which combines the columns with P_union = 1 - prod(1 - P_t); the n-2/n-3
+    //   CPU staircase and the next-token early layers get every column too. Prefetch only: same output. Default 1 (off)
+    static const int64_t pred_batch_max = [] {
+        const char * v = getenv("LLAMA_MOE_PRED_BATCH_MAX");
+        const int x = v != nullptr ? atoi(v) : 0;
+        return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+    }();
+    const bool small_batch = mstream && cur->ne[1] > 1 && cur->ne[1] <= pred_batch_max && mstream->prob_policy && mstream->cpu_topk;
     if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
-            model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] > 1 && prefill_pred) {
+            model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] > 1 && !small_batch && prefill_pred) {
         ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
         ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_pred_logits", il);
@@ -1346,10 +1355,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(mstream_pred, "ffn_moe_pred_next", il);
     }
     if (mstream && mstream->n_prefetch > 0 && il + 1 < n_layer && mstream->layer(il + 1) &&
-            model.layers[il + 1].ffn_gate_inp != nullptr && cur->ne[1] == 1) {
+            model.layers[il + 1].ffn_gate_inp != nullptr && (cur->ne[1] == 1 || small_batch)) {
         // the prediction copy of the router (f16 or q8_0) if there is one, else the router itself
         ggml_tensor * pred_w = mstream->pred_router_for(il + 1);
-        ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, 1]
+        ggml_tensor * logits = build_lora_mm(pred_w ? pred_w : model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_pred_logits", il);
         if (mstream->prob_policy && mstream->cpu_topk) {
             mstream_pred = logits;   // softmax and top-k in the host op
@@ -1375,7 +1384,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         //   from this same router input with routers fitted for that distance; targets 0-2 come from the previous token
         if (mstream->pred_cpu && mstream->cpu_topk && (il + 2 < n_layer || mstream->pc_reuse_on())) {
             mstream_pred2 = cur;   // LLAMA_MOE_PRED_CPU: the host op hands the router input to the n-2/n-3 (and reuse) thread
-        } else if (il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
+        } else if (cur->ne[1] == 1 && il + 2 >= 3 && mstream->ahead2_on(il + 2) && mstream->prob_policy && (mstream_pred_p != nullptr || mstream->cpu_topk) &&
                 il + 2 < n_layer && mstream->layer(il + 2) && (!hparams.is_recr(il + 2) || mstream->ahead2_listed[il + 2]) &&
                 model.layers[il + 2].ffn_gate_inp != nullptr) {
             ggml_tensor * w2 = mstream->pred_router2_for(il + 2);

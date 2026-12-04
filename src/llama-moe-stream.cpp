@@ -1300,6 +1300,7 @@ void llama_moe_stream::pred_cpu_main() {
 #endif
     const int32_t ne = pc_n_out, nd = pc_n_in;
     std::vector<float> lg(ne);
+    std::vector<float> lgb;   // logits of the columns of a small verification batch
     std::vector<int32_t> idx(ne);
     int32_t ids[prob_candidates];
     float   pr [prob_candidates];
@@ -1364,6 +1365,24 @@ void llama_moe_stream::pred_cpu_main() {
             if (d == 2 ? !(ahead2_on(t) && t >= 3) : !ahead3_graph(t)) { continue; }
             if (pc_precheck && layer(t)->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; pc_late_d[d]++; pc_skipped++; continue; }
             if (d == 3 && pc_n3_maxq >= 0 && (int32_t) pc_q.size() > pc_n3_maxq) { pc_n3_shed++; continue; }
+            if (j.n_cols > 1) {
+                // small verification batch: logits of every column, then one union pass (prefetch_prob_union_locked)
+                lk.unlock();
+                const int64_t t0 = ggml_time_us();
+                lgb.resize((size_t) ne * j.n_cols);
+                for (int32_t c = 0; c < j.n_cols; c++) { matvec(f.rows[t], (size_t) nd, j.x.data() + (size_t) c * nd, lgb.data() + (size_t) c * ne); }
+                const int64_t dt = ggml_time_us() - t0;
+                lk.lock();
+                pc_us += dt;
+                auto * nl = layer(t);
+                if (nl->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; pc_late_d[d]++; continue; }
+                pc_done_d[d]++;
+                pass3 = d == 3;
+                prefetch_prob_union_locked(*nl, lgb.data(), (size_t) ne * sizeof(float), j.n_cols, 0, true);
+                pass3 = false;
+                pc_done++;
+                continue;
+            }
             lk.unlock();
             const int64_t t0 = ggml_time_us();
             const uint16_t * m = f.rows[t];
@@ -1389,6 +1408,10 @@ void llama_moe_stream::pred_cpu_main() {
             pc_done++;
         }
         if (pc_reuse_on()) {
+            if (j.n_cols > 1) {   // reuse prediction from the last column of a verification batch
+                j.x.erase(j.x.begin(), j.x.begin() + (size_t) (j.n_cols - 1) * nd);
+                j.n_cols = 1;
+            }
             if (pc_rq.size() >= 2 * layers.size()) { pc_rq.pop_front(); pc_reuse_stale++; }
             pc_rq.push_back(std::move(j));
         }
@@ -2183,11 +2206,14 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
     }
 
     // two layers ahead from raw logits (cpu_topk): rows = n-2 target, and the n-3 one when stacked; softmax and top-k here
-    if (pred2 != nullptr && mgr->pred_cpu && pred2->type == GGML_TYPE_F32 && a_ne1 == 1 && ggml_nelements(pred2) == mgr->pc_n_in) {
-        // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading
+    if (pred2 != nullptr && mgr->pred_cpu && pred2->type == GGML_TYPE_F32 && a_ne1 >= 1 && a_ne1 <= 8 &&
+            ggml_nelements(pred2) == mgr->pc_n_in * a_ne1 && (a_ne1 == 1 || mgr->mtp_prefetch_union)) {
+        // the router input for the n-2/n-3 thread: it computes without the lock, the disk keeps reading. A small verification
+        //   batch (MTP) hands every column; the thread combines them with P_union as the n-1 pass does
+        GGML_ASSERT(ggml_is_contiguous(pred2));
         const float * x = (const float *) pred2->data;
         auto * l2 = mgr->ahead((int32_t) sl->il, app_pos, 2); auto * l3 = mgr->ahead((int32_t) sl->il, app_pos, 3);
-        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok, ggml_time_us() });
+        mgr->pc_q.push_back({ (int32_t) sl->il, std::vector<float>(x, x + mgr->pc_n_in * a_ne1), l2 ? l2->step : -1, l3 ? l3->step : -1, mgr->decode_tok, ggml_time_us(), (int32_t) a_ne1 });
         mgr->pc_qmax = std::max(mgr->pc_qmax, mgr->pc_q.size());
         if (!mgr->pc_thread.joinable()) { mgr->pc_thread = std::thread([mgr]{ mgr->pred_cpu_main(); }); }
         mgr->pc_cv.notify_one();
@@ -2251,6 +2277,27 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
 
     // early layers of the NEXT token (stacked routers at l0_from): one two-ahead-style pass per target layer that its
     //   policy enables ("layer:K:tau" in AHEAD2_LAYERS; K = 0 turns it off)
+    if (xtok != nullptr && a_ne1 > 1 && a_ne1 <= 8 && mgr->prob_policy && mgr->mtp_prefetch_union) {
+        // small verification batch (MTP): the next pass starts after any of its columns, so each target layer gets the union
+        //   of the columns; the token hint keeps the last column (the one that follows when every draft is accepted)
+        GGML_ASSERT(xtok->type == GGML_TYPE_F32 && ggml_is_contiguous(xtok));
+        const int32_t ne = (int32_t) sl->n_expert;
+        GGML_ASSERT(ne <= 1024 && xtok->ne[0] == ne * (int64_t) (mgr->xtok_targets.size() + mgr->tok_targets.size()));
+        if (!mgr->tok_targets.empty()) {
+            const float * xt = (const float *) ((const char *) xtok->data + (a_ne1 - 1) * xtok->nb[1]) + ne * (int64_t) mgr->xtok_targets.size();
+            mgr->tok_x38.assign(xt, xt + ne * (int64_t) mgr->tok_targets.size());
+            mgr->tok_x38_valid = true;
+        }
+        for (size_t j = 0; j < mgr->xtok_targets.size(); j++) {
+            const int32_t tgt = mgr->xtok_targets[j];
+            auto * nl = mgr->layer(tgt);
+            const auto & kv = mgr->ahead2_k_layer;
+            if (nl == nullptr || !mgr->ahead2_on(tgt) || (size_t) tgt >= kv.size() || kv[tgt] <= 0) { continue; }
+            mgr->cold_guard = tgt >= 1 ? mgr->xtok_cold_steps : 0;
+            mgr->prefetch_prob_union_locked(*nl, (const float *) xtok->data, xtok->nb[1], a_ne1, (int32_t) j * ne, true);
+            mgr->cold_guard = 0;
+        }
+    }
     if (xtok != nullptr && a_ne1 == 1 && mgr->prob_policy) {
         GGML_ASSERT(xtok->type == GGML_TYPE_F32 && ggml_is_contiguous(xtok));
         const int32_t ne = (int32_t) sl->n_expert;

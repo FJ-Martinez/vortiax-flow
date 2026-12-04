@@ -2738,7 +2738,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             const bool pred_raw  = mstream_pred->type == GGML_TYPE_F32;
             const bool pred2_raw = mstream_pred2 != nullptr && mstream_pred2->type == GGML_TYPE_F32;
             const bool ahead2 = mstream_pred2 != nullptr && (mstream_pred2_p != nullptr || pred2_raw) && (mstream_pred_p != nullptr || pred_raw);
-            const bool xtok = mstream_xtok_logits != nullptr && n_tokens == 1;
+            // a small verification batch with raw logits (qwen4exp, LLAMA_MOE_PRED_BATCH_MAX) also hands its next-token rows
+            const bool xtok = mstream_xtok_logits != nullptr && (n_tokens == 1 || (pred_raw && mstream_xtok_logits->ne[1] == n_tokens));
             auto cont_if = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t); };
             const bool reuse = mstream_reuse_logits != nullptr && mstream_reuse_logits->ne[1] == n_tokens;   // src[7], see the fused branch
             ggml_tensor * args[8] = { ids_cont, pred_raw ? cont_if(mstream_pred) : ggml_cont(ctx0, mstream_pred),
