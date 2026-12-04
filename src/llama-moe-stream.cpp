@@ -1365,7 +1365,10 @@ void llama_moe_stream::pred_cpu_main() {
             const int32_t t = j.il + d;
             const pred_cpu_file & f = d == 2 ? pc_f2 : pc_f3;
             if ((size_t) t >= layers.size() || (size_t) t >= f.rows.size() || f.rows[t] == nullptr || !layer(t)) { continue; }
-            if (d == 2 ? !(ahead2_on(t) && t >= 3) : !ahead3_graph(t)) { continue; }
+            // targets 0-2 come from the previous token, but in a small verification batch (MTP) only for its first column: the
+            //   draft columns also get the n-2 of layer 2 (LLAMA_MOE_PRED_CPU_T2=0 turns it off); the n-3 of layer 3 only runs
+            //   in those batches (one token: layer 3 already has its n-2 and n-1)
+            if (d == 2 ? !(ahead2_on(t) && (t >= 3 || (t == 2 && j.n_cols > 1 && pc_t2_batch))) : !(ahead3_graph(t) && (t >= 4 || j.n_cols > 1))) { continue; }
             if (pc_precheck && layer(t)->step != (d == 2 ? j.step2 : j.step3)) { pc_late++; pc_late_d[d]++; pc_skipped++; continue; }
             if (d == 3 && pc_n3_maxq >= 0 && (int32_t) pc_q.size() > pc_n3_maxq) { pc_n3_shed++; continue; }
             if (j.n_cols > 1) {
@@ -2290,6 +2293,13 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             const float * xt = (const float *) ((const char *) xtok->data + (a_ne1 - 1) * xtok->nb[1]) + ne * (int64_t) mgr->xtok_targets.size();
             mgr->tok_x38.assign(xt, xt + ne * (int64_t) mgr->tok_targets.size());
             mgr->tok_x38_valid = true;
+            const int64_t nt = ne * (int64_t) mgr->tok_targets.size();
+            mgr->tok_x38_cols.resize((size_t) (nt * a_ne1));
+            for (int64_t c = 0; c < a_ne1; c++) {
+                const float * xc = (const float *) ((const char *) xtok->data + c * xtok->nb[1]) + ne * (int64_t) mgr->xtok_targets.size();
+                std::copy(xc, xc + nt, mgr->tok_x38_cols.begin() + c * nt);
+            }
+            mgr->tok_x38_ncols = (int32_t) a_ne1;
         }
         for (size_t j = 0; j < mgr->xtok_targets.size(); j++) {
             const int32_t tgt = mgr->xtok_targets[j];
@@ -2309,6 +2319,8 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
             const float * xt = (const float *) xtok->data + ne * (int64_t) mgr->xtok_targets.size();
             mgr->tok_x38.assign(xt, xt + ne * (int64_t) mgr->tok_targets.size());
             mgr->tok_x38_valid = true;
+            mgr->tok_x38_cols = mgr->tok_x38;
+            mgr->tok_x38_ncols = 1;
         }
         int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
         int32_t ids[llama_moe_stream::prob_candidates];

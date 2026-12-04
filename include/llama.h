@@ -1774,6 +1774,9 @@ extern "C" {
     // after sampling `token` and before decoding it, refine the early layers of that next token with its embedding
     //   (LLAMA_MOE_PRED_TOKEN_FILE). Returns false when off or not loaded.
     LLAMA_API bool llama_moe_stream_hint_token(const struct llama_model * model, llama_token token);
+    // the token hint for the tokens of the next small verification batch (MTP): token i with the layer-l0_from part of column
+    //   cols[i] of the last batch (-1 = its last column); one union pass per target layer. Called before that batch is decoded.
+    LLAMA_API bool llama_moe_stream_hint_tokens(const struct llama_model * model, const llama_token * tokens, const int32_t * cols, int32_t n);
     // cache warm-up across loads: the experts resident in layer `il` (most selected first, with their decayed selection
     //   counts) are saved when the model is unloaded and loaded back with llama_moe_stream_warm at the next load.
     //   llama_moe_stream_n_layers: layers of the manager (0 when the model does not stream; includes the nextn layer)

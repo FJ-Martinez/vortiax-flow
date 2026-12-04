@@ -445,6 +445,10 @@ struct llama_moe_stream {
     std::vector<float>      tok_be;      // [targets][n_expert][n_embd]
     std::vector<float>      tok_x38;     // [targets][n_expert], saved at l0_from of the current token
     bool                    tok_x38_valid = false;
+    // the same part for every column of the last small verification batch (MTP): llama_moe_stream_hint_tokens() picks the
+    //   column of the token it hints (the one that follows that column), as tok_x38 only keeps the last column
+    std::vector<float>      tok_x38_cols;   // [cols][targets][n_expert]
+    int32_t                 tok_x38_ncols = 0;
     bool                    tok_hint = true;
     std::atomic<int>        hint_inflight{0};   // asynchronous token hints running (LLAMA_MOE_STREAM_HINT_ASYNC)
     int64_t                 hint_late = 0;      //   of them, targets skipped because the layer already ran
@@ -531,6 +535,7 @@ struct llama_moe_stream {
     int64_t pc_skipped = 0, pc_n3_shed = 0;
     void    pred_cpu_load();
     void    pred_cpu_main();
+    const bool pc_t2_batch = [] { const char * v = std::getenv("LLAMA_MOE_PRED_CPU_T2"); return v == nullptr || atoi(v) != 0; }();
     int64_t stats_batch_max = 1; // LLAMA_MOE_STREAM_STATS_BATCH_MAX=N: the per-layer counters also count ubatches of up to N tokens
     bool    drop_passed = false; // LLAMA_MOE_STREAM_DROP_PASSED=1: drop what is still queued for a layer once it is decided
     bool    step_tokens = false; // LLAMA_MOE_STREAM_STEP_TOKENS=1: a small verification batch advances the layer's step by its tokens

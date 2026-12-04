@@ -4618,6 +4618,79 @@ int32_t llama_moe_stream_warm(const llama_model * model, int32_t il, const int32
     return queued;
 }
 
+bool llama_moe_stream_hint_tokens(const llama_model * model, const llama_token * tokens, const int32_t * cols, int32_t n) {
+    llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
+    if (!mgr || mgr->tok_targets.empty() || mgr->tok_embd == nullptr || tokens == nullptr || n <= 0 || n > 8) {
+        return false;
+    }
+    const ggml_tensor * te = mgr->tok_embd;
+    if (te->buffer == nullptr || !ggml_backend_buffer_is_host(te->buffer)) {
+        return false;
+    }
+    const auto * tr = ggml_get_type_traits(te->type);
+    if (te->type != GGML_TYPE_F32 && !tr->to_float) {
+        return false;
+    }
+    const int64_t n_embd = te->ne[0];
+    const size_t n_tg = mgr->tok_targets.size();
+    std::vector<float> x38;
+    int32_t ncols = 0;
+    {
+        std::lock_guard<std::mutex> lk(mgr->mtx);
+        if (!mgr->tok_hint || mgr->tok_x38_ncols <= 0) { return false; }
+        x38 = mgr->tok_x38_cols;
+        ncols = mgr->tok_x38_ncols;
+    }
+    const int32_t ne = (int32_t) (x38.size() / ((size_t) ncols * n_tg));
+    GGML_ASSERT(ne <= 1024);
+    const size_t row = (size_t) ne * n_tg;   // one column: [targets][n_expert]
+    std::vector<float> l(row * n);
+    std::vector<float> x(n_embd);
+    for (int32_t i = 0; i < n; i++) {
+        const llama_token token = tokens[i];
+        if (token < 0 || token >= te->ne[1]) { return false; }
+        const int32_t c = cols && cols[i] >= 0 && cols[i] < ncols ? cols[i] : ncols - 1;
+        const char * er = (const char *) te->data + (size_t) token * te->nb[1];
+        if (te->type == GGML_TYPE_F32) { memcpy(x.data(), er, n_embd * sizeof(float)); } else { tr->to_float(er, x.data(), n_embd); }
+        double ss = 0.0;
+        for (float v : x) { ss += (double) v * v; }
+        const float sc = 1.0f / sqrtf((float) (ss / n_embd) + 1e-6f);
+        for (float & v : x) { v *= sc; }
+        for (size_t j = 0; j < n_tg; j++) {
+            const float * be = mgr->tok_be.data() + j * (size_t) ne * n_embd;
+            for (int32_t e = 0; e < ne; e++) {
+                const float * w = be + (size_t) e * n_embd;
+#if defined(__ARM_NEON)
+                float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+                int64_t q = 0;
+                for (; q + 16 <= n_embd; q += 16) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(w + q),      vld1q_f32(x.data() + q));
+                    a1 = vfmaq_f32(a1, vld1q_f32(w + q + 4),  vld1q_f32(x.data() + q + 4));
+                    a2 = vfmaq_f32(a2, vld1q_f32(w + q + 8),  vld1q_f32(x.data() + q + 8));
+                    a3 = vfmaq_f32(a3, vld1q_f32(w + q + 12), vld1q_f32(x.data() + q + 12));
+                }
+                float acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+                for (; q < n_embd; q++) { acc += w[q] * x[q]; }
+#else
+                float acc = 0.0f;
+                for (int64_t q = 0; q < n_embd; q++) { acc += w[q] * x[q]; }
+#endif
+                l[(size_t) i * row + j * ne + e] = x38[(size_t) c * row + j * ne + e] + acc;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(mgr->mtx);
+    for (size_t j = 0; j < n_tg; j++) {
+        auto * nl = mgr->layer(mgr->tok_targets[j]);
+        if (nl == nullptr) { continue; }
+        // one horizon-1 pass over the union of the tokens (as the n-1 of a verification batch)
+        mgr->prefetch_prob_union_locked(*nl, l.data(), row * sizeof(float), n, (int32_t) (j * ne), false);
+    }
+    mgr->work_epoch.fetch_add(1);
+    mgr->cv_work.notify_all();
+    return true;
+}
+
 bool llama_moe_stream_hint_token(const llama_model * model, llama_token token) {
     llama_moe_stream * mgr = model ? model->moe_stream() : nullptr;
     if (!mgr || mgr->tok_targets.empty() || !mgr->tok_x38_valid || mgr->tok_embd == nullptr) {
