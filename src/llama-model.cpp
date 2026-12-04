@@ -1496,6 +1496,10 @@ struct llama_model::impl {
     std::vector<float> tensor_split_owned;
     // MoE expert SSD streaming state, null when not enabled
     std::unique_ptr<llama_moe_stream> moe_stream;
+
+    // qwen4exp hyper-connection norms divided by hc (llama_layer::hc_*_norm_s, VX_HC_PRESCALE)
+    ggml_context_ptr        hc_prescale_ctx;
+    ggml_backend_buffer_ptr hc_prescale_buf;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -2633,6 +2637,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 pimpl->moe_stream->pred_router_buf.reset(pbuf);
                 LLAMA_LOG_INFO("%s: MoE prediction router in %s: %.1f MiB\n", __func__, fmt.c_str(),
                         ggml_backend_buffer_get_size(pbuf) / 1048576.0);
+            }
+        }
+    }
+
+    // qwen4exp: the hyper-connection norm weights divided by hc (VX_HC_PRESCALE, on by default; 0 = off): build_hc_mix then
+    //   gets xn/hc from the norm and drops the 1/hc SCALE after the down+inject matmul and in the stream mean (80 nodes per
+    //   token). hc is a power of two, so every value keeps its bits (checked: same text); hc not a power of two = off
+    if (arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc) {
+        static const bool prescale = [] { const char * v = getenv("VX_HC_PRESCALE"); return v == nullptr || atoi(v) != 0; }();
+        const int64_t hc = hparams.dsv4_hc_mult;
+        if (prescale && hc > 1 && (hc & (hc - 1)) == 0) {
+            ggml_init_params ip = { ggml_tensor_overhead() * (2*layers.size() + 1), nullptr, true };
+            ggml_context * nctx = ggml_init(ip);
+            ggml_backend_dev_t dev = nullptr;
+            int n_pre = 0;
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                auto & l = layers[il];
+                if (l.hc_attn_norm && l.hc_attn_norm->type == GGML_TYPE_F32 && l.hc_attn_down_inject) {
+                    l.hc_attn_norm_s = ggml_dup_tensor(nctx, l.hc_attn_norm);
+                    ggml_format_name(l.hc_attn_norm_s, "blk.%d.hc_attn_norm_s", il);
+                    dev = dev ? dev : dev_layer(il);
+                }
+                if (l.hc_ffn_norm && l.hc_ffn_norm->type == GGML_TYPE_F32 && l.hc_ffn_down_inject) {
+                    l.hc_ffn_norm_s = ggml_dup_tensor(nctx, l.hc_ffn_norm);
+                    ggml_format_name(l.hc_ffn_norm_s, "blk.%d.hc_ffn_norm_s", il);
+                    dev = dev ? dev : dev_layer(il);
+                }
+            }
+            ggml_backend_buffer_t nbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(nctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
+            if (nbuf == nullptr) {
+                for (auto & l : layers) { l.hc_attn_norm_s = nullptr; l.hc_ffn_norm_s = nullptr; }
+                ggml_free(nctx);
+            } else {
+                std::vector<float> v;
+                for (auto & l : layers) {
+                    for (auto [src, dst] : { std::make_pair(l.hc_attn_norm, l.hc_attn_norm_s), std::make_pair(l.hc_ffn_norm, l.hc_ffn_norm_s) }) {
+                        if (dst == nullptr) { continue; }
+                        v.resize(ggml_nelements(src));
+                        ggml_backend_tensor_get(src, v.data(), 0, ggml_nbytes(src));
+                        for (float & x : v) { x /= (float) hc; }
+                        ggml_backend_tensor_set(dst, v.data(), 0, ggml_nbytes(dst));
+                        n_pre++;
+                    }
+                }
+                pimpl->hc_prescale_ctx.reset(nctx);
+                pimpl->hc_prescale_buf.reset(nbuf);
+                LLAMA_LOG_INFO("%s: hyper-connection norms prescaled by 1/%d: %d (%.1f KiB)\n", __func__, (int) hc, n_pre,
+                        ggml_backend_buffer_get_size(nbuf) / 1024.0);
             }
         }
     }

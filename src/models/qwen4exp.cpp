@@ -377,14 +377,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  w_up,
         ggml_tensor *  w_inject,
         ggml_tensor *  w_down_inject,
-        int            il) {
+        int            il,
+        ggml_tensor *  w_norm_s) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // w_norm_s = w_norm / hc (a power of two): xn/hc straight from the norm, so the 1/hc scale of the down+inject rows and
+    //   of the stream mean go away (80 SCALE nodes per token). Exact: scaling by a power of two commutes with rounding, so
+    //   (W·xn)/hc, mean(xn·g)/hc and the inject rows have the same bits. Only with the merged rows and the fused HC_PRE,
+    //   and only for one token: the batched matmuls (mul_mm, mul_mv_ext) read src1 as half, where xn/hc can fall into
+    //   the subnormals and lose bits (the text changed with it in the prefill)
+    const bool prescaled = w_norm_s != nullptr && w_down_inject != nullptr && cparams.fused_dsv4_hc_pre && il >= 0 && nt == 1;
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), prescaled ? w_norm_s : w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -394,8 +402,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        // scale the combined rows before the split; both lo and inject use 1/hc (already in xn when prescaled)
+        if (!prescaled) {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        }
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
@@ -411,7 +421,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
-                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), prescaled ? 1.0f : 1.0f / (float) hc);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
@@ -546,7 +556,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_up,
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
-                il);
+                il, model.layers[il].hc_attn_norm_s);
         ggml_tensor * cur = attn_mix.cur;
 
         ggml_build_forward_expand(gf, cur);
@@ -578,7 +588,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_up,
                 model.layers[il].hc_ffn_inject,
                 model.layers[il].hc_ffn_down_inject,
-                il);
+                il, model.layers[il].hc_ffn_norm_s);
         cur = ffn_mix.cur;
         cb(cur, "ffn_router_inp", il);   // router input of the layer (the hyper-connection mix): the predictor traces read it
 
