@@ -2028,7 +2028,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
     if (graph_timing && (n_graph_build + n_graph_realloc) > 0 && gf_res_prev_active == res &&
-            ((n_graph_build + n_graph_realloc) % 256 == 0) && n_graph_reuse >= 0) {
+            ((n_graph_build + n_graph_realloc) % 64 == 0) && n_graph_reuse >= 0) {
         static int32_t last_printed = -1;
         if (last_printed != n_graph_build + n_graph_realloc) {
             last_printed = n_graph_build + n_graph_realloc;
