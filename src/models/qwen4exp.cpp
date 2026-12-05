@@ -534,6 +534,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(inpL, "model.input_embed", -1);
     ggml_build_forward_expand(gf, inpL);
 
+    // VX_PLE_GPU: the disk-row read goes right after the input embedding (which stays on the CPU), first in the GPU split,
+    //   so its host op overlaps layer 0 in the same command buffer instead of opening a GPU split of its own before it
+    if (ple_emb != nullptr && model.per_layer_tok_embd == nullptr) {
+        for (ggml_tensor * t = ple_emb; t != nullptr; t = t->src[0]) {
+            if (t->op == GGML_OP_CUSTOM && strcmp(t->name, "ple_disk_rows") == 0) {
+                ggml_build_forward_expand(gf, t);
+                break;
+            }
+        }
+    }
+
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
@@ -1739,7 +1750,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
                     ggml_backend_sched_set_tensor_backend(sched, ple_inp->data, gpu);
                 }
             }
-            ggml_build_forward_expand(gf, ple_inp->data);
+            if (!ple_gpu) {
+                ggml_build_forward_expand(gf, ple_inp->data);
+            }
         } else {
             ple_inp->data = ggml_new_tensor_2d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens);
             ggml_set_input(ple_inp->data);
