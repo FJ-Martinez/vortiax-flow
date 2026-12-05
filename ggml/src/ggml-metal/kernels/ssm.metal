@@ -66,6 +66,79 @@ kernel void kernel_ssm_conv_f32_f32_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// SSM_CONV with a strided window (src0 a transposed view, VX_CONV_VIEW) or a small batch: one thread per (row, token,
+//   sequence), rows next to each other (coalesced with the transposed view). Same sum in the same order as the kernels
+//   above: the _4 variant gathers the window into a float4 and uses dot() as kernel_ssm_conv_f32_f32_4 does
+kernel void kernel_ssm_conv_f32_f32_strided(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t gid = (int64_t) tgpig.x*ntg.x + tpitg.x;
+    const int64_t nr  = args.ne01;
+    const int64_t n_t = args.ne1;
+    if (gid >= nr*n_t*args.ne2) {
+        return;
+    }
+    const int64_t ir = gid % nr;
+    const int64_t i2 = (gid / nr) % n_t;
+    const int64_t i3 = gid / (nr*n_t);
+
+    const int64_t nc = FC_ssm_conv_nc;
+
+    device const char  * s = (device const char  *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02;
+    device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
+    device       float * x = (device       float *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
+
+    float sumf = 0.0f;
+
+    FOR_UNROLL (int64_t i0 = 0; i0 < nc; ++i0) {
+        sumf += *((device const float *) (s + i0*args.nb00)) * c[i0];
+    }
+
+    x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+}
+
+kernel void kernel_ssm_conv_f32_f32_strided_4(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t gid = (int64_t) tgpig.x*ntg.x + tpitg.x;
+    const int64_t nr  = args.ne01;
+    const int64_t n_t = args.ne1;
+    if (gid >= nr*n_t*args.ne2) {
+        return;
+    }
+    const int64_t ir = gid % nr;
+    const int64_t i2 = (gid / nr) % n_t;
+    const int64_t i3 = gid / (nr*n_t);
+
+    const int64_t nc = FC_ssm_conv_nc;
+
+    device const char   * s = (device const char   *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02;
+    device const float4 * c = (device const float4 *) ((device const char *) src1 + ir*args.nb11);
+    device       float  * x = (device       float  *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
+
+    float sumf = 0.0f;
+
+    FOR_UNROLL (int64_t i0 = 0; i0 < nc/4; ++i0) {
+        const float4 s4 = float4(*((device const float *) (s + (4*i0 + 0)*args.nb00)),
+                                 *((device const float *) (s + (4*i0 + 1)*args.nb00)),
+                                 *((device const float *) (s + (4*i0 + 2)*args.nb00)),
+                                 *((device const float *) (s + (4*i0 + 3)*args.nb00)));
+        sumf += dot(s4, c[i0]);
+    }
+
+    x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+}
+
 constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
 
 // Batched version: each threadgroup processes multiple tokens for better efficiency

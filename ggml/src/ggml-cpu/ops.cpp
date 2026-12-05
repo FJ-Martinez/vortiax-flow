@@ -10282,9 +10282,12 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    GGML_UNUSED(ncs);
+
+    // src0 may be strided (a transposed view): element (i0, i1) of the window at i0*nb00 + i1*nb01
+    const size_t nb00 = src0->nb[0];
+    const size_t nb01 = src0->nb[1];
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10311,7 +10314,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf += *(const float *) ((const char *) s + i0*nb00 + i1*nb01) * c[i0 + i1*nc];
                 }
                 x[i1] = sumf;
             }

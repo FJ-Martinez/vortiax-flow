@@ -2427,7 +2427,24 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
     const bool use_batched = (ne1 > 1);
 
-    if (use_batched) {
+    // strided window (transposed view, VX_CONV_VIEW): one thread per (row, token); GGML_METAL_SSM_CONV_SMALL=1 also takes
+    //   it for contiguous batches of 2-4 tokens (the batched kernel runs 2-thread threadgroups there)
+    static const bool small_strided = getenv("GGML_METAL_SSM_CONV_SMALL") != nullptr && atoi(getenv("GGML_METAL_SSM_CONV_SMALL")) != 0;
+    const bool strided = nb00 != sizeof(float) || nb01 != (uint64_t) ne00*sizeof(float) || (small_strided && ne1 >= 2 && ne1 <= 4);
+
+    if (strided) {
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_strided(lib, op, (int32_t) ne10, use_silu);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+
+        const int64_t n  = (int64_t) ne01*ne1*ne02;
+        const int     nth = 256;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
+    } else if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
         int BATCH_SIZE;
         if      (ne1 > 128) BATCH_SIZE = 256;

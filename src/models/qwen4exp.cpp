@@ -1268,7 +1268,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+            conv_kernel_size - 1, conv_channels, il, llm_conv_view());
 
     // single-token decode with the sequence state already in its own cell: hand the gated delta net op a view of the
     //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
@@ -1670,9 +1670,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
-        int                  il) {
+        int                  il,
+        bool                 conv_view) {
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, conv_view);
     }
 
     const int64_t n_seqs    = ubatch.n_seqs;

@@ -61,7 +61,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     const int64_t n_seqs = ubatch.n_seqs;
 
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
+        return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il,
+                nullptr, 0, llm_conv_view());
     }
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
@@ -147,6 +148,13 @@ llm_graph_get_rows_fn llm_build_delta_net_base::rs_replay_cells(const llm_graph_
 // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
 // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
 // stays valid and the scheduler never re-plans.
+// VX_CONV_VIEW=1 (2026-12-05): the replayed conv window goes to SSM_CONV as a transposed view, without the CONT before it
+//   (MTP verification batches: Qwen4 30 layers x ~21 us at 3 tokens on the A20). Same values, same sums
+bool llm_conv_view() {
+    static const bool v = [] { const char * e = getenv("VX_CONV_VIEW"); return e != nullptr && atoi(e) != 0; }();
+    return v;
+}
+
 static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
 }
@@ -159,7 +167,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         int64_t              channels,
         int                  il,
         ggml_tensor *        hist_rows,
-        int64_t              blk) {
+        int64_t              blk,
+        bool                 conv_view) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -197,7 +206,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    // conv_view: SSM_CONV reads the transposed window in place (strided), without the contiguous copy
+    ggml_tensor * conv_input = conv_view ? ggml_transpose(ctx0, cols) : ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns

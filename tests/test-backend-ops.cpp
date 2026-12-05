@@ -5615,6 +5615,24 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV over a transposed window (VX_CONV_VIEW: the replayed conv state without the CONT), optionally + SILU
+struct test_ssm_conv_tr : public test_case {
+    const int64_t d_conv, d_inner, n_t, n_s;
+    const bool silu;
+    std::string vars() override { return VARS_TO_STR5(d_conv, d_inner, n_t, n_s, silu); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SSM_CONV_TR"; }
+    bool run_whole_graph() override { return silu; }
+    test_ssm_conv_tr(int64_t d_conv = 4, int64_t d_inner = 128, int64_t n_t = 3, int64_t n_s = 1, bool silu = false)
+        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s), silu(silu) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cols = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, d_conv - 1 + n_t, n_s);
+        ggml_tensor * a    = ggml_transpose(ctx, cols);
+        ggml_tensor * b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_tensor * out  = ggml_ssm_conv(ctx, a, b);
+        return silu ? ggml_silu(ctx, out) : out;
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -13796,6 +13814,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int64_t n_t : {1, 2, 3, 4, 9}) {
+        for (bool silu : {false, true}) {
+            test_cases.emplace_back(new test_ssm_conv_tr(4, 8192, n_t, 1, silu));
+            test_cases.emplace_back(new test_ssm_conv_tr(4, 96, n_t, 2, silu));
+        }
+    }
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
