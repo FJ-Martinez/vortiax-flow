@@ -151,8 +151,9 @@ llm_graph_get_rows_fn llm_build_delta_net_base::rs_replay_cells(const llm_graph_
 // VX_CONV_VIEW=1 (2026-12-05): the replayed conv window goes to SSM_CONV as a transposed view, without the CONT before it
 //   (MTP verification batches: Qwen4 30 layers x ~21 us at 3 tokens on the A20). Same values, same sums
 bool llm_conv_view() {
-    static const bool v = [] { const char * e = getenv("VX_CONV_VIEW"); return e != nullptr && atoi(e) != 0; }();
-    return v;
+    // read at every graph build (not cached): the app sets it per model before loading
+    const char * e = getenv("VX_CONV_VIEW");
+    return e != nullptr && atoi(e) != 0;
 }
 
 static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
