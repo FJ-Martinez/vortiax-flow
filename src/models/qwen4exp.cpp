@@ -1729,6 +1729,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
             ple_inp->data = ggml_custom_4d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens, 1, 1,
                                            args, 1, qwen4exp_ple_read_rows, 1, ms);
             ggml_set_name(ple_inp->data, "ple_disk_rows");
+            // VX_PLE_GPU (2026-12-05): the read takes a graph input, so the scheduler would put it on the CPU, in a split
+            //   that runs synchronously before Metal; pinned to the first (GPU) backend it runs as a Metal host op and
+            //   really overlaps layer 0. =0 keeps the CPU split
+            static const bool ple_gpu = [] { const char * v = getenv("VX_PLE_GPU"); return v == nullptr || atoi(v) != 0; }();
+            if (ple_gpu && sched != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
+                ggml_backend_t gpu = ggml_backend_sched_get_backend(sched, 0);
+                if (ggml_backend_supports_op(gpu, ple_inp->data)) {
+                    ggml_backend_sched_set_tensor_backend(sched, ple_inp->data, gpu);
+                }
+            }
             ggml_build_forward_expand(gf, ple_inp->data);
         } else {
             ple_inp->data = ggml_new_tensor_2d(ctx0, ms->disk_rows.type, ms->disk_rows.ne0, n_heads * n_tokens);
