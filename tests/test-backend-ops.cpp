@@ -21,7 +21,6 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
-#include <numeric>
 #include <atomic>
 #include <array>
 #include <cfloat>
@@ -7192,42 +7191,6 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
-// MUL_MAT_ID for a small batch with a set number of distinct experts across its tokens (MTP verification: k = 2..4
-//   tokens, 8 experts each, many shared). Token 0 takes pool[0, n_used); every other token keeps the first
-//   n_used - n_new of them and adds n_new of its own, so the batch touches n_unique experts in all
-struct test_mul_mat_id_share : public test_mul_mat_id {
-    const int n_unique;
-    test_mul_mat_id_share(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, int n_unique)
-        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, n, k), n_unique(n_unique) {
-        GGML_ASSERT(n_unique >= n_used && n_unique <= n_used*n && n_unique <= n_mats);
-        GGML_ASSERT(n == 1 || (n_unique - n_used) % (n - 1) == 0);
-    }
-    std::string vars() override { return test_mul_mat_id::vars() + ",n_unique=" + std::to_string(n_unique); }
-    void initialize_tensors(ggml_context * ctx) override {
-        std::default_random_engine rng(1234);
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I32) {
-                if (ggml_is_view_op(t->op)) { continue; }
-                std::vector<int32_t> pool(n_mats);
-                std::iota(pool.begin(), pool.end(), 0);
-                std::shuffle(pool.begin(), pool.end(), rng);
-                const int n_new = n > 1 ? (n_unique - n_used) / (int) (n - 1) : 0;
-                for (int64_t r = 0; r < ggml_nrows(t); r++) {
-                    std::vector<int32_t> data(t->ne[0], 0);
-                    std::vector<int32_t> mine;
-                    for (int i = 0; i < n_used - (r > 0 ? n_new : 0); i++) { mine.push_back(pool[i]); }
-                    for (int i = 0; r > 0 && i < n_new; i++) { mine.push_back(pool[n_used + (r - 1)*n_new + i]); }
-                    std::shuffle(mine.begin(), mine.end(), rng);
-                    for (int i = 0; i < n_used; i++) { data[i] = mine[i]; }
-                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
-                }
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-};
-
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -12429,14 +12392,6 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-
-    // MTP verification batches grouped by expert (GGML_METAL_MV_ID_GROUP)
-    for (auto [ta, m, k] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{
-             {GGML_TYPE_IQ2_XS, 2048, 512}, {GGML_TYPE_IQ2_XXS, 512, 2048}, {GGML_TYPE_IQ2_XS, 512, 2048}, {GGML_TYPE_IQ2_XXS, 2048, 512}}) {
-        for (int u : {8, 12, 16}) { test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 2, k, u)); }
-        for (int u : {8, 16, 24}) { test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 3, k, u)); }
-        for (int u : {8, 20, 32}) { test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 4, k, u)); }
-    }
     std::default_random_engine rng(0);
 
     // unary ops
@@ -16157,14 +16112,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-
-    // Qwen4 35B-A3B experts, MTP verification batches: down IQ2_XS 512 -> 2048, gate/up IQ2_XXS 2048 -> 512, 128 cache slots
-    for (auto [ta, m, k] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{
-             {GGML_TYPE_IQ2_XS, 2048, 512}, {GGML_TYPE_IQ2_XXS, 512, 2048}, {GGML_TYPE_IQ2_S, 2048, 512}, {GGML_TYPE_IQ3_XXS, 2048, 512}}) {
-        test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 1, k, 8));
-        for (int u : {8, 12, 16}) { test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 2, k, u)); }
-        for (int u : {8, 12, 16, 20, 24}) { test_cases.emplace_back(new test_mul_mat_id_share(ta, 128, 8, m, 3, k, u)); }
-    }
 
     // MoE expert mat-vec at Inkling 2 Mini shapes (128 experts, 8 used, 1 token): gate_up 2304 -> 2304, down 1152 -> 2304
     for (ggml_type type : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0}) {

@@ -1716,21 +1716,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_mv_override(tsrc0, &nr0, &nsg);
     }
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    // GGML_METAL_MV_ID_GROUP=1 (2026-12-05): batches of 2-4 tokens grouped by expert (kernel_mul_mv_id_grp_*, same results):
-    //   each expert is decoded once for the tokens that share it. IQ2_XS and IQ2_XXS for now
-    static const bool mv_id_group = getenv("GGML_METAL_MV_ID_GROUP") != nullptr && atoi(getenv("GGML_METAL_MV_ID_GROUP")) != 0;
-    const int n_tok = (int) op->src[2]->ne[1];
-    int grp_nt = 0;
-    if (mv_id_group && n_tok >= 2 && n_tok <= 4 && tsrc1 == GGML_TYPE_F32 &&
-            (tsrc0 == GGML_TYPE_IQ2_XS || tsrc0 == GGML_TYPE_IQ2_XXS)) {
-        grp_nt = n_tok;
-        snprintf(base, 256, "kernel_mul_mv_id_grp_%s_f32%s", ggml_type_name(tsrc0), tsrc0 == GGML_TYPE_IQ2_XXS ? suffix : "");
-    }
     // GGML_METAL_MV_ID_NONEG (default 1): nodes the graph marks as never -1 compile without the -1 branch; 0 = always the
     //   branch; 2 = every node without it (benchmarks only: test-backend-ops does not mark its nodes)
     static const int noneg_mode = getenv("GGML_METAL_MV_ID_NONEG") ? atoi(getenv("GGML_METAL_MV_ID_NONEG")) : 1;
     const bool id_neg = !(noneg_mode == 2 || (noneg_mode == 1 && op->op_params[0] == 1));
-    snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d_neg=%d_grp=%d", base, nsg, split, iq3_bal, id_neg, grp_nt);
+    snprintf(name, 256, "%s_nsg=%d_split=%d_bal=%d_neg=%d", base, nsg, split, iq3_bal, id_neg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1743,9 +1733,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_bool (cv, split, FC_MUL_MV + 5);
         ggml_metal_cv_set_bool (cv, iq3_bal, FC_MUL_MV + 6);
         ggml_metal_cv_set_bool (cv, id_neg,  FC_MUL_MV + 8);
-        if (grp_nt > 0) {
-            ggml_metal_cv_set_int16(cv, grp_nt, FC_MUL_MV + 9);
-        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
