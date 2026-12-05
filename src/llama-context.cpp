@@ -1948,6 +1948,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             t->data   = nullptr;
             t->buffer = nullptr;
         }
+        const auto & srcs = gf_res_small_srcs[small];
+        GGML_ASSERT((int) srcs.size() == ggml_graph_n_nodes(gf));
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                node->src[j] = srcs[i][j];
+            }
+        }
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -1964,6 +1972,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
         if (small >= 0) {
             gf_res_small_owned[small].clear();
+            gf_res_small_srcs[small].clear();
         }
 
         ggml_backend_sched_reset(sched.get());
@@ -1979,6 +1988,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        if (small >= 0) {
+            auto & srcs = gf_res_small_srcs[small];
+            srcs.resize(ggml_graph_n_nodes(gf));
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    srcs[i][j] = node->src[j];
+                }
+            }
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -3162,6 +3182,7 @@ void llama_context::graph_cache_reset() {
             gf_res_small[i]->reset();
         }
         gf_res_small_owned[i].clear();
+        gf_res_small_srcs[i].clear();
     }
 }
 

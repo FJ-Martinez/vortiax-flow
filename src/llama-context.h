@@ -475,6 +475,8 @@ private:
     static constexpr int GRAPH_CACHE_MAX = 8;
     std::array<llm_graph_result_ptr, GRAPH_CACHE_MAX> gf_res_small;
     std::array<std::vector<ggml_tensor *>, GRAPH_CACHE_MAX> gf_res_small_owned;
+    // sources of every node as built: the scheduler replaces some with its own input copies (freed by sched_reset)
+    std::array<std::vector<std::array<ggml_tensor *, GGML_MAX_SRC>>, GRAPH_CACHE_MAX> gf_res_small_srcs;
     int32_t graph_cache_max = 0;
     void graph_cache_reset();
     // VX_GRAPH_TIMING=1: time spent building and allocating graphs (printed every 256 non-reused graphs)
