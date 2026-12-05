@@ -469,20 +469,12 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // graph cache by token count for small batches with outputs (VX_GRAPH_CACHE=N: 1..N tokens). MTP verification batches
-    //   alternate k = 1/2/3 and the single previous graph was rebuilt on every change of k. A cached graph keeps its nodes
-    //   and only goes through the scheduler again (split + allocation); its compute-buffer tensors are cleared first
-    static constexpr int GRAPH_CACHE_MAX = 8;
-    std::array<llm_graph_result_ptr, GRAPH_CACHE_MAX> gf_res_small;
-    std::array<std::vector<ggml_tensor *>, GRAPH_CACHE_MAX> gf_res_small_owned;
-    // sources of every node as built: the scheduler replaces some with its own input copies (freed by sched_reset)
-    std::array<std::vector<std::array<ggml_tensor *, GGML_MAX_SRC>>, GRAPH_CACHE_MAX> gf_res_small_srcs;
-    int32_t graph_cache_max = 0;
-    void graph_cache_reset();
-    // VX_GRAPH_TIMING=1: time spent building and allocating graphs (printed every 256 non-reused graphs)
-    bool    graph_timing    = false;
-    int64_t t_graph_build_us = 0, t_graph_alloc_us = 0, t_graph_realloc_us = 0;
-    int32_t n_graph_build = 0, n_graph_realloc = 0, n_graph_reuse = 0;
+    // VX_GRAPH_TIMING=1: time spent building and allocating graphs (printed every 64 rebuilt graphs). Qwen4, MTP on the
+    //   iPhone 18: the verification graph is rebuilt on every change of k, 0.46 ms build + 1.29 ms alloc (0.71 without
+    //   the Metal graph optimizer)
+    bool    graph_timing     = false;
+    int64_t t_graph_build_us = 0, t_graph_alloc_us = 0;
+    int32_t n_graph_build    = 0, n_graph_reuse    = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
