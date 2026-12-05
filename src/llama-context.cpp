@@ -468,6 +468,13 @@ llama_context::llama_context(
         for (auto & res : gf_res_prev) {
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
+        if (const char * gc = getenv("VX_GRAPH_CACHE")) {
+            graph_cache_max = std::max(0, std::min(atoi(gc), GRAPH_CACHE_MAX));
+        }
+        for (int i = 0; i < graph_cache_max; i++) {
+            gf_res_small[i] = std::make_unique<llm_graph_result>(max_nodes);
+        }
+        graph_timing = getenv("VX_GRAPH_TIMING") != nullptr && atoi(getenv("VX_GRAPH_TIMING")) != 0;
     }
 
     if (!hparams.vocab_only) {
@@ -850,6 +857,10 @@ void llama_context::sched_reserve() {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
+    for (int i = 0; i < graph_cache_max; i++) {
+        gf_res_small[i]->set_max_nodes(max_nodes);
+    }
+    graph_cache_reset();
 
     sched_new({
         /*.max_nodes  =*/ max_nodes,
@@ -1113,6 +1124,7 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
+        graph_cache_reset();
         gf_res_prev_active = nullptr;
 
         if (!mctx->apply()) {
@@ -1912,6 +1924,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     auto * res = get_gf_res_prev();
+    // small batch with outputs and the graph cache on: its own graph per token count
+    const int small = graph_cache_max > 0 && n_outputs > 0 && ubatch.n_tokens >= 1 && (int) ubatch.n_tokens <= graph_cache_max
+        ? (int) ubatch.n_tokens - 1 : -1;
+    if (small >= 0) {
+        res = gf_res_small[small].get();
+    }
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -1922,18 +1940,40 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        n_graph_reuse++;
+    } else if (small >= 0 && !graph_reuse_disable && ggml_graph_n_nodes(gf) > 0 && res->can_reuse(gparams)) {
+        // cached graph of this size: same nodes, new placement (the buffer was used by other graphs since)
+        const int64_t t0 = ggml_time_us();
+        for (ggml_tensor * t : gf_res_small_owned[small]) {
+            t->data   = nullptr;
+            t->buffer = nullptr;
+        }
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+        gf_res_prev_active = res;
+        n_reused++;
+        n_graph_realloc++;
+        t_graph_realloc_us += ggml_time_us() - t0;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
+        if (small >= 0) {
+            gf_res_small_owned[small].clear();
+        }
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t t_built_us = ggml_time_us();
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1947,7 +1987,36 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        t_graph_build_us += t_built_us - t_start_us;
+        t_graph_alloc_us += ggml_time_us() - t_built_us;
+        n_graph_build++;
+
+        // tensors placed in the compute buffers (and views of them): cleared before this graph is allocated again
+        if (small >= 0) {
+            auto & owned = gf_res_small_owned[small];
+            auto in_compute = [](const ggml_tensor * t) {
+                return t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+            };
+            for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t != nullptr; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+                const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+                if (in_compute(base)) {
+                    owned.push_back(t);
+                }
+            }
+        }
+
         gf_res_prev_active = res;
+    }
+    if (graph_timing && (n_graph_build + n_graph_realloc) > 0 && gf_res_prev_active == res &&
+            ((n_graph_build + n_graph_realloc) % 256 == 0) && n_graph_reuse >= 0) {
+        static int32_t last_printed = -1;
+        if (last_printed != n_graph_build + n_graph_realloc) {
+            last_printed = n_graph_build + n_graph_realloc;
+            LLAMA_LOG_INFO("%s: graphs: %d built (build %.3f ms + alloc %.3f ms each), %d cached re-allocated (%.3f ms each), %d reused\n",
+                    __func__, n_graph_build, t_graph_build_us / 1000.0 / std::max(1, n_graph_build),
+                    t_graph_alloc_us / 1000.0 / std::max(1, n_graph_build), n_graph_realloc,
+                    t_graph_realloc_us / 1000.0 / std::max(1, n_graph_realloc), n_graph_reuse);
+        }
     }
 
     // dynamic cache: a graph that uses the compute-buffer chunks in the extra slots needs them empty before anything is
@@ -3084,6 +3153,18 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+void llama_context::graph_cache_reset() {
+    for (int i = 0; i < graph_cache_max; i++) {
+        if (gf_res_small[i]) {
+            if (gf_res_prev_active == gf_res_small[i].get()) {
+                gf_res_prev_active = nullptr;
+            }
+            gf_res_small[i]->reset();
+        }
+        gf_res_small_owned[i].clear();
+    }
+}
+
 llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
@@ -3161,6 +3242,7 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
+    graph_cache_reset();
     gf_res_prev_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
@@ -4479,6 +4561,7 @@ void llama_context::opt_epoch_iter(
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
             res->reset();
+            graph_cache_reset();
 
             auto * gf = model.build_graph(gparams);
 
