@@ -913,6 +913,14 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
         }
     }
     if (ctx->prof_on) {
+        // a pending host op must be waited for before the timed encoder opens: otherwise host_flush (in encode_impl)
+        // closes the timed encoder empty and the node runs untimed in the new one (the 40 ffn_moe_gate went missing)
+        const ggml_tensor * node = ctx->node(idx);
+        const bool noop = node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
+                          node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_PERMUTE;
+        if (!noop && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            ggml_metal_op_host_flush(ctx, idx);
+        }
         // every node in its own encoder, with GPU timestamps at its start and end
         const int k = (int) (ctx->prof_keys.size() % ggml_metal_op::prof_pairs_per_sb);
         ggml_metal_encoder_end_encoding(ctx->enc);
