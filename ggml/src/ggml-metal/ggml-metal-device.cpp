@@ -1124,6 +1124,12 @@ static const char * ggml_metal_iq2xxs_suffix() {
     return ct ? "_ct" : "";
 }
 
+// GGML_METAL_IQ2XS_CONST_TABLES=1: the same for iq2_xs
+static const char * ggml_metal_iq2xs_suffix() {
+    static const bool ct = getenv("GGML_METAL_IQ2XS_CONST_TABLES") != nullptr && atoi(getenv("GGML_METAL_IQ2XS_CONST_TABLES")) != 0;
+    return ct ? "_ct" : "";
+}
+
 // GGML_METAL_IQ3XXS_BALANCED=1: the non-split iq3_xxs mat-vec kernels give the last blocks of rows of 32*k + 16 blocks
 //   to all the lanes (same sums per row, see kernel_mul_mv_iq3_xxs_f32_bal); read when the pipeline is built
 static bool ggml_metal_iq3_balanced(ggml_type t, bool split) {
@@ -1289,7 +1295,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ2_XS;
                 nr0 = N_R0_IQ2_XS;
-                smem = 512*8+128;
+                suffix = ggml_metal_iq2xs_suffix();
+                smem = suffix[0] != '\0' ? 16 : 512*8+128;   // as iq2_xxs: _ct only declares the argument
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
@@ -1619,7 +1626,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ2_XS;
                 nr0 = N_R0_IQ2_XS;
-                smem = 512*8+128;
+                suffix = ggml_metal_iq2xs_suffix();
+                smem = suffix[0] != '\0' ? 16 : 512*8+128;   // as iq2_xxs: _ct only declares the argument
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
