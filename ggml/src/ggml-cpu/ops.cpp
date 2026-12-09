@@ -11885,15 +11885,15 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-static void ggml_compute_forward_dsv4_hc_pre_f32(
+template <typename T>
+static void ggml_compute_forward_dsv4_hc_pre_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == dst->type);
+    GGML_ASSERT(weights->type == dst->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -11931,18 +11931,18 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
 
         float sum = 0.0f;
         for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
             float wv;
             if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
+                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
             }
             sum += xv * wv;
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
     }
 }
 
@@ -11954,7 +11954,11 @@ void ggml_compute_forward_dsv4_hc_pre(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_pre_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_pre_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_dsv4_hc_pre_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {
@@ -11965,7 +11969,8 @@ void ggml_compute_forward_dsv4_hc_pre(
 
 // ggml_compute_forward_dsv4_hc_post
 
-static void ggml_compute_forward_dsv4_hc_post_f32(
+template <typename T>
+static void ggml_compute_forward_dsv4_hc_post_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * x        = dst->src[0];
@@ -11973,10 +11978,9 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const ggml_tensor * post     = dst->src[2];
     const ggml_tensor * comb     = dst->src[3];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == dst->type);
+    GGML_ASSERT(residual->type == dst->type);
+    GGML_ASSERT(post->type == dst->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
@@ -11995,7 +11999,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     size_t nbc1 = 0;
     size_t nbc2 = 0;
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(comb->type == dst->type);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
         GGML_ASSERT(comb->ne[2] == n_tokens);
@@ -12025,8 +12029,8 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t idst   = (ir / n_embd) % hc;
         const int64_t it     = ir / (n_embd * hc);
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
+        float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*nbp1));
         if (post_scale != 0.0f) {
             pv = 1.f / (1.f + expf(-pv));   // as ggml_vec_sigmoid_f32, then SCALE (scale*x + 0)
             pv = post_scale*pv + 0.0f;
@@ -12035,15 +12039,15 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         float sum = xv * pv;
         if (comb) {
             for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                const float rv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2));
+                const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2));
                 sum += rv * cv;
             }
         } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            sum += type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2));
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        *(T *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = type_conversion_table<T>::from_f32(sum);
     }
 }
 
@@ -12055,7 +12059,11 @@ void ggml_compute_forward_dsv4_hc_post(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_post_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_post_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_dsv4_hc_post_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {
