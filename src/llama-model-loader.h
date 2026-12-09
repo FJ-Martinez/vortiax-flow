@@ -135,6 +135,18 @@ struct llama_model_loader {
     std::vector<size_t> mmap_limits;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+
+    // learned expert predictors stored in the GGUF as raw byte tensors named "vx.pred.<kind>" (n1, n2, n3, l0, token, mtp,
+    //   reuse, ...): they are not model weights, so they stay out of weights_map; tensor name -> (file path, absolute byte
+    //   offset, bytes). Read with pred_fopen
+    struct pred_blob { std::string path; size_t offset; size_t size; };
+    std::map<std::string, pred_blob> pred_blobs;
+    static bool is_pred_name(const std::string & name) { return name.rfind("vx.pred.", 0) == 0; }
+    // records tensor `name` of `ctx` (file `path`) as a predictor blob if it is one; true = skip it as a weight
+    bool add_pred_blob(const std::string & name, const std::string & path, const gguf_context * ctx);
+    // opens a predictor: `spec` is a file path, or "model" for the blob "vx.pred.<kind>" of the GGUF (positioned at its
+    //   first byte, so the readers' ftell/fseek(SEEK_SET) offsets stay valid). nullptr if neither exists
+    FILE * pred_fopen(const char * spec, const char * kind) const;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 

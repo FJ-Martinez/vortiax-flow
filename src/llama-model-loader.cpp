@@ -590,6 +590,7 @@ llama_model_loader::llama_model_loader(
         // so we build a unified tensors index for weights.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            if (add_pred_blob(tensor_name, file_paths.back(), metadata)) { continue; }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -723,6 +724,7 @@ llama_model_loader::llama_model_loader(
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
+                if (add_pred_blob(tensor_name, file_paths.back(), ctx_gguf.get())) { continue; }
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
@@ -791,6 +793,7 @@ llama_model_loader::llama_model_loader(
         // Save tensors data offset info of the main file.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            if (add_pred_blob(tensor_name, file_paths.back(), metadata)) { continue; }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -2082,4 +2085,36 @@ void llama_model_loader::print_info() const {
     } else {
         LLAMA_LOG_INFO("%s: file size   = %.2f GiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0/1024.0, n_bytes*8.0/n_elements);
     }
+}
+
+bool llama_model_loader::add_pred_blob(const std::string & name, const std::string & path, const gguf_context * ctx) {
+    if (!is_pred_name(name)) {
+        return false;
+    }
+    const int64_t id = gguf_find_tensor(ctx, name.c_str());
+    if (id >= 0 && !path.empty()) {
+        pred_blobs[name] = { path, gguf_get_data_offset(ctx) + gguf_get_tensor_offset(ctx, id), gguf_get_tensor_size(ctx, id) };
+        LLAMA_LOG_INFO("%s: predictor %s in the GGUF (%.2f MiB)\n", __func__, name.c_str(), gguf_get_tensor_size(ctx, id)/1048576.0);
+    }
+    return true;
+}
+
+FILE * llama_model_loader::pred_fopen(const char * spec, const char * kind) const {
+    if (spec == nullptr || spec[0] == '\0') {
+        return nullptr;
+    }
+    if (strcmp(spec, "model") != 0) {
+        return fopen(spec, "rb");
+    }
+    const auto it = pred_blobs.find(std::string("vx.pred.") + kind);
+    if (it == pred_blobs.end()) {
+        LLAMA_LOG_WARN("%s: no vx.pred.%s in the GGUF\n", __func__, kind);
+        return nullptr;
+    }
+    FILE * f = fopen(it->second.path.c_str(), "rb");
+    if (f != nullptr && fseeko(f, (off_t) it->second.offset, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    return f;
 }

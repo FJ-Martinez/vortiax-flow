@@ -2590,7 +2590,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 std::vector<std::vector<uint8_t>> learned(layers.size());
                 ggml_type learned_type = GGML_TYPE_F16;
                 if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER_FILE")) {
-                    FILE * f = fopen(path, "rb");
+                    FILE * f = ml.pred_fopen(path, "n1");
                     int32_t hdr[4] = {0, 0, 0, 0};
                     if (f && fread(hdr, sizeof(int32_t), 4, f) == 4 && (memcmp(hdr, "VPR1", 4) == 0 || memcmp(hdr, "VPR2", 4) == 0)) {
                         learned_type = memcmp(hdr, "VPR2", 4) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
@@ -2887,7 +2887,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             size_t row_nb2 = 0; int32_t n_out2 = 0;
             FILE * f2 = nullptr;
             if (const char * path = getenv("LLAMA_MOE_PRED_ROUTER2_FILE")) {
-                f2 = fopen(path, "rb");
+                f2 = ml.pred_fopen(path, "n2");
                 int32_t hdr[4] = {0, 0, 0, 0};
                 if (f2 && fread(hdr, sizeof(int32_t), 4, f2) == 4 && (memcmp(hdr, "VPR1", 4) == 0 || memcmp(hdr, "VPR2", 4) == 0)) {
                     learned_type = memcmp(hdr, "VPR2", 4) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
@@ -2960,7 +2960,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         //   a single buffer. Reading the whole file first (37 MB plus conversions) at the peak of the model load made iOS kill
         //   the app
         const char * path = getenv("LLAMA_MOE_PRED_ROUTER3_FILE");
-        FILE * f = path ? fopen(path, "rb") : nullptr;
+        FILE * f = ml.pred_fopen(path, "n3");
         int32_t hdr[4] = {0, 0, 0, 0};
         ggml_type learned_type = GGML_TYPE_F16;
         std::vector<long> offs(layers.size(), -1);
@@ -3038,7 +3038,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const char * env0 = getenv("LLAMA_MOE_PRED_ROUTER");
             const ggml_type type0 = llama_moe_pred_type("X", env0 && std::string(env0) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
             std::vector<ggml_fp16_t> raw;
-            FILE * f = fopen(path, "rb");
+            FILE * f = ml.pred_fopen(path, "l0");
             int32_t hdr[4] = {0, 0, 0, 0};
             int32_t has = 0;
             // every entry of the file is a target layer of the next token (stacked in file order)
@@ -3061,7 +3061,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             std::vector<int32_t> tok_targets;
             std::vector<float>   tok_be;
             if (const char * tpath = ok ? getenv("LLAMA_MOE_PRED_TOKEN_FILE") : nullptr) {
-                FILE * tf = fopen(tpath, "rb");
+                FILE * tf = ml.pred_fopen(tpath, "token");
                 int32_t th[4] = {0, 0, 0, 0};
                 bool tok_ok = tf && fread(th, sizeof(int32_t), 4, tf) == 4 && memcmp(th, "VPT1", 4) == 0 && th[2] == w->ne[0] && th[3] == w->ne[1] &&
                               tok_embd != nullptr && tok_embd->ne[0] == w->ne[0];
@@ -3169,7 +3169,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (const char * path = getenv("LLAMA_MOE_PRED_MTP_FILE")) {
             const int32_t il_mtp = (int32_t) hparams.n_layer_all - 1;
             const auto * mtp_layer = pimpl->moe_stream->layer(il_mtp);
-            FILE * f = fopen(path, "rb");
+            FILE * f = ml.pred_fopen(path, "mtp");
             int32_t hdr[4] = {0, 0, 0, 0};
             std::vector<ggml_fp16_t> w;
             if (f && mtp_layer && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 &&
@@ -3274,7 +3274,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (const char * path = getenv("LLAMA_MOE_PRED_REUSE_FILE")) {
             const char * envr = getenv("LLAMA_MOE_PRED_ROUTER");
             const ggml_type typer = envr && std::string(envr) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-            FILE * f = fopen(path, "rb");
+            FILE * f = ml.pred_fopen(path, "reuse");
             int32_t hdr[4] = {0, 0, 0, 0};
             // n_embd + 1 columns: the last one is a bias (kept on the host, see llama_moe_stream::pred_reuse_bias)
             const bool ok = f && fread(hdr, sizeof(int32_t), 4, f) == 4 && memcmp(hdr, "VPR1", 4) == 0 &&
