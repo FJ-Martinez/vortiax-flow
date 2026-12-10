@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-moe-stream.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -548,6 +549,7 @@ llama_model_loader::llama_model_loader(
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+    llama_moe_pred_blob_registry().clear();   // predictors of the previous model (vx.pred.*) no longer apply
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -2094,6 +2096,7 @@ bool llama_model_loader::add_pred_blob(const std::string & name, const std::stri
     const int64_t id = gguf_find_tensor(ctx, name.c_str());
     if (id >= 0 && !path.empty()) {
         pred_blobs[name] = { path, gguf_get_data_offset(ctx) + gguf_get_tensor_offset(ctx, id), gguf_get_tensor_size(ctx, id) };
+        llama_moe_pred_blob_registry()[name.substr(strlen("vx.pred."))] = { path, pred_blobs[name].offset, pred_blobs[name].size };
         LLAMA_LOG_INFO("%s: predictor %s in the GGUF (%.2f MiB)\n", __func__, name.c_str(), gguf_get_tensor_size(ctx, id)/1048576.0);
     }
     return true;

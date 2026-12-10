@@ -1255,19 +1255,35 @@ void llama_moe_stream::recall_report() const {
     }
 }
 
+std::map<std::string, llama_moe_pred_blob_ref> & llama_moe_pred_blob_registry() {
+    static std::map<std::string, llama_moe_pred_blob_ref> reg;
+    return reg;
+}
+
 void llama_moe_stream::pred_cpu_load() {
-    auto load = [&](const char * env, pred_cpu_file & f, int32_t & n_in, int32_t & n_out) {
+    auto load = [&](const char * env, const char * kind, pred_cpu_file & f, int32_t & n_in, int32_t & n_out) {
         const char * path = std::getenv(env);
+        // "model": the predictor is a vx.pred.<kind> tensor of the GGUF; map from the page that holds its first byte
+        off_t start = 0, sz = -1;
+        if (path != nullptr && std::strcmp(path, "model") == 0) {
+            const auto & reg = llama_moe_pred_blob_registry();
+            const auto it = reg.find(kind);
+            if (it == reg.end()) { LLAMA_LOG_WARN("%s: %s=model but the GGUF has no vx.pred.%s\n", __func__, env, kind); return; }
+            path = it->second.path.c_str(); start = (off_t) it->second.offset; sz = (off_t) it->second.size;
+        }
         const int fd = path ? open(path, O_RDONLY) : -1;
         if (fd < 0) { return; }
-        const off_t sz = lseek(fd, 0, SEEK_END);
-        void * m = mmap(nullptr, (size_t) sz, PROT_READ, MAP_SHARED, fd, 0);
+        if (sz < 0) { sz = lseek(fd, 0, SEEK_END); }
+        const off_t page  = (off_t) sysconf(_SC_PAGESIZE);
+        const off_t base  = start / page * page;
+        const size_t span = (size_t) (start - base + sz);
+        void * m = mmap(nullptr, span, PROT_READ, MAP_SHARED, fd, base);
         close(fd);
         if (m == MAP_FAILED) { return; }
-        const char * p = (const char *) m;
-        if (sz < 16 || memcmp(p, "VPR1", 4) != 0) { munmap(m, (size_t) sz); return; }
+        const char * p = (const char *) m + (start - base);
+        if (sz < 16 || memcmp(p, "VPR1", 4) != 0) { munmap(m, span); return; }
         int32_t h[3]; memcpy(h, p + 4, 12);
-        f.map = m; f.size = (size_t) sz; f.rows.assign(layers.size(), nullptr);
+        f.map = m; f.size = span; f.rows.assign(layers.size(), nullptr);
         n_in = h[1]; n_out = h[2];
         size_t off = 16;
         for (int32_t l = 0; l < h[0]; l++) {
@@ -1278,12 +1294,12 @@ void llama_moe_stream::pred_cpu_load() {
             }
         }
     };
-    load("LLAMA_MOE_PRED_ROUTER2_FILE", pc_f2, pc_n_in, pc_n_out);
-    load("LLAMA_MOE_PRED_ROUTER3_FILE", pc_f3, pc_n_in, pc_n_out);
+    load("LLAMA_MOE_PRED_ROUTER2_FILE", "n2", pc_f2, pc_n_in, pc_n_out);
+    load("LLAMA_MOE_PRED_ROUTER3_FILE", "n3", pc_f3, pc_n_in, pc_n_out);
     LLAMA_LOG_INFO("%s: MoE n-2/n-3 predictions on the CPU (%d x %d, mapped files)\n", __func__, pc_n_out, pc_n_in);
     {
         int32_t r_out = 0;
-        load("LLAMA_MOE_PRED_REUSE_CPU_FILE", pc_fr, pc_r_in, r_out);
+        load("LLAMA_MOE_PRED_REUSE_CPU_FILE", "reuse", pc_fr, pc_r_in, r_out);
         if (pc_fr.map != nullptr && (pc_n_in == 0 || pc_n_out == 0)) { pc_n_in = pc_r_in - 1; pc_n_out = r_out; }
         if (pc_fr.map != nullptr && (pc_r_in != pc_n_in + 1 || r_out != pc_n_out)) {
             LLAMA_LOG_WARN("%s: LLAMA_MOE_PRED_REUSE_CPU_FILE is %d x %d, expected %d x %d (inputs + bias): ignored\n", __func__,

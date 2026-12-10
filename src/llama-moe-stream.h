@@ -11,6 +11,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -31,6 +32,12 @@
 //
 // note: multiple contexts decoding the same streamed model concurrently are not supported -
 // one context can evict slots referenced by the other's in-flight graph.
+
+// learned predictors stored inside the GGUF (tensors vx.pred.<kind>, raw bytes): file, offset and size by kind ("n2", "n3",
+//   "reuse", ...), filled by the model loader while it reads the tensor list, before the manager is created. A predictor
+//   file variable set to "model" reads from here (the CPU staircase maps its files; the GPU ones go through pred_fopen).
+struct llama_moe_pred_blob_ref { std::string path; size_t offset = 0; size_t size = 0; };
+std::map<std::string, llama_moe_pred_blob_ref> & llama_moe_pred_blob_registry();
 
 struct llama_moe_stream;
 struct llama_moe_stream_stats;
