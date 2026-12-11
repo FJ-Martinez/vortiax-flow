@@ -827,7 +827,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         const char * m = getenv("GGML_METAL_GDN_CHUNK_MIN");
         return m ? std::max(16, atoi(m)) : 64;
     }();
+    // not with replay + keep (the state output is then the state after the replay; only small batches use it)
     const bool chunked = chunk_min > 0 && ne20 == 128 && ne30 == 1 && op->src[2]->ne[2] >= chunk_min &&
+                         !(replay && ggml_get_op_params_i32(op, 2) != 0) &&
                          op->src[0]->type == GGML_TYPE_F32 &&
                          // float4 loads of q and k
                          op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
@@ -856,7 +858,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     }
 
     res.nsg  = chunked ? 0 : nsg;   // 0: chunked kernel, grid (H_v, 4, n_seqs) x (32, 4)
-    res.smem = chunked ? 5744*sizeof(float) : 0;
+    res.smem = chunked ? 2016*sizeof(float) : 0;
 
     return res;
 }
