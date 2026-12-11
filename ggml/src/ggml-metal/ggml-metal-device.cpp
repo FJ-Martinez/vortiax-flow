@@ -818,7 +818,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
     GGML_ASSERT(ne20 % 32 == 0);
 
+    // GGML_METAL_GDN_CHUNK=1 (off by default: it reorders the sums, so the text can change): batches of
+    //   GGML_METAL_GDN_CHUNK_MIN tokens or more (64) run the chunked form (16 tokens per step with 8x8 matrices);
+    //   S_v = 128 and a scalar gate only. Mac M1 Pro, 32 heads x 2.048 tokens: 31,9 -> 17,9 ms
+    static const int chunk_min = [] {
+        const char * e = getenv("GGML_METAL_GDN_CHUNK");
+        if (!e || atoi(e) == 0) { return 0; }
+        const char * m = getenv("GGML_METAL_GDN_CHUNK_MIN");
+        return m ? std::max(16, atoi(m)) : 64;
+    }();
+    const bool chunked = chunk_min > 0 && ne20 == 128 && ne30 == 1 && op->src[2]->ne[2] >= chunk_min &&
+                         op->src[0]->type == GGML_TYPE_F32 &&
+                         // float4 loads of q and k
+                         op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                         op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0 &&
+                         op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 && op->src[1]->nb[3] % 16 == 0;
+
+    if (chunked) {
+        snprintf(base, 256, "kernel_gated_delta_net_chunk16_f32");
+    } else {
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    }
     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -835,7 +855,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         ggml_metal_cv_free(cv);
     }
 
-    res.nsg = nsg;
+    res.nsg  = chunked ? 0 : nsg;   // 0: chunked kernel, grid (H_v, 4, n_seqs) x (32, 4)
+    res.smem = chunked ? 5744*sizeof(float) : 0;
 
     return res;
 }
