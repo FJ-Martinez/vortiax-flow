@@ -1849,5 +1849,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
-    return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+    ggml_tensor * ple_sum = ggml_add(ctx0, gated, conv_out);
+    cb(ple_sum, "ple_sum", il);
+    ggml_tensor * out = ggml_add(ctx0, hidden, ple_sum);
+    cb(out, "ple_out", il);
+    return out;
 }

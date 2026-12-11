@@ -2681,7 +2681,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             //   experts (so its loads overlap this wave's compute), and n_expert_used parking slots
             //   the masked-out pairs GEMM against (Metal needs a slot at most once per token row).
             //   so cap + cap + n_expert_used = n_slots -> cap = (n_slots - n_expert_used)/2
-            stream_wave_cap = msl->n_base > (uint32_t) n_expert_used ? (msl->n_base - (uint32_t) n_expert_used)/2 : 0;
+            // VX_WAVE_CAP_FULL=1 (2026-12-11, experiment): no room kept for the next wave's preload, so fewer waves (each one
+            //   relaunches the expert GEMMs and adds its output to the previous ones); the next wave then loads on demand
+            static const bool cap_full = [] { const char * v = getenv("VX_WAVE_CAP_FULL"); return v != nullptr && atoi(v) != 0; }();
+            stream_wave_cap = msl->n_base > (uint32_t) n_expert_used
+                ? (msl->n_base - (uint32_t) n_expert_used)/(cap_full ? 1 : 2) : 0;
             if (stream_wave_cap < (uint32_t) n_expert_used) {
                 // a wave must fit at least n_expert_used experts, i.e. n_slots >= 3*n_expert_used
                 GGML_ABORT("MoE expert streaming: multi-pass expert GEMMs need an expert cache of at least "
@@ -3048,6 +3052,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }   // else the pairs of the other waves are -1 in ids_w and come out as zeros
 
             experts = experts == nullptr ? e_w : ggml_add(ctx0, experts, e_w);
+            cb(experts, "ffn_moe_wave_sum", il);   // Vortiax: named for the per-op profile
             ggml_build_forward_expand(gf, experts);
         }
     } else if (msl && tb_ids != nullptr) {
@@ -3129,6 +3134,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     for (uint32_t i = 1; i < n_expert_used_il; ++i) {
         moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        cb(moe_out, "ffn_moe_sum", il);   // Vortiax: named for the per-op profile (the last one is renamed ffn_moe_out)
 
         ggml_build_forward_expand(gf, moe_out);
     }

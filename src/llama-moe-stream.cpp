@@ -2980,10 +2980,12 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
         }
     }
 
-    // protect the next wave's already-resident experts so this wave's victims do not evict them
+    // protect the next wave's already-resident experts so this wave's victims do not evict them (only with room for two
+    //   waves: with VX_WAVE_CAP_FULL a wave takes the whole cache and protecting the next one could leave no victim)
     const size_t nfirst = first + sl.plan_capacity;
     const size_t ncount = nfirst < sl.uniq.size() ? std::min<size_t>(sl.plan_capacity, sl.uniq.size() - nfirst) : 0;
-    for (size_t i = nfirst; i < nfirst + ncount; i++) {
+    const bool   room2  = 2*(size_t) sl.plan_capacity + n_ids <= (size_t) sl.n_slots;
+    for (size_t i = nfirst; room2 && i < nfirst + ncount; i++) {
         const auto it = sl.expert_slot.find(sl.uniq[i]);
         if (it != sl.expert_slot.end()) {
             sl.keep[it->second] = 1;
