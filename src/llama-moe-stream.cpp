@@ -446,7 +446,7 @@ llama_moe_stream::~llama_moe_stream() {
         LLAMA_LOG_INFO("%s: whole-layer prefill: %lld layer reads, %.1f MiB, wait %.1f ms\n", __func__,
                 (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0);
     }
-    for (auto * b : pf_bufs) { if (b) { ggml_backend_buffer_free(b); } }
+    if (!pf_borrow) { for (auto * b : pf_bufs) { if (b) { ggml_backend_buffer_free(b); } } }
     for (int fd : pf_fds) { ::close(fd); }
     while (hint_inflight.load() > 0) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }   // async token hints
     if (hint_late > 0) { LLAMA_LOG_INFO("%s: token hints too late for %lld targets\n", __func__, (long long) hint_late); }
@@ -760,6 +760,7 @@ void llama_moe_stream::pf_alloc() {
         return;
     }
     if (const char * m = std::getenv("VX_PF_FULL_MIN")) { pf_full_min = (uint32_t) std::max(1, std::atoi(m)); }
+    if (const char * m = std::getenv("VX_PF_WARM"))     { pf_warm = std::max(0, std::atoi(m)); }
     ggml_backend_buffer_type_t buft = ctxs.front().first;
     const size_t align = ggml_backend_buft_get_alignment(buft);
     auto pad = [&](size_t x) { return (x + align - 1) / align * align; };
@@ -773,7 +774,45 @@ void llama_moe_stream::pf_alloc() {
     }
     ggml_init_params params = { ggml_tensor_overhead() * (n_t + 1), nullptr, true };
     pf_ctx.reset(ggml_init(params));
-    for (int p = 0; p < 2; p++) {
+    // the staging memory is the decode cache of the last layers, lent while a prefill runs (as Anemll Forge does): no memory of
+    //   its own. Those layers' caches are emptied when a prefill starts and refill on demand in the decode. VX_PF_BORROW=0: own
+    //   buffers. The region is the contiguous tail of the cache buffer, whole layers only
+    ggml_backend_buffer_t borrow_buf = nullptr;
+    uint8_t * borrow_lo = nullptr;
+    {
+        const char * bv = std::getenv("VX_PF_BORROW");
+        const size_t want = pad(need[0]) + pad(need[1]);
+        if ((bv == nullptr || std::atoi(bv) != 0) && !dyn_enabled()) {
+            uint8_t * lo = nullptr; uint8_t * hi = nullptr;
+            std::vector<int32_t> took;
+            for (int32_t il = (int32_t) layers.size() - 1; il >= 0 && (size_t) (hi - lo) < want; il--) {
+                const auto & sl = layers[il];
+                if (!sl) { continue; }
+                uint8_t * a = nullptr; uint8_t * b = nullptr; ggml_backend_buffer_t buf = nullptr; bool ok = true;
+                for (const auto & w : sl->weights) {
+                    uint8_t * d = (uint8_t *) w.cache->data;
+                    a = a ? std::min(a, d) : d; b = std::max(b, d + ggml_nbytes(w.cache));
+                    if (buf && buf != w.cache->buffer) { ok = false; }
+                    buf = w.cache->buffer;
+                }
+                if (!ok || (borrow_buf && buf != borrow_buf) || (lo && (b > lo || (size_t) (lo - b) > align))) { break; }
+                if (!lo) { hi = b; }
+                lo = a; borrow_buf = buf; took.push_back(il);
+            }
+            if (lo && (size_t) (hi - lo) >= want) {
+                borrow_lo = (uint8_t *) (((uintptr_t) lo + align - 1) / align * align);
+                if ((size_t) (hi - borrow_lo) < want) { borrow_lo = nullptr; }
+            }
+            if (borrow_lo) {
+                for (int32_t il : took) { layers[il]->pf_borrowed = true; }
+                pf_borrow = true;
+                pf_bufs = { borrow_buf, borrow_buf };
+                LLAMA_LOG_INFO("%s: whole-layer prefill: staging lent by the decode cache of %zu layers (%d-%d)\n",
+                        __func__, took.size(), took.back(), took.front());
+            }
+        }
+    }
+    for (int p = 0; p < 2 && !pf_borrow; p++) {
         if (need[p] == 0) { pf_bufs.push_back(nullptr); continue; }
         ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, need[p]);
         ggml_tensor probe = {}; probe.buffer = b;
@@ -789,7 +828,7 @@ void llama_moe_stream::pf_alloc() {
     for (auto & sl : layers) {
         if (!sl) { continue; }
         ggml_backend_buffer_t b = pf_bufs[sl->il & 1];
-        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(b);
+        uint8_t * base = pf_borrow ? borrow_lo + ((sl->il & 1) ? pad(need[0]) : 0) : (uint8_t *) ggml_backend_buffer_get_base(b);
         size_t off = 0;
         for (auto & w : sl->weights) {
             ggml_tensor * t = ggml_new_tensor_3d(pf_ctx.get(), w.cache->type, w.cache->ne[0], w.cache->ne[1], sl->n_expert);
@@ -830,7 +869,34 @@ void llama_moe_stream::pf_request_locked(int32_t il) {
     pf_cv.notify_all();
 }
 
+void llama_moe_stream::pf_borrow_begin() {
+    // a prefill starts: empty the borrowed layers' caches (a new generation makes their queued reads stale) and wait for the
+    //   reads already writing into them; from here no slot of theirs can be reserved until the decode takes them back
+    std::unique_lock<std::mutex> lk(mtx);
+    pf_borrow_active = true;
+    for (auto & slp : layers) {
+        if (!slp || !slp->pf_borrowed) { continue; }
+        auto & sl = *slp;
+        for (uint32_t s = 0; s < sl.n_slots; s++) {
+            sl.slot_gen[s]++;
+            sl.slot_state[s] = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl.slot_expert[s] = -1;
+            sl.slot_claimed[s] = 0;
+            sl.slot_parts_left[s] = 0;
+        }
+        sl.expert_slot.clear();
+    }
+    cv_done.wait(lk, [&] {
+        for (auto & slp : layers) {
+            if (!slp || !slp->pf_borrowed) { continue; }
+            for (uint32_t s = 0; s < slp->n_slots; s++) { if (slp->slot_writing[s] > 0) { return false; } }
+        }
+        return true;
+    });
+}
+
 void llama_moe_stream::pf_wait(int32_t il) {
+    if (pf_borrow && !pf_borrow_active.load()) { pf_borrow_begin(); }
     std::unique_lock<std::mutex> lk(pf_mtx);
     const int p = il & 1;
     if (pf_loaded[p] != il && pf_loading[p] != il) {
@@ -867,6 +933,40 @@ void llama_moe_stream::pf_worker() {
     }
 }
 
+// the experts of the last pf_warm tokens of the batch, copied from the staging buffer into the decode cache (memory to memory):
+//   after the last batch of a prompt the decode starts with the experts its first tokens are likely to want. The decode cache
+//   of this layer is not used by this graph (the layer runs from the staging buffer) nor by any graph still in flight
+void llama_moe_stream::pf_warm_layer(llama_moe_stream_layer & sl, const int32_t * ids, int64_t n_used, int64_t n_tok) {
+    if (pf_warm <= 0 || n_tok <= 0 || sl.pf_borrowed) { return; }
+    for (const auto & w : sl.weights) { if (!moe_cache_cpu_writable(w.cache)) { return; } }
+    const int64_t t0 = ggml_time_us();
+    std::lock_guard<std::mutex> lk(mtx);
+    std::vector<uint8_t> keep(sl.n_slots, 0);
+    for (int64_t t = std::max<int64_t>(0, n_tok - pf_warm); t < n_tok; t++) {
+        for (int64_t k = 0; k < n_used; k++) {
+            const int32_t e = ids[t*n_used + k];
+            if (e < 0 || (uint32_t) e >= sl.n_expert) { continue; }
+            sl.last_use_step[e] = sl.step - 1;   // touched now, like a decode step
+            sat_inc(sl.route_hotness[e]);
+            const auto it = sl.expert_slot.find(e);
+            if (it != sl.expert_slot.end()) { keep[it->second] = 1; sl.slot_last_use[it->second] = ++sl.use_counter; continue; }
+            const int32_t v = pick_victim_locked(sl, keep.data());
+            if (v < 0) { continue; }
+            reserve_slot_locked(sl, e, v);
+            for (const auto & w : sl.weights) {
+                memcpy((uint8_t *) w.cache->data + (size_t) v*w.nb_expert, (const uint8_t *) w.full->data + (size_t) e*w.nb_expert, w.nb_expert);
+            }
+            sl.slot_claimed[v] = 0;
+            sl.slot_parts_left[v] = 0;
+            sl.slot_state[v] = LLAMA_MOE_STREAM_SLOT_RESIDENT;
+            sl.slot_done_us[v] = ggml_time_us();
+            keep[v] = 1;
+            pf_warm_copied++;
+        }
+    }
+    pf_warm_us += ggml_time_us() - t0;
+}
+
 void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
@@ -887,6 +987,7 @@ void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userda
     const ggml_tensor * a = dst->src[0];
     GGML_ASSERT(ggml_is_contiguous(a) && ggml_nbytes(a) == ggml_nbytes(dst));
     memcpy(dst->data, a->data, ggml_nbytes(dst));
+    mgr->pf_warm_layer(*sl, (const int32_t *) a->data, a->ne[0], a->ne[1]);
 }
 
 void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
@@ -1190,6 +1291,7 @@ void llama_moe_stream::worker_loop() {
 // least valuable evictable slot: empty first, then coldest resident (min route hotness, oldest use
 // as tiebreak); LOADING and keep slots are never candidates. returns -1 when no candidate exists
 int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const uint8_t * keep) const {
+    if (sl.pf_borrowed && pf_borrow_active.load(std::memory_order_relaxed)) { return -1; }   // lent to the prefill staging
     int32_t v = -1;
     if (evict_reuse) {
         // least likely to be used again. The touched experts of this step were already stamped (last_use_step = step - 1)
@@ -2235,8 +2337,8 @@ void llama_moe_stream::print_stats() const {
         LLAMA_LOG_INFO("%s: moe stream: purged = %" PRId64 " queued prefetches dropped by a nearer pass (P < %.3f)\n", __func__, np, purge_p);
     }
     if (pf_reads > 0) {
-        LLAMA_LOG_INFO("%s: moe stream: whole-layer prefill: %lld layer reads, %.1f MiB, wait %.1f ms\n", __func__,
-                (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0);
+        LLAMA_LOG_INFO("%s: moe stream: whole-layer prefill: %lld layer reads, %.1f MiB, wait %.1f ms; decode cache warmed with %lld experts in %.1f ms\n", __func__,
+                (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0, (long long) pf_warm_copied, pf_warm_us / 1000.0);
     }
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",
@@ -2575,6 +2677,7 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
     if (ith != 0) {
         return;
     }
+    ((llama_moe_stream_layer *) userdata)->mgr->pf_borrow_active.store(false);   // a graph without whole-layer prefill: the borrowed caches are the decode's again
     llama_moe_stream_remap_impl(dst, a, nullptr, nullptr, userdata);
 }
 
@@ -2583,6 +2686,7 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
     if (ith != 0) {
         return;
     }
+    ((llama_moe_stream_dense_stop *) userdata)->mgr->pf_borrow_active.store(false);   // a graph without whole-layer prefill: the borrowed caches are the decode's again
     auto * ds = (llama_moe_stream_dense_stop *) userdata;
     auto * mgr = ds->mgr;
     std::unique_lock<std::mutex> lk(mgr->mtx);
@@ -2633,6 +2737,7 @@ void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * use
     if (ith != 0) {
         return;
     }
+    ((llama_moe_stream_layer *) userdata)->mgr->pf_borrow_active.store(false);   // a graph without whole-layer prefill: the borrowed caches are the decode's again
     auto * sl  = (llama_moe_stream_layer *) userdata;
     auto * mgr = sl->mgr;
     const ggml_tensor * a  = dst->src[0];
@@ -2674,6 +2779,7 @@ void llama_moe_stream_remap_prefetch(ggml_tensor * dst, int ith, int nth, void *
     if (ith != 0) {
         return;
     }
+    ((llama_moe_stream_layer *) userdata)->mgr->pf_borrow_active.store(false);   // a graph without whole-layer prefill: the borrowed caches are the decode's again
     // src[3] is not used
     llama_moe_stream_remap_impl(dst, dst->src[0], dst->src[1], dst->src[2], userdata, dst->src[4], dst->src[5],
                                 dst->src[6], dst->src[7]);
@@ -3309,6 +3415,7 @@ void llama_moe_stream_wave_ids(ggml_tensor * dst, int ith, int nth, void * userd
     if (ith != 0) {
         return;
     }
+    ((llama_moe_stream_wave *) userdata)->sl->mgr->pf_borrow_active.store(false);   // a graph without whole-layer prefill: the borrowed caches are the decode's again
 
     auto * ud  = (llama_moe_stream_wave *) userdata;
     auto * sl  = ud->sl;

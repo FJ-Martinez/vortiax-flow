@@ -105,6 +105,7 @@ struct llama_moe_stream_layer {
     // full layer with expert e in slot e and every expert resident (llama_moe_stream_fix_full_layers): in decode and small
     //   batches the expert GEMMs read the router ids directly and the GPU does not wait for the host op (2026-11-12)
     bool     static_ids = false;
+    bool     pf_borrowed = false; // its decode cache memory is lent to the whole-layer prefill staging (VX_PF_FULL)
 
     std::vector<llama_moe_stream_weight> weights; // 2 (fused gate_up + down) or 3 entries
 
@@ -874,7 +875,14 @@ struct llama_moe_stream {
     int64_t pf_bytes = 0, pf_stall_us = 0, pf_reads = 0;
     std::vector<ggml_backend_buffer_t> pf_bufs;
     ggml_context_ptr pf_ctx;
+    std::atomic<bool> pf_borrow_active{false}; // the borrowed layers' caches hold staging data (from the first read of a prefill
+                                               //   to the first remap of a graph without whole-layer prefill)
+    bool    pf_borrow = false;
+    void    pf_borrow_begin();
+    int32_t pf_warm = 4;                   // VX_PF_WARM: the experts of the last N tokens of each batch go to the decode cache
+    int64_t pf_warm_copied = 0, pf_warm_us = 0;
     bool pf_full_for(const llama_moe_stream_layer & sl, int64_t n_tokens) const;
+    void pf_warm_layer(llama_moe_stream_layer & sl, const int32_t * ids, int64_t n_used, int64_t n_tok);
     void pf_alloc();                       // staging buffers and the full tensors (after alloc_bufs)
     void pf_request_locked(int32_t il);    // queue the reads of layer il into its parity buffer
     void pf_wait(int32_t il);              // until layer il is in its buffer (queues it if needed)
