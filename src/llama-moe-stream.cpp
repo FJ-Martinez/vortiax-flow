@@ -436,6 +436,17 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
 
 // stop and join the I/O workers before the cache buffers and files they use are destroyed
 llama_moe_stream::~llama_moe_stream() {
+    {
+        std::lock_guard<std::mutex> lk(pf_mtx);
+        pf_quit = true;
+    }
+    pf_cv.notify_all();
+    for (auto & t : pf_threads) { t.join(); }
+    if (pf_reads > 0) {
+        LLAMA_LOG_INFO("%s: whole-layer prefill: %lld layer reads, %.1f MiB, wait %.1f ms\n", __func__,
+                (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0);
+    }
+    for (auto * b : pf_bufs) { if (b) { ggml_backend_buffer_free(b); } }
     while (hint_inflight.load() > 0) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }   // async token hints
     if (hint_late > 0) { LLAMA_LOG_INFO("%s: token hints too late for %lld targets\n", __func__, (long long) hint_late); }
     if (pred_recall) { recall_report(); }
@@ -693,7 +704,7 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
     }
     GGML_ASSERT(sl->n_expert == n_expert);
 
-    sl->weights.push_back({ cache, file_idx, offs, nb_expert });
+    sl->weights.push_back({ cache, nullptr, file_idx, offs, nb_expert });
 
     max_nb_expert = std::max(max_nb_expert, nb_expert);
 
@@ -728,7 +739,148 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
     }
     if (!no_alloc) {
         dyn_build_tails();
+        pf_alloc();
     }
+}
+
+bool llama_moe_stream::pf_full_for(const llama_moe_stream_layer & sl, int64_t n_tokens) const {
+    if (!pf_full || n_tokens < (int64_t) pf_full_min || pf_bufs.empty()) {
+        return false;
+    }
+    for (const auto & w : sl.weights) {
+        if (w.full == nullptr) { return false; }
+    }
+    return !sl.weights.empty();
+}
+
+void llama_moe_stream::pf_alloc() {
+    const char * v = std::getenv("VX_PF_FULL");
+    if (v == nullptr || std::atoi(v) == 0 || ctxs.empty()) {
+        return;
+    }
+    if (const char * m = std::getenv("VX_PF_FULL_MIN")) { pf_full_min = (uint32_t) std::max(1, std::atoi(m)); }
+    ggml_backend_buffer_type_t buft = ctxs.front().first;
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    auto pad = [&](size_t x) { return (x + align - 1) / align * align; };
+    size_t need[2] = { 0, 0 };
+    size_t n_t = 0;
+    for (const auto & sl : layers) {
+        if (!sl) { continue; }
+        size_t b = 0;
+        for (const auto & w : sl->weights) { b += pad(w.nb_expert * sl->n_expert); n_t++; }
+        need[sl->il & 1] = std::max(need[sl->il & 1], b);
+    }
+    ggml_init_params params = { ggml_tensor_overhead() * (n_t + 1), nullptr, true };
+    pf_ctx.reset(ggml_init(params));
+    for (int p = 0; p < 2; p++) {
+        if (need[p] == 0) { pf_bufs.push_back(nullptr); continue; }
+        ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, need[p]);
+        ggml_tensor probe = {}; probe.buffer = b;
+        if (b == nullptr || !moe_cache_cpu_writable(&probe)) {
+            LLAMA_LOG_WARN("%s: whole-layer prefill off (staging buffer %s)\n", __func__, b == nullptr ? "not allocated" : "not CPU-writable");
+            if (b) { ggml_backend_buffer_free(b); }
+            for (auto * x : pf_bufs) { if (x) { ggml_backend_buffer_free(x); } }
+            pf_bufs.clear();
+            return;
+        }
+        pf_bufs.push_back(b);
+    }
+    for (auto & sl : layers) {
+        if (!sl) { continue; }
+        ggml_backend_buffer_t b = pf_bufs[sl->il & 1];
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(b);
+        size_t off = 0;
+        for (auto & w : sl->weights) {
+            ggml_tensor * t = ggml_new_tensor_3d(pf_ctx.get(), w.cache->type, w.cache->ne[0], w.cache->ne[1], sl->n_expert);
+            ggml_format_name(t, "%s.full", w.cache->name);
+            GGML_ASSERT(ggml_nbytes(t) == w.nb_expert * sl->n_expert);
+            ggml_backend_tensor_alloc(b, t, base + off);
+            w.full = t;
+            off += pad(ggml_nbytes(t));
+        }
+    }
+    pf_full = true;
+    int nt = 4;
+    if (const char * t = std::getenv("VX_PF_FULL_THREADS")) { nt = std::max(1, std::atoi(t)); }
+    for (int i = 0; i < nt; i++) { pf_threads.emplace_back([this] { pf_worker(); }); }
+    LLAMA_LOG_INFO("%s: whole-layer prefill: 2 staging buffers, %.1f + %.1f MiB, batches of %u+ tokens, %d read threads\n",
+            __func__, need[0] / 1048576.0, need[1] / 1048576.0, pf_full_min, nt);
+}
+
+void llama_moe_stream::pf_request_locked(int32_t il) {
+    const int p = il & 1;
+    if (pf_loaded[p] == il || pf_loading[p] == il) { return; }
+    GGML_ASSERT(pf_pending[p] == 0 && "whole-layer prefill: the staging buffer is still being read");
+    auto & sl = *layers[il];
+    pf_loaded[p] = -1; pf_loading[p] = il;
+    constexpr size_t k_chunk = 8u << 20;
+    for (auto & w : sl.weights) {
+        const size_t tot = w.nb_expert * sl.n_expert;
+        uint8_t * dst = (uint8_t *) w.full->data;
+        for (size_t o = 0; o < tot; o += k_chunk) {
+            pf_q.push_back({ p, files[w.file_idx].get(), dst + o, std::min(k_chunk, tot - o), w.offs + o });
+            pf_pending[p]++;
+        }
+        pf_bytes += (int64_t) tot;
+    }
+    pf_reads++;
+    pf_cv.notify_all();
+}
+
+void llama_moe_stream::pf_wait(int32_t il) {
+    std::unique_lock<std::mutex> lk(pf_mtx);
+    const int p = il & 1;
+    if (pf_loaded[p] != il && pf_loading[p] != il) {
+        pf_cv.wait(lk, [&] { return pf_pending[p] == 0; });   // a read of another layer still in flight in this buffer
+        pf_request_locked(il);
+    }
+    if (pf_loaded[p] != il) {
+        const int64_t t0 = ggml_time_us();
+        pf_cv.wait(lk, [&] { return pf_loaded[p] == il; });
+        pf_stall_us += ggml_time_us() - t0;
+    }
+}
+
+void llama_moe_stream::pf_worker() {
+    for (;;) {
+        pf_chunk c;
+        {
+            std::unique_lock<std::mutex> lk(pf_mtx);
+            pf_cv.wait(lk, [&] { return pf_quit || !pf_q.empty(); });
+            if (pf_quit) { return; }
+            c = pf_q.front(); pf_q.pop_front();
+        }
+        if (llama_moe_stream_pread(*c.file, c.dst, c.len, c.offs, false) == nullptr) {
+            GGML_ABORT("whole-layer prefill: read failed");
+        }
+        std::lock_guard<std::mutex> lk(pf_mtx);
+        if (--pf_pending[c.parity] == 0) {
+            pf_loaded[c.parity] = pf_loading[c.parity]; pf_loading[c.parity] = -1;
+            pf_cv.notify_all();
+        }
+    }
+}
+
+void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * sl  = (llama_moe_stream_layer *) userdata;
+    auto * mgr = sl->mgr;
+    mgr->pf_wait(sl->il);
+    // the next streamed layer goes into the other buffer, last used by layer il-1 (done: this host op runs after it)
+    for (int32_t j = sl->il + 1; j < (int32_t) mgr->layers.size(); j++) {
+        if (!mgr->layers[j]) { continue; }
+        if ((j & 1) != (sl->il & 1)) {
+            std::lock_guard<std::mutex> lk(mgr->pf_mtx);
+            if (mgr->pf_pending[j & 1] == 0) { mgr->pf_request_locked(j); }
+        }
+        break;
+    }
+    const ggml_tensor * a = dst->src[0];
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_nbytes(a) == ggml_nbytes(dst));
+    memcpy(dst->data, a->data, ggml_nbytes(dst));
 }
 
 void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
@@ -2061,6 +2213,10 @@ void llama_moe_stream::print_stats() const {
         int64_t np = 0;
         for (const auto & l : layers) { if (l) { np += l->lst.purged; } }
         LLAMA_LOG_INFO("%s: moe stream: purged = %" PRId64 " queued prefetches dropped by a nearer pass (P < %.3f)\n", __func__, np, purge_p);
+    }
+    if (pf_reads > 0) {
+        LLAMA_LOG_INFO("%s: moe stream: whole-layer prefill: %lld layer reads, %.1f MiB, wait %.1f ms\n", __func__,
+                (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0);
     }
     if (stats.n_wave_calls > 0) {
         LLAMA_LOG_INFO("%s: moe stream: waves = %" PRId64 " (%" PRId64 " non-empty), preloads issued = %" PRId64 " (ready on arrival = %" PRId64 "), wave stall = %.2f ms\n",

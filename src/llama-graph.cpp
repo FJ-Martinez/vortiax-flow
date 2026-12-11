@@ -2666,6 +2666,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         msl = nullptr; // a different expert group of the same layer (e.g. grovemoe chexps), not streamed
     }
 
+    // whole-layer prefill (VX_PF_FULL, see llama_moe_stream::pf_full): the expert GEMMs read every expert of the layer from
+    //   the staging buffer at the router ids, behind one host op that waits for the layer's read; the layer is then not
+    //   streamed for this graph (no waves, no remap)
+    ggml_tensor * pf_full_ids = nullptr;
+    if (msl && msl->mgr->pf_full_for(*msl, n_tokens)) {
+        auto full_of = [&](ggml_tensor * t) -> ggml_tensor * {
+            if (t == nullptr) { return nullptr; }
+            for (const auto & w : msl->weights) { if (w.cache == t) { return w.full; } }
+            GGML_ABORT("whole-layer prefill: expert tensor without a staging copy");
+        };
+        gate_exps = full_of(gate_exps); up_exps = full_of(up_exps); down_exps = full_of(down_exps); gate_up_exps = full_of(gate_up_exps);
+        ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts);
+        ggml_tensor * args[1] = { ids_cont };
+        pf_full_ids = ggml_custom_4d(ctx0, GGML_TYPE_I32, ids_cont->ne[0], ids_cont->ne[1], 1, 1, args, 1, llama_moe_stream_pf_full, 1, msl);
+        cb(pf_full_ids, "ffn_moe_pf_full_ids", il);
+        msl = nullptr;
+    }
+
     // a ubatch can touch more distinct experts than the cache holds; the expert GEMMs then run in
     //   waves of at most stream_wave_cap experts, the pairs of the other waves masked to zero and the
     //   wave outputs summed. n_touch_max caps at n_expert, so each expert is loaded at most once per
@@ -3013,7 +3031,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //   scales are always indexed by the original selected_experts
     ggml_tensor * experts = nullptr;
 
-    if (msl && n_stream_waves > 1) {
+    if (pf_full_ids != nullptr) {
+        mm_id_no_neg = true;   // router ids, never -1
+        experts = build_experts(cur, selected_experts, pf_full_ids, false);
+        mm_id_no_neg = false;
+    } else if (msl && n_stream_waves > 1) {
         ggml_tensor * ids_cont = ggml_cont(ctx0, selected_experts);
 
         // prefill prediction (2026-11-26): the first wave also gets the next layer's per-token top-k (mstream_pred, I32

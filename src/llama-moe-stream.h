@@ -51,6 +51,7 @@ enum llama_moe_stream_slot_state : uint8_t {
 // one streamed weight tensor (gate/up/down or fused gate_up) of one layer
 struct llama_moe_stream_weight {
     ggml_tensor * cache = nullptr; // cache tensor {ne0, ne1, n_slots}
+    ggml_tensor * full  = nullptr; // whole-layer prefill (VX_PF_FULL): {ne0, ne1, n_expert} in the staging buffer of the layer's parity
 
     uint16_t file_idx  = 0; // GGUF split file index
     size_t   offs      = 0; // file offset of the full exps tensor data
@@ -852,6 +853,30 @@ struct llama_moe_stream {
     void plan_waves_locked(llama_moe_stream_layer & sl, const int32_t * ids, int64_t n); // wave 0: build the plan
     void stage_wave_locked(std::unique_lock<std::mutex> & lk, llama_moe_stream_layer & sl, int32_t w, uint32_t n_ids); // make wave w resident + preload next
     void emit_wave_slots(llama_moe_stream_layer & sl, const int32_t * ids, int32_t * out, int32_t w, uint32_t n_ids, int64_t n_tok); // write the slot ids
+
+    // whole-layer prefill (VX_PF_FULL=1, 2026-12-11): for batches of at least pf_full_min tokens every expert of the layer
+    //   is read once into one of two staging buffers (by layer parity) with large sequential reads, and the expert GEMMs
+    //   read the router ids straight from it: one pass per layer, no waves, no remap. While layer l computes, layer l+1 is
+    //   read into the other buffer (the host op of layer l starts it: layer l-1, the last user of that buffer, is done)
+    bool     pf_full     = false;
+    uint32_t pf_full_min = 1024;
+    struct pf_chunk { int parity; llama_file * file; uint8_t * dst; size_t len; size_t offs; };
+    std::mutex              pf_mtx;
+    std::condition_variable pf_cv;
+    std::deque<pf_chunk>    pf_q;
+    std::vector<std::thread> pf_threads;
+    bool    pf_quit       = false;
+    int32_t pf_loaded[2]  = { -1, -1 };
+    int32_t pf_loading[2] = { -1, -1 };
+    int32_t pf_pending[2] = { 0, 0 };
+    int64_t pf_bytes = 0, pf_stall_us = 0, pf_reads = 0;
+    std::vector<ggml_backend_buffer_t> pf_bufs;
+    ggml_context_ptr pf_ctx;
+    bool pf_full_for(const llama_moe_stream_layer & sl, int64_t n_tokens) const;
+    void pf_alloc();                       // staging buffers and the full tensors (after alloc_bufs)
+    void pf_request_locked(int32_t il);    // queue the reads of layer il into its parity buffer
+    void pf_wait(int32_t il);              // until layer il is in its buffer (queues it if needed)
+    void pf_worker();
 };
 
 // callback of the id-remapping custom op inserted by build_moe_ffn
@@ -874,3 +899,6 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
 void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_moe_stream_wave_ids (ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_moe_stream_wave_mask(ggml_tensor * dst, int ith, int nth, void * userdata);
+// host op of a whole-layer prefill (VX_PF_FULL): src[0] = contiguous selected ids, userdata = the layer; waits for the layer's
+//   experts in the staging buffer, starts reading the next streamed layer and copies the ids
+void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userdata);
