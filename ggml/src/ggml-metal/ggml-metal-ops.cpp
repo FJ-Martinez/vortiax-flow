@@ -3982,6 +3982,18 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         return 0;
     }
 
+    // Vortiax (2026-12-11): the sparse path runs the vec kernels, written for a few queries. A prefill batch (Qwen4 QSA:
+    //   512 queries) is much faster on the dense kernels (the tensor API on Metal 4) with the same mask: the cells the
+    //   selection drops are -inf there too. GGML_METAL_FA_SPARSE_MAX_BATCH sets the largest batch that stays sparse
+    //   (31 by default; a large value keeps the sparse path for every batch, as upstream)
+    static const int64_t sparse_max_batch = [] {
+        const char * v = getenv("GGML_METAL_FA_SPARSE_MAX_BATCH");
+        return v ? (int64_t) atoll(v) : (int64_t) 31;
+    }();
+    if (op->src[0]->ne[1] > sparse_max_batch) {
+        return 0;
+    }
+
     int32_t n_kv_max = 0;
     memcpy(&n_kv_max, ((const int32_t *) op->op_params) + 4, sizeof(n_kv_max));
 
