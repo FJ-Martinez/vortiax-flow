@@ -1738,6 +1738,23 @@ void common_moe_stream_defaults(const std::string & model_path) {
         set_default("LLAMA_MOE_PRED_REUSE_FILE", stem + ".reuse.vpr");
         set_default("LLAMA_MOE_STREAM_EVICT_W", "0.803,0.350,0.871,1.0,2.0");
     }
+    // predictors inside the GGUF (vx.pred.<kind>, as in the published Vortiax Flow models): the n-1 and the reuse predictor
+    //   are used from the model file ("model") unless their variable is already set or a file next to the model was picked
+    //   above. Only the first split holds them. The staircase ones (n2, n3, l0, token) also need the layer settings of each
+    //   model (LLAMA_MOE_STREAM_AHEAD2_LAYERS, …): see docs/vortiax-flow.md
+    if (!model_path.empty()) {
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        if (gguf_context * g = gguf_init_from_file(model_path.c_str(), gp)) {
+            if (gguf_find_tensor(g, "vx.pred.n1") >= 0) {
+                set_default("LLAMA_MOE_PRED_ROUTER_FILE", "model");
+            }
+            if (gguf_find_tensor(g, "vx.pred.reuse") >= 0) {
+                set_default("LLAMA_MOE_PRED_REUSE_FILE", "model");
+                set_default("LLAMA_MOE_STREAM_EVICT_W", "0.803,0.350,0.871,1.0,2.0");
+            }
+            gguf_free(g);
+        }
+    }
     if (!applied.empty()) {
         COM_INF("%s: MoE expert streaming defaults (LLAMA_MOE_STREAM_DEFAULTS=0 to skip):%s\n", __func__, applied.c_str());
     }

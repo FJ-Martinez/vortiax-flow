@@ -1,103 +1,106 @@
-# llama.cpp
+# Vortiax Flow
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+**A llama.cpp fork that runs Mixture-of-Experts models larger than the memory of the device, by streaming the experts from
+the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and it also works on the Mac with the usual llama.cpp
+tools (`llama-cli`, `llama-server`, `llama-bench`).
 
-<div align="center">
+Qwen4 35B-A3B (23.4 GB of files) generates **~31 tokens per second on an iPhone 18 Pro Max without speculative decoding, and
+43–49 with the model's own multi-token prediction layer (MTP)**, fully offline.
 
-<b>LLM inference in C/C++</b>
+## Speed on the iPhone 18 Pro Max
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+iPhone 18 Pro Max (A20 Pro, 12 GB of RAM, 6.1 GB per app with the increased memory limit entitlement). Greedy decoding with
+the engine's default settings for each model, measured over tokens 10-149 of the answer with the phone cold. Every file is
+larger than what iOS lets the app keep in memory.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+| Model | Files | Generation | Prefill (~2,000-2,400 tokens) |
+|---|---|---|---|
+| LFM2.5 24B-A2B | 7.5 GB | 58 tok/s | 623 tok/s |
+| Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | 340 tok/s |
+| Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | 303 tok/s |
+| Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | 251 tok/s |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 11.9 + 11.5 GB | 31 tok/s | 345 tok/s |
+| Flint 40B-A2.5B | 11.9 GB | 31 tok/s | 292 tok/s |
+| Inkling 2 Mini | 9.1 GB | 19 tok/s | 124 tok/s |
+| Qwen3.8 Flash Next (~125B) | 66 GB | 14 tok/s | 64 tok/s |
 
-</div>
+With MTP (Qwen4 and Qwen3.6, which ship an MTP layer): Qwen4 43–45 tok/s with a 2-token draft and up to ~49 tok/s with a
+3-token draft on code (greedy); 35–40 tok/s in a real chat (sampling at temperature 0.7). Qwen3.6 ~44 tok/s in chat.
 
-## Description
+## How it works
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+A MoE layer has many experts (256 in Qwen4) but each token uses a few of them (8 plus a shared one). Vortiax Flow keeps
+everything that every token needs in memory and reads the routed experts from the SSD just before they are used:
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+1. **Reordered GGUF.** Same bytes, another order: the resident tensors (attention, shared experts, router, embeddings,
+   output head) come first and are memory-mapped; the routed experts (`*_exps`) go at the end and are never mapped.
+2. **Expert cache per layer.** Experts are read with `pread` into a cache that lives in a shared Metal buffer. Its size is
+   set from the memory left (on iOS, the jetsam limit, the GPU working set and the physical RAM) and split among the layers.
+3. **Learned prefetch.** Small trained predictors guess which experts the next layers (and the first layers of the next token)
+   will use, so the reads start while the GPU is still computing. The eviction uses the predicted future use of each expert.
+4. **The GPU does not wait.** While the experts of a layer arrive, the GPU computes the shared expert; the stop for missing
+   experts is a host op inside the graph, waited by polling. Metal kernels tuned for the A20 (IQ2 tables in constant memory,
+   fused MoE routing) and the Metal 4 tensor API for the prefill.
+5. **MTP.** For models with a multi-token prediction layer, the draft is verified in one batch; the expert reads of the
+   verification are merged.
 
-## Quick start
+**Exactness.** Streaming, caching and prefetching never change the output: the engine gives the same tokens as with the whole
+model in memory, checked with a fingerprint of the greedy text on every change. Two things do change some tokens and are opt-in
+per device: the Metal 4 tensor API (faster prefill on the A20) and batched MTP verification.
 
-A few options to get `llama.cpp` installed on your machine:
+## Models
+
+Prepared GGUF files (reordered, with the predictors inside as `vx.pred.*` tensors) are on Hugging Face:
+[huggingface.co/FJ-Martinez](https://huggingface.co/FJ-Martinez). Each model card gives its sizes, quality (KLD against the
+reference), speeds and license. The weights belong to their authors and keep their licenses.
+
+A GGUF that is not reordered still loads, but `--moe-stream` needs the reordered layout.
+
+## Use on the Mac
+
+Build as llama.cpp (see [docs/build.md](docs/build.md)). `llama-server` downloads its web UI by version number; use the
+llama.cpp version this fork is based on:
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+HF_UI_VERSION=b12361 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=ON -DLLAMA_BUILD_UI=OFF
+cmake --build build -j --target llama-cli llama-server llama-bench
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+Then add `--moe-stream` (or `--moe-stream-cache`) to any llama.cpp tool:
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf --moe-stream-cache 4
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+| Option | |
+|---|---|
+| `--moe-stream` | read the routed experts from disk on demand (reordered GGUF) |
+| `--moe-stream-cache <NG\|Ns>` | expert cache: GiB (`4`) or slots per layer (`64s`); implies `--moe-stream` |
+| `--moe-stream-io-threads <n>` | read threads |
+| `--moe-stream-direct` | `O_DIRECT` reads (bypass the page cache) |
 
-## Documentation
+With `--moe-stream` the tools apply the recommended settings that keep the output exact (polling for the stops, the n-1
+predictor and the reuse predictor from the GGUF or from files next to it, the standard per-layer cache split, and a prefetch
+threshold that follows the disk). `LLAMA_MOE_STREAM_DEFAULTS=0` turns them off. More in
+[docs/vortiax-flow.md](docs/vortiax-flow.md).
 
-#### Tools
+`llama-bench` with random tokens (`tg128`) understates streaming, because random tokens do not reuse experts; use
+`--real <file>` to take the prompt and the generation from a real text.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+## Use on iOS
 
-#### Development
+`build-xcframework.sh` builds `llama.xcframework` as in llama.cpp. On iOS the app sets the streaming options before loading the
+model (the same `LLAMA_MOE_*` variables) and needs the `com.apple.developer.kernel.increased-memory-limit` entitlement. The
+engine was developed and measured on the iPhone 18 Pro Max (12 GB); models above ~10 GB need a 12 GB iPhone.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+## Status
 
-## Contributing
+Research code. Tested on the iPhone 18 Pro Max (A20 Pro) and on a MacBook Pro M1 Pro. The MoE streaming is Metal-only.
+Architectures with expert streaming: qwen35moe (Qwen3.6, Qwen3.8), qwen4exp, gemma4, lfm2 (MoE), flint, kolibri1, inkling2 and
+nemotron-h. Other MoE architectures load as in llama.cpp, without streaming.
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+## Credits and license
 
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Vortiax Flow is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and the ggml authors, and keeps
+its MIT license ([LICENSE](LICENSE)). The original README is in [docs/README-llama.cpp.md](docs/README-llama.cpp.md).
+Vortiax Flow changes: FJ Martínez ([@vortiax](https://x.com/vortiax)).
