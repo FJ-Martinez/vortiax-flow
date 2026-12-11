@@ -10,6 +10,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant short   FC_mul_mm_id_ntile     [[function_constant(FC_MUL_MM + 8)]]; // tokens per tile of kernel_mul_mm_id_tensor: 32 or 64
 
 // each block_q contains 16*nl weights
 template<
@@ -265,7 +266,9 @@ kernel void kernel_mul_mm_id_tensor(
     using T1_2x4 = typename value_type_2x4<T1>::type;
 
     constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
+    // 64 tokens per tile (FC_mul_mm_id_ntile, 2026-12-12) halves the dequantization of the weights for experts with many
+    //   tokens (long prefill batches); 32 otherwise. The matmul runs on quarters of 16 tokens, skipped when empty
+    const int NR1 = FC_mul_mm_id_ntile;
 
     constexpr int NK  = 32;
     constexpr int NL0 = NK/16;
@@ -331,13 +334,16 @@ kernel void kernel_mul_mm_id_tensor(
     // sb is [NR1][NK] row-major
     auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,             dextents<int32_t, 2>(NK, NR1H));
     auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+    auto tB2 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + 2*NR1H*NK, dextents<int32_t, 2>(NK, NR1H));
+    auto tB3 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + 3*NR1H*NK, dextents<int32_t, 2>(NK, NR1H));
 
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
 
 
-    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
+    const short lr1  = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
+    const short lr1b = ((short)tiitg/NL1 + 32) < nr1 ? ((short)tiitg/NL1 + 32) : nr1 - 1; // 32 .. 63 (NR1 = 64)
 
     short il = il0;
 
@@ -354,10 +360,22 @@ kernel void kernel_mul_mm_id_tensor(
         + args.nb11*i11
         + args.nb10*iy);
 
+    // second row of tokens (NR1 = 64)
+    const int id_b = ids_i32[idb + lr1b];
+    device const T1 * y_b = (device const T1 *)(src1
+        + args.nb13*i13
+        + args.nb12*(id_b / args.ne20)
+        + args.nb11*((id_b % args.ne20) % args.ne11)
+        + args.nb10*iy);
+
     const bool has_hi = nr1 > NR1H;
+    const bool has_q2 = NR1 > 32 && nr1 > 2*NR1H;
+    const bool has_q3 = NR1 > 32 && nr1 > 3*NR1H;
 
     auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
     auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+    auto cT2 = mm.get_destination_cooperative_tensor<decltype(tB2), decltype(tA), float>();
+    auto cT3 = mm.get_destination_cooperative_tensor<decltype(tB3), decltype(tA), float>();
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
@@ -406,6 +424,9 @@ kernel void kernel_mul_mm_id_tensor(
                 //const short ly = i;
 
                 *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+                if (NR1 > 32) {
+                    *(sb + NK*(32 + 8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y_b + i) : 0;
+                }
             }
         } else {
             const short sx = (tiitg%NL1);
@@ -417,12 +438,16 @@ kernel void kernel_mul_mm_id_tensor(
             //const short ly = i;
 
             *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y));
+            if (NR1 > 32) {
+                *(threadgroup S1_2x4 *)(sb + NK*(32 + 8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y_b));
+            }
         }
 
         il = (il + 2 < nl) ? il + 2 : il % 2;
         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
 
-        y += NK;
+        y   += NK;
+        y_b += NK;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -436,6 +461,18 @@ kernel void kernel_mul_mm_id_tensor(
 
             mm.run(sB1, sA, cT1);
         }
+
+        if (has_q2) {
+            auto sB2 = tB2.slice(0, 0);
+
+            mm.run(sB2, sA, cT2);
+        }
+
+        if (has_q3) {
+            auto sB3 = tB3.slice(0, 0);
+
+            mm.run(sB3, sA, cT3);
+        }
     }
 
     // block is smaller than 64x32, we should avoid writing data outside of the matrix
@@ -447,6 +484,16 @@ kernel void kernel_mul_mm_id_tensor(
     if (has_hi) {
         auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
         cT1.store(tC1);
+    }
+
+    if (has_q2) {
+        auto tC2 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 2*NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
+        cT2.store(tC2);
+    }
+
+    if (has_q3) {
+        auto tC3 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 3*NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
+        cT3.store(tC3);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
