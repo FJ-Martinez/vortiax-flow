@@ -447,6 +447,7 @@ llama_moe_stream::~llama_moe_stream() {
                 (long long) pf_reads, pf_bytes / 1048576.0, pf_stall_us / 1000.0);
     }
     for (auto * b : pf_bufs) { if (b) { ggml_backend_buffer_free(b); } }
+    for (int fd : pf_fds) { ::close(fd); }
     while (hint_inflight.load() > 0) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }   // async token hints
     if (hint_late > 0) { LLAMA_LOG_INFO("%s: token hints too late for %lld targets\n", __func__, (long long) hint_late); }
     if (pred_recall) { recall_report(); }
@@ -799,8 +800,10 @@ void llama_moe_stream::pf_alloc() {
             off += pad(ggml_nbytes(t));
         }
     }
+    // own descriptors without the page cache (F_NOCACHE, no read-ahead): 9 GB per prompt through the page cache pushed the
+    //   iPhone into memory warnings and halved the read speed (Anemll Forge does the same: 8 threads, F_NOCACHE)
     pf_full = true;
-    int nt = 4;
+    int nt = 8;
     if (const char * t = std::getenv("VX_PF_FULL_THREADS")) { nt = std::max(1, std::atoi(t)); }
     for (int i = 0; i < nt; i++) { pf_threads.emplace_back([this] { pf_worker(); }); }
     LLAMA_LOG_INFO("%s: whole-layer prefill: 2 staging buffers, %.1f + %.1f MiB, batches of %u+ tokens, %d read threads\n",
@@ -813,12 +816,12 @@ void llama_moe_stream::pf_request_locked(int32_t il) {
     GGML_ASSERT(pf_pending[p] == 0 && "whole-layer prefill: the staging buffer is still being read");
     auto & sl = *layers[il];
     pf_loaded[p] = -1; pf_loading[p] = il;
-    constexpr size_t k_chunk = 8u << 20;
+    static const size_t k_chunk = [] { const char * v = std::getenv("VX_PF_FULL_CHUNK_MB"); return (size_t) (v ? std::max(1, std::atoi(v)) : 16) << 20; }();
     for (auto & w : sl.weights) {
         const size_t tot = w.nb_expert * sl.n_expert;
         uint8_t * dst = (uint8_t *) w.full->data;
         for (size_t o = 0; o < tot; o += k_chunk) {
-            pf_q.push_back({ p, files[w.file_idx].get(), dst + o, std::min(k_chunk, tot - o), w.offs + o });
+            pf_q.push_back({ p, pf_fds[w.file_idx], dst + o, std::min(k_chunk, tot - o), w.offs + o });
             pf_pending[p]++;
         }
         pf_bytes += (int64_t) tot;
@@ -850,8 +853,11 @@ void llama_moe_stream::pf_worker() {
             if (pf_quit) { return; }
             c = pf_q.front(); pf_q.pop_front();
         }
-        if (llama_moe_stream_pread(*c.file, c.dst, c.len, c.offs, false) == nullptr) {
-            GGML_ABORT("whole-layer prefill: read failed");
+        for (size_t done = 0; done < c.len; ) {
+            const ssize_t r = ::pread(c.fd, c.dst + done, c.len - done, (off_t) (c.offs + done));
+            if (r < 0 && errno == EINTR) { continue; }
+            if (r <= 0) { GGML_ABORT("whole-layer prefill: read failed (%s)", r < 0 ? strerror(errno) : "end of file"); }
+            done += (size_t) r;
         }
         std::lock_guard<std::mutex> lk(pf_mtx);
         if (--pf_pending[c.parity] == 0) {
@@ -884,6 +890,20 @@ void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userda
 }
 
 void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
+    pf_paths = paths;
+    if (pf_full) {
+        // own descriptors without the page cache (F_NOCACHE, no read-ahead): 9 GB per prompt through the page cache pushed the
+        //   iPhone into memory warnings and halved the read speed (Anemll Forge does the same: 8 threads, F_NOCACHE)
+        for (const auto & path : paths) {
+            const int fd = ::open(path.c_str(), O_RDONLY);
+            if (fd < 0) { throw std::runtime_error("whole-layer prefill: cannot open " + path); }
+#if defined(__APPLE__)
+            fcntl(fd, F_NOCACHE, 1);
+            fcntl(fd, F_RDAHEAD, 0);
+#endif
+            pf_fds.push_back(fd);
+        }
+    }
     for (const auto & path : paths) {
         if (path.empty()) {
             throw std::runtime_error("MoE expert streaming requires a file-based model (not a stream/file descriptor)");

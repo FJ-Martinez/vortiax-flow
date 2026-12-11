@@ -860,7 +860,9 @@ struct llama_moe_stream {
     //   read into the other buffer (the host op of layer l starts it: layer l-1, the last user of that buffer, is done)
     bool     pf_full     = false;
     uint32_t pf_full_min = 1024;
-    struct pf_chunk { int parity; llama_file * file; uint8_t * dst; size_t len; size_t offs; };
+    struct pf_chunk { int parity; int fd; uint8_t * dst; size_t len; size_t offs; };
+    std::vector<std::string> pf_paths;     // the GGUF files, reopened with F_NOCACHE for the whole-layer reads
+    std::vector<int>         pf_fds;
     std::mutex              pf_mtx;
     std::condition_variable pf_cv;
     std::deque<pf_chunk>    pf_q;
