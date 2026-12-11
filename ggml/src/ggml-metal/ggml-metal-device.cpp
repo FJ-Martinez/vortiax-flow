@@ -836,8 +836,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
                          op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0 &&
                          op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 && op->src[1]->nb[3] % 16 == 0;
 
+    // GGML_METAL_GDN_CHUNK_C: tokens per step of the chunked kernel, 16 (default) or 32
+    static const int chunk_c = [] { const char * e = getenv("GGML_METAL_GDN_CHUNK_C"); return e && atoi(e) == 32 ? 32 : 16; }();
     if (chunked) {
-        snprintf(base, 256, "kernel_gated_delta_net_chunk16_f32");
+        snprintf(base, 256, "kernel_gated_delta_net_chunk%d_f32", chunk_c);
     } else {
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
     }
@@ -858,7 +860,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     }
 
     res.nsg  = chunked ? 0 : nsg;   // 0: chunked kernel, grid (H_v, 4, n_seqs) x (32, 4)
-    res.smem = chunked ? 2016*sizeof(float) : 0;
+    // [C][32] + 2 [C][C] + (C/8 + 1) 8x8 diagonals + 2 [C]
+    res.smem = chunked ? (size_t) (chunk_c*32 + 2*chunk_c*chunk_c + (chunk_c/8 + 1)*64 + 2*chunk_c)*sizeof(float) : 0;
 
     return res;
 }
