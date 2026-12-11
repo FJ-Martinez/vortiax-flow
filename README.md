@@ -5,7 +5,7 @@ the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and i
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
 Qwen4 35B-A3B (23.4 GB of files) generates **~31 tokens per second on an iPhone 18 Pro Max without speculative decoding, and
-43–49 with the model's own multi-token prediction layer (MTP)**, fully offline.
+up to 52 with the model's own multi-token prediction layer (MTP)**, fully offline.
 
 ## Speed on the iPhone 18 Pro Max
 
@@ -24,8 +24,13 @@ larger than what iOS lets the app keep in memory.
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | 124 tok/s |
 | Qwen3.8 Flash Next (~125B) | 66 GB | 14 tok/s | 64 tok/s |
 
-With MTP (Qwen4 and Qwen3.6, which ship an MTP layer): Qwen4 43–45 tok/s with a 2-token draft and up to ~49 tok/s with a
-3-token draft on code (greedy); 35–40 tok/s in a real chat (sampling at temperature 0.7). Qwen3.6 ~44 tok/s in chat.
+With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), Qwen4 with a 3-token draft (greedy, 300 tokens, cold): 49–52 tok/s on
+C code, 45–48 on an HTML Tetris game, 42 on technical prose. In a real chat (sampling at temperature 0.7) a 2-token draft is
+better outside code: 40–45 tok/s. Qwen3.6 ~44 tok/s in chat. The draft length is `--spec-draft-n-max` (3 by default):
+
+```bash
+build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf --moe-stream-cache 4 --spec-type draft-mtp --spec-draft-n-max 3
+```
 
 ## How it works
 
