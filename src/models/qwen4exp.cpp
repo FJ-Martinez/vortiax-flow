@@ -1156,11 +1156,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
+    // VX_QSA_NO_CONT (default 1): keep the 3D strided view of Qcur_full for the output gate and reshape cur to 3D,
+    // eliminating the 10x CONT(gate_reshaped) copy; UNARY_MUL reads contiguous rows directly (bit-exact).
+    static const bool qsa_no_cont = [] { const char * v = getenv("VX_QSA_NO_CONT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    if (!qsa_no_cont) {
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    }
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1184,10 +1189,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
+    if (qsa_no_cont) {
+        cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+    }
+
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    if (qsa_no_cont) {
+        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+    }
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur);
@@ -1271,8 +1283,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
+    // VX_CONV_DIRECT (default 1): store the recurrent conv state from the tiny tail of qkv_mixed so the full
+    // CONCAT has a single consumer (SSM_CONV+SILU) and can be fused into a direct coalesced kernel on Metal.
+    static const bool conv_direct = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, llm_conv_view());
+            conv_kernel_size - 1, conv_channels, il, llm_conv_view(), conv_direct);
 
     // single-token decode with the sequence state already in its own cell: hand the gated delta net op a view of the
     //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
@@ -1675,7 +1690,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              state_cols,
         int64_t              channels,
         int                  il,
-        bool                 conv_view) {
+        bool                 conv_view,
+        bool                 direct_tail) {
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, conv_view);
     }
@@ -1694,6 +1710,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
+
+    const int64_t n_seq_tokens = x->ne[1];
+    const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t tail_len = state_cols + K;
+    if (direct_tail && n_seq_tokens >= tail_len) {
+        ggml_tensor * x_tail = ggml_view_3d(ctx0, x, channels, tail_len, n_seqs,
+                x->nb[1], x->nb[2], (size_t) (n_seq_tokens - tail_len) * x->nb[1]);
+        ggml_tensor * tail_t = ggml_cont(ctx0, ggml_transpose(ctx0, x_tail));
+        build_conv_state_store(inp, conv_states_all, tail_t, state_cols, 0);
+        return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
+    }
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 

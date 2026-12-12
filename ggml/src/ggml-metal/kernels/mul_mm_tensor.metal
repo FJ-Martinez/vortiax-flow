@@ -305,6 +305,103 @@ kernel void kernel_mul_mm_tensor_hc260_q8_0_f32(
     cT_inj .store(tD_inj);
 }
 
+// Fused hc_*_up (q4_K MUL_MAT [K->hc*n_embd]) + DSV4_HC_PRE (sigmoid gate & stream mean):
+//   Computes W_up[h] @ lo one stream h at a time in 64x64 tiles (16 KB shmem), applies sigmoid(gate) * xn[h]
+//   directly in registers, and writes mixed [n_embd, N]. Eliminates the entire 92 MB gate DRAM round-trip.
+kernel void kernel_mul_mm_tensor_hc_up_pre_q4_K_f32(
+        constant ggml_metal_kargs_mul_mm_hc_up_pre & args,
+        device const char * srcA,
+        device const char * srcB,
+        device const char * srcX,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int K = args.ne00;
+    const int N = args.ne1;
+
+    constexpr int NRA = 64;
+    constexpr int NRB = 64;
+    constexpr int NK  = 32;
+
+    const int ra = tgpig.y * NRA;
+    const int rb = tgpig.x * NRB;
+    const int tileN = min(NRB, N - rb);
+
+    threadgroup half  * sa = (threadgroup half  *) shmem; // 64*32*2 = 4 KB
+    threadgroup float * sc = (threadgroup float *) shmem; // 64*64*4 = 16 KB
+
+    device float * ptrB = (device float *) srcB;
+    const int strideB = args.nb11 / sizeof(float);
+
+    auto tA_decl = tensor(sa,   dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK}));
+    auto tB_decl = tensor(ptrB, dextents<int32_t, 2>(K,  N),   array<int, 2>({1, strideB}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, NK, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    float4 acc[8];
+    FOR_UNROLL (int r = 0; r < 8; ++r) {
+        acc[r] = float4(0.0f);
+    }
+
+    // 128 threads = 8 rows x 16 float4s (64 floats = NRA)
+    const int col4 = tiitg & 15;
+    const int row0 = tiitg >> 4;
+    const int a_row   = tiitg >> 1; // 0..63
+    const int k_chunk = tiitg & 1;  // 0..1
+
+    for (int h = 0; h < args.n_hc; ++h) {
+        auto cT = mm.get_destination_cooperative_tensor<decltype(tB_decl), decltype(tA_decl), float>();
+        device const block_q4_K * row_ptr = (device const block_q4_K *) (srcA + (uint64_t)(h * args.n_embd + ra + a_row) * args.nb01);
+
+        for (int loop_k = 0; loop_k < K; loop_k += NK) {
+            const int k_pos     = loop_k + k_chunk * 16;
+            const int block_idx = k_pos / (16 * QK_NL);
+            const short il      = (k_pos / 16) % QK_NL;
+
+            half4x4 temp_a;
+            dequantize_q4_K(row_ptr + block_idx, il, temp_a);
+
+            threadgroup half4 * sa4 = (threadgroup half4 *) (sa + a_row * NK + k_chunk * 16);
+            sa4[0] = temp_a[0]; sa4[1] = temp_a[1]; sa4[2] = temp_a[2]; sa4[3] = temp_a[3];
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto tBv = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, strideB}));
+            mm.run(tBv, tA_decl, cT);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        auto tC = tensor(sc, dextents<int32_t, 2>(NRA, tileN), array<int, 2>({1, NRA}));
+        cT.store(tC);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (int r = 0; r < 8; ++r) {
+            const int jj = row0 + 8 * r;
+            if (jj < tileN) {
+                const float4 g  = ((threadgroup float4 *) (sc + jj * NRA))[col4];
+                const float4 sg = 1.0f / (1.0f + exp(-g));
+                const float4 xv = ((device const float4 *) (srcX + (uint64_t)(rb + jj) * args.nb_x2 + (uint64_t) h * args.nb_x1 + (uint64_t) ra * sizeof(float)))[col4];
+                acc[r] = fma(xv, sg, acc[r]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    FOR_UNROLL (int r = 0; r < 8; ++r) {
+        const int jj = row0 + 8 * r;
+        if (jj < tileN) {
+            ((device float4 *) (dst + (uint64_t)(rb + jj) * args.nb_d1 + (uint64_t) ra * sizeof(float)))[col4] = args.scale * acc[r];
+        }
+    }
+}
+
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>
 kernel void kernel_mul_mm_tensor_direct(

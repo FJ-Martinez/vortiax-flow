@@ -233,6 +233,73 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// Fused CONCAT(state, transpose(x)) + SSM_CONV(nc=4) + SILU (GGML_METAL_FUSION_CONCAT_SSM_CONV_SILU):
+//   Reads un-transposed x [C, T, S] with coalesced 128-bit float4 loads along C, keeping a 3-token sliding
+//   window in registers over 16 tokens per thread. Eliminates the full-prompt CONCAT+transpose DRAM copy.
+kernel void kernel_ssm_conv_direct_silu_f32_4(
+        constant ggml_metal_kargs_ssm_conv_direct & args,
+        device const char * src_state,
+        device const char * src_x,
+        device const char * src_w,
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int c4 = (int) tgpig.x * ntg.x + tpitg.x;
+    if (c4 >= args.channels_4) {
+        return;
+    }
+
+    const int t0 = (int) tgpig.y * 16;
+    const int s  = (int) tgpig.z;
+    const int t1 = min(t0 + 16, args.n_tokens);
+    if (t0 >= args.n_tokens) {
+        return;
+    }
+
+    // Load 4-tap conv weights for channels [4*c4 .. 4*c4+3] and transpose 4x4 in registers
+    const int c0 = c4 * 4;
+    const float4 r0 = *(device const float4 *) (src_w + (uint64_t)(c0 + 0) * args.nb_w1);
+    const float4 r1 = *(device const float4 *) (src_w + (uint64_t)(c0 + 1) * args.nb_w1);
+    const float4 r2 = *(device const float4 *) (src_w + (uint64_t)(c0 + 2) * args.nb_w1);
+    const float4 r3 = *(device const float4 *) (src_w + (uint64_t)(c0 + 3) * args.nb_w1);
+
+    const float4 w0 = float4(r0.x, r1.x, r2.x, r3.x);
+    const float4 w1 = float4(r0.y, r1.y, r2.y, r3.y);
+    const float4 w2 = float4(r0.z, r1.z, r2.z, r3.z);
+    const float4 w3 = float4(r0.w, r1.w, r2.w, r3.w);
+
+    device const char * x_seq = src_x + (uint64_t) s * args.nb_x2;
+    device const char * s_seq = src_state + (uint64_t) s * args.nb_s2;
+    device       char * d_seq = dst + (uint64_t) s * args.nb_d2;
+
+    auto load_tok = [&](int t) -> float4 {
+        if (t >= 0) {
+            return ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
+        }
+        const int col = t + 3; // 0, 1, 2
+        const float v0 = ((device const float *) (s_seq + (uint64_t)(c0 + 0) * args.nb_s1))[col];
+        const float v1 = ((device const float *) (s_seq + (uint64_t)(c0 + 1) * args.nb_s1))[col];
+        const float v2 = ((device const float *) (s_seq + (uint64_t)(c0 + 2) * args.nb_s1))[col];
+        const float v3 = ((device const float *) (s_seq + (uint64_t)(c0 + 3) * args.nb_s1))[col];
+        return float4(v0, v1, v2, v3);
+    };
+
+    float4 h0 = load_tok(t0 - 3);
+    float4 h1 = load_tok(t0 - 2);
+    float4 h2 = load_tok(t0 - 1);
+
+    for (int t = t0; t < t1; ++t) {
+        const float4 x3 = ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
+        const float4 sum4 = ((h0 * w0 + h1 * w1) + h2 * w2) + x3 * w3;
+        const float4 out4 = sum4 / (1.0f + exp(-sum4));
+        ((device float4 *) (d_seq + (uint64_t) t * args.nb_d1))[c4] = out4;
+        h0 = h1;
+        h1 = h2;
+        h2 = x3;
+    }
+}
+
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
 // Optimized version: reduces redundant memory loads by having one thread load shared values
 // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.

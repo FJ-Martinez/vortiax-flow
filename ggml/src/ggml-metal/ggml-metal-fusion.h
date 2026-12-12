@@ -49,6 +49,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_TOPK_SIGMOID,  // SIGMOID + bias ADD + ARGSORT + GET_ROWS + norm (lfm2moe / DeepSeek-style routing)
     GGML_METAL_FUSION_AMAX_DIV,      // ABS + POOL_1D max + SCALE/LOG/CEIL/CLAMP/EXP + DIV (max-abs rescale of the expert down input)
     GGML_METAL_FUSION_MMID_SWIGLU,   // MUL_MAT_ID (merged gate+up) + VIEW + VIEW + GLU (SWIGLU)
+    GGML_METAL_FUSION_HC_POST_NORM,  // DSV4_HC_POST (nocomb) + RMS_NORM + MUL (updates residual & produces normed streams)
+    GGML_METAL_FUSION_HC_UP_PRE,     // MUL_MAT (q4_K hc_up) + RESHAPE(s) + DSV4_HC_PRE (gated)
+    GGML_METAL_FUSION_CONCAT_SSM_CONV_SILU, // CONCAT(state, transpose(x)) + SSM_CONV + UNARY(SILU)
+    GGML_METAL_FUSION_NORM_GATED,    // RMS_NORM + MUL(w) + [VIEW] + UNARY(SIGMOID) + MUL
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

@@ -2707,6 +2707,45 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_norm(ggml_metal_library_t lib) {
+    const char * name = "kernel_fused_hc_post_rms_norm_mul_f32_4";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.smem = 32 * sizeof(float);
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_up_pre(ggml_metal_library_t lib) {
+    const char * name = "kernel_mul_mm_tensor_hc_up_pre_q4_K_f32";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.smem = 64 * 64 * sizeof(float); // 16 KB (aliased with 4 KB sa)
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_direct_silu(ggml_metal_library_t lib) {
+    const char * name = "kernel_ssm_conv_direct_silu_f32_4";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_norm_gated(ggml_metal_library_t lib) {
+    const char * name = "kernel_rms_norm_mul_sigmoid_mul_f32_4";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.smem = 32 * sizeof(float);
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
 
