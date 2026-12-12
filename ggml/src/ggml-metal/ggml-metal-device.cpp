@@ -836,10 +836,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
                          op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0 &&
                          op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 && op->src[1]->nb[3] % 16 == 0;
 
-    // GGML_METAL_GDN_CHUNK_C: tokens per step of the chunked kernel, 16 (default) or 32
-    static const int chunk_c = [] { const char * e = getenv("GGML_METAL_GDN_CHUNK_C"); return e && atoi(e) == 32 ? 32 : 16; }();
+    // GGML_METAL_GDN_CHUNK_C: tokens per step of the chunked kernel, 16 (default) or 32; 1 = the previous 16-token layout
+    static const int chunk_v = [] { const char * e = getenv("GGML_METAL_GDN_CHUNK_C"); return e ? atoi(e) : 16; }();
+    const bool chunk_v1 = chunk_v == 1;
+    const int  chunk_c  = chunk_v == 32 ? 32 : 16;
     if (chunked) {
-        snprintf(base, 256, "kernel_gated_delta_net_chunk%d_f32", chunk_c);
+        if (chunk_v1) {
+            snprintf(base, 256, "kernel_gated_delta_net_chunk16v1_f32");
+        } else {
+            snprintf(base, 256, "kernel_gated_delta_net_chunk%d_f32", chunk_c);
+        }
     } else {
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
     }
@@ -861,7 +867,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
 
     res.nsg  = chunked ? 0 : nsg;   // 0: chunked kernel, grid (H_v, 4, n_seqs) x (32, 4)
     // [C][32] + 2 [C][C] + (C/8 + 1) 8x8 diagonals + 2 [C]
-    res.smem = chunked ? (size_t) (chunk_c*32 + 2*chunk_c*chunk_c + (chunk_c/8 + 1)*64 + 2*chunk_c)*sizeof(float) : 0;
+    res.smem = chunked && chunk_v1 ? 2016*sizeof(float) : chunked ? (size_t) (chunk_c*32 + 2*chunk_c*chunk_c + (chunk_c/8 + 1)*64 + 2*chunk_c)*sizeof(float) : 0;
 
     return res;
 }
@@ -1088,12 +1094,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
     // GGML_METAL_MM_WIDE=1 (2026-12-12): tiles of 128 weight rows (8 simdgroups) for q8_0 / q4_K / q5_K / q6_K weights with
-    //   256+ tokens and 128+ rows: half the src1 reads. =2 uses it whatever the number of tokens (tests). Off by default
-    //   until measured on a GPU with the tensor API
+    //   256+ tokens and 1024+ rows: half the src1 reads (on the A20, -12 % on a 2048 x 12288 q4_K; a 260-row q8_0 loses
+    //   +25 % to the wasted rows of its last tile). =2 uses it from 128 rows whatever the number of tokens (tests). Off by
+    //   default
     static const int mm_wide = [] { const char * e = getenv("GGML_METAL_MM_WIDE"); return e ? atoi(e) : 0; }();
     const bool wide = use_tensor && !direct && tsrc1 == GGML_TYPE_F32 && !prec_bf16 && mm_wide > 0 &&
         (tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&
-        op->ne[0] >= 128 && (mm_wide == 2 || op->ne[1] >= 256);
+        (mm_wide == 2 ? op->ne[0] >= 128 : op->ne[0] >= 1024) && (mm_wide == 2 || op->ne[1] >= 256);
     const int nra = wide ? 2*NRA : NRA;
     const bool bc_out_w = wide ? (op->ne[0] % nra != 0 || op->ne[1] % NRB != 0) : bc_out;
 
