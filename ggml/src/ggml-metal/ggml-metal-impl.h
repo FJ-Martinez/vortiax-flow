@@ -1602,6 +1602,12 @@ typedef struct {
 } ggml_metal_kargs_mul_mm_hc_up_pre;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  ne11;
+    uint64_t nb11;
+} ggml_metal_kargs_cvt_b_f16;
+
+typedef struct {
     int32_t  channels;
     int32_t  channels_4;
     int32_t  n_tokens;

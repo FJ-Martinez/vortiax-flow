@@ -37,6 +37,9 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 // available ops:
 //
 
+// optional F16 pre-converted src1 scratch for large dense MUL_MAT (GGML_METAL_MM_B_F16=1)
+size_t ggml_metal_op_mul_mat_extra(const struct ggml_tensor * op);
+
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 
