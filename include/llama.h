@@ -596,6 +596,11 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+
+    // Vortiax: changes the physical batch size at run time, up to the one the context was created with. The compute buffers are
+    //   reserved again on the next decode, and a smaller batch frees the larger ones: a large batch for the prompt, then a small
+    //   one for the decode (with whole-layer prefill a batch of 4096 keeps ~1 GiB of compute buffers that the decode never uses)
+    LLAMA_API void llama_set_n_ubatch(struct llama_context * ctx, uint32_t n_ubatch);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

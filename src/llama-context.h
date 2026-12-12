@@ -317,6 +317,11 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+public:
+    // physical batch size at run time (<= n_ubatch_max); the compute buffers are reserved again on the next decode
+    void set_n_ubatch(uint32_t n_ubatch);
+private:
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
@@ -419,6 +424,8 @@ private:
     bool dyn_warned  = false;
 
     bool sched_need_reserve = true;
+    bool sched_force_new    = false;   // set_n_ubatch shrank the batch: a reused scheduler would keep the larger buffers
+    uint32_t n_ubatch_max   = 0;       // the n_ubatch the context was created with (set_n_ubatch never goes above it)
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

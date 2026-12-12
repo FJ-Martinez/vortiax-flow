@@ -321,6 +321,7 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    n_ubatch_max     = cparams.n_ubatch;
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     // LLAMA_N_OUTPUTS_MAX for the command-line tools (a GGUF with a pruned head needs one output per ubatch)
@@ -781,7 +782,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
-    if (sched && params.can_reuse(sched_params_cur)) {
+    if (sched && !sched_force_new && params.can_reuse(sched_params_cur)) {
         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
                 __func__, params.max_nodes, sched_params_cur.max_nodes);
         return;
@@ -813,6 +814,9 @@ void llama_context::sched_new(const sched_params & params) {
         }
     }
 
+    if (sched_force_new) {
+        sched.reset();   // free the larger compute buffers before the new scheduler reserves its own
+    }
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -824,6 +828,19 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
+    sched_force_new  = false;
+}
+
+void llama_context::set_n_ubatch(uint32_t n_ubatch) {
+    n_ubatch = std::max<uint32_t>(1, std::min(n_ubatch, n_ubatch_max));
+    if (n_ubatch == cparams.n_ubatch) {
+        return;
+    }
+    LLAMA_LOG_DEBUG("%s: n_ubatch %u -> %u\n", __func__, cparams.n_ubatch, n_ubatch);
+    // the reserve only ever grows the compute buffers: to give the memory back the scheduler has to be created again
+    sched_force_new    = sched_force_new || n_ubatch < cparams.n_ubatch;
+    cparams.n_ubatch   = n_ubatch;
+    sched_need_reserve = true;
 }
 
 void llama_context::sched_reserve() {
@@ -4803,6 +4820,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+void llama_set_n_ubatch(llama_context * ctx, uint32_t n_ubatch) {
+    ctx->set_n_ubatch(n_ubatch);
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
