@@ -1087,18 +1087,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
-    const char * infix = direct ? "_tensor_direct" : (use_tensor ? "_tensor" : "");
+    // GGML_METAL_MM_WIDE=1 (2026-12-12): tiles of 128 weight rows (8 simdgroups) for q8_0 / q4_K / q5_K / q6_K weights with
+    //   256+ tokens and 128+ rows: half the src1 reads. =2 uses it whatever the number of tokens (tests). Off by default
+    //   until measured on a GPU with the tensor API
+    static const int mm_wide = [] { const char * e = getenv("GGML_METAL_MM_WIDE"); return e ? atoi(e) : 0; }();
+    const bool wide = use_tensor && !direct && tsrc1 == GGML_TYPE_F32 && !prec_bf16 && mm_wide > 0 &&
+        (tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&
+        op->ne[0] >= 128 && (mm_wide == 2 || op->ne[1] >= 256);
+    const int nra = wide ? 2*NRA : NRA;
+    const bool bc_out_w = wide ? (op->ne[0] % nra != 0 || op->ne[1] % NRB != 0) : bc_out;
+
+    const char * infix = direct ? "_tensor_direct" : (wide ? "_tensor_w2" : (use_tensor ? "_tensor" : ""));
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3);
+             base, bc_inp, bc_out_w, ne12, ne13, r2, r3);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
-        ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
+        ggml_metal_cv_set_bool(cv, bc_out_w, FC_MUL_MM + 1);
         ggml_metal_cv_set_int16(cv, ne12,  FC_MUL_MM + 2);
         ggml_metal_cv_set_int16(cv, ne13,  FC_MUL_MM + 3);
         ggml_metal_cv_set_int16(cv, r2,    FC_MUL_MM + 4);
@@ -1110,10 +1120,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     }
 
     if (use_tensor) {
-        res.nr0 = NRA;
+        res.nr0 = nra;
         res.nr1 = NRB;
 
-        const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
+        const size_t smem_a = nra * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
         res.smem = direct ? 0 : smem_a;
 
         if (tsrc0 == GGML_TYPE_F8_E4M3) {
@@ -1130,7 +1140,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         }
     }
 
-    res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+    res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y * (wide ? 2 : 1);
 
     return res;
 }
