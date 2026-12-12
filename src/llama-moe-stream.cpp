@@ -174,6 +174,7 @@ static float k_prob_w[6]  = { 2.2021528f, -0.2212101f, 0.2348497f, -0.1644929f, 
 
 llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n_io_threads, bool direct) : n_slots(n_slots) {
     layers.resize(n_layer);
+    n_layer_trunk = n_layer;
 
     this->n_io_threads = n_io_threads <= 0 ? MOE_STREAM_IO_THREADS_DEFAULT : n_io_threads;
     this->n_io_threads = std::min<int32_t>(this->n_io_threads, MOE_STREAM_IO_THREADS_MAX);
@@ -745,7 +746,7 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
 }
 
 bool llama_moe_stream::pf_full_for(const llama_moe_stream_layer & sl, int64_t n_tokens) const {
-    if (!pf_full || n_tokens < (int64_t) pf_full_min || pf_bufs.empty()) {
+    if (!pf_full || n_tokens < (int64_t) pf_full_min || pf_bufs.empty() || (uint32_t) sl.il >= n_layer_trunk) {
         return false;
     }
     for (const auto & w : sl.weights) {
@@ -764,9 +765,11 @@ void llama_moe_stream::pf_alloc() {
     ggml_backend_buffer_type_t buft = ctxs.front().first;
     const size_t align = ggml_backend_buft_get_alignment(buft);
     auto pad = [&](size_t x) { return (x + align - 1) / align * align; };
+    const uint32_t n_pf_layers = std::min<uint32_t>(n_layer_trunk, (uint32_t) layers.size());
     size_t need[2] = { 0, 0 };
     size_t n_t = 0;
-    for (const auto & sl : layers) {
+    for (uint32_t il = 0; il < n_pf_layers; il++) {
+        const auto & sl = layers[il];
         if (!sl) { continue; }
         size_t b = 0;
         for (const auto & w : sl->weights) { b += pad(w.nb_expert * sl->n_expert); n_t++; }
@@ -785,7 +788,7 @@ void llama_moe_stream::pf_alloc() {
         if ((bv == nullptr || std::atoi(bv) != 0) && !dyn_enabled()) {
             uint8_t * lo = nullptr; uint8_t * hi = nullptr;
             std::vector<int32_t> took;
-            for (int32_t il = (int32_t) layers.size() - 1; il >= 0 && (size_t) (hi - lo) < want; il--) {
+            for (int32_t il = (int32_t) n_pf_layers - 1; il >= 0 && (size_t) (hi - lo) < want; il--) {
                 const auto & sl = layers[il];
                 if (!sl) { continue; }
                 uint8_t * a = nullptr; uint8_t * b = nullptr; ggml_backend_buffer_t buf = nullptr; bool ok = true;
@@ -825,7 +828,8 @@ void llama_moe_stream::pf_alloc() {
         }
         pf_bufs.push_back(b);
     }
-    for (auto & sl : layers) {
+    for (uint32_t il = 0; il < n_pf_layers; il++) {
+        auto & sl = layers[il];
         if (!sl) { continue; }
         ggml_backend_buffer_t b = pf_bufs[sl->il & 1];
         uint8_t * base = pf_borrow ? borrow_lo + ((sl->il & 1) ? pad(need[0]) : 0) : (uint8_t *) ggml_backend_buffer_get_base(b);
@@ -976,7 +980,8 @@ void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userda
     auto * mgr = sl->mgr;
     mgr->pf_wait(sl->il);
     // the next streamed layer goes into the other buffer, last used by layer il-1 (done: this host op runs after it)
-    for (int32_t j = sl->il + 1; j < (int32_t) mgr->layers.size(); j++) {
+    const int32_t n_pf_layers = (int32_t) std::min<size_t>(mgr->n_layer_trunk, mgr->layers.size());
+    for (int32_t j = sl->il + 1; j < n_pf_layers; j++) {
         if (!mgr->layers[j]) { continue; }
         if ((j & 1) != (sl->il & 1)) {
             std::lock_guard<std::mutex> lk(mgr->pf_mtx);

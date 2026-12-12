@@ -241,6 +241,7 @@ struct llama_moe_stream {
     }
 
     std::vector<std::unique_ptr<llama_moe_stream_layer>> layers; // [n_layer], null = not streamed
+    uint32_t n_layer_trunk = 0; // trunk layers (excludes MTP / nextn layers): whole-layer prefill stops here
 
     // dynamic cache (LLAMA_MOE_STREAM_DYN="il:extra,..."; 2026-11-17): each listed layer gets `extra` slots on top of its
     //   size. The compute buffer of the first context that asks for it is split in chunks (ggml_gallocr_set_chunk_hook):
