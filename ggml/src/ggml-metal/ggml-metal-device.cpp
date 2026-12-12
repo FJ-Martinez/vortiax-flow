@@ -872,6 +872,51 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_prep(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char name[256];
+    const int ne20 = op->src[2]->ne[0];
+    const int ne30 = op->src[3]->ne[0];
+    const int K    = ggml_get_op_params_i32(op, 0);
+    const char * base = "kernel_gated_delta_net_chunk16_prep_f32";
+    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d", base, ne20, ne30, K);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, ne20,  FC_GATED_DELTA_NET + 0);
+        ggml_metal_cv_set_int16(cv, ne30,  FC_GATED_DELTA_NET + 1);
+        ggml_metal_cv_set_int16(cv, K,     FC_GATED_DELTA_NET + 2);
+        ggml_metal_cv_set_bool (cv, false, FC_GATED_DELTA_NET + 3);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+    res.smem = (1024 + 1024 + 256 + 256 + 256 + 32) * sizeof(float); // 11.392 bytes
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_recur(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char name[256];
+    const int ne20   = op->src[2]->ne[0];
+    const int ne30   = op->src[3]->ne[0];
+    const int K      = ggml_get_op_params_i32(op, 0);
+    const bool replay = op->src[6] != nullptr;
+    const char * base = "kernel_gated_delta_net_chunk16_recur_f32";
+    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, ne20,   FC_GATED_DELTA_NET + 0);
+        ggml_metal_cv_set_int16(cv, ne30,   FC_GATED_DELTA_NET + 1);
+        ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
+        ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+    res.smem = (2048 + 2048 + 512 + 256 + 256 + 192 + 32) * sizeof(float); // 21.376 bytes
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];

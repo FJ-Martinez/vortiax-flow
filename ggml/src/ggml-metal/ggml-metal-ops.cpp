@@ -2798,6 +2798,46 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static bool ggml_metal_op_gdn_use_2pass(const ggml_tensor * op) {
+    const char * e_on = getenv("GGML_METAL_GDN_CHUNK");
+    if (!e_on || atoi(e_on) == 0) {
+        return false;
+    }
+    const char * e_c = getenv("GGML_METAL_GDN_CHUNK_C");
+    if (!e_c || atoi(e_c) != 2) {
+        return false;
+    }
+    const char * e_min = getenv("GGML_METAL_GDN_CHUNK_MIN");
+    const int chunk_min = e_min ? std::max(16, atoi(e_min)) : 64;
+
+    const int ne20 = op->src[2]->ne[0];
+    const int ne30 = op->src[3]->ne[0];
+    const bool replay = op->src[6] != nullptr;
+    return ne20 == 128 && ne30 == 1 && op->src[2]->ne[2] >= chunk_min &&
+           !(replay && ggml_get_op_params_i32(op, 2) != 0) &&
+           op->src[0]->type == GGML_TYPE_F32 &&
+           op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+           op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0 &&
+           op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 && op->src[1]->nb[3] % 16 == 0;
+}
+
+size_t ggml_metal_op_gated_delta_net_extra(const ggml_tensor * op) {
+    if (!ggml_metal_op_gdn_use_2pass(op)) {
+        return 0;
+    }
+    const int64_t H      = op->src[2]->ne[1];
+    const int64_t T      = op->src[2]->ne[2];
+    const int64_t n_seqs = op->src[2]->ne[3];
+    const int64_t K      = ggml_get_op_params_i32(op, 0);
+    const int64_t t_rem  = std::max<int64_t>(K > 1 ? T - K : T, 0);
+    const int64_t n_chunks = t_rem / 16;
+    if (n_chunks <= 0) {
+        return 0;
+    }
+    // 544 floats per chunk: T_inv[16][16] + QK[16][16] + gc[16] + tb[16]
+    return (size_t) (n_seqs * H * n_chunks) * 544 * sizeof(float);
+}
+
 int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2815,8 +2855,6 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
-
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
 
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
@@ -2848,8 +2886,6 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * pv  = op->src[7];
     const ggml_tensor * pgb = op->src[8];
     const ggml_tensor * rep = op->src[9];
-
-    int ida = 0;
 
     ggml_metal_kargs_gated_delta_net args = {
         /*.ne00 =*/ ne00,
@@ -2900,6 +2936,58 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
     };
+
+    if (ggml_metal_op_gdn_use_2pass(op)) {
+        const int64_t K = ggml_get_op_params_i32(op, 0);
+        const int64_t n_chunks = std::max<int64_t>(K > 1 ? ne22 - K : ne22, 0) / 16;
+        if (n_chunks > 0) {
+            ggml_metal_buffer_id bid_ws = ggml_metal_get_buffer_id(op);
+            bid_ws.offs += ggml_nbytes(op);
+
+            // Pass 1: precompute T_inv, QK, gc, tb in parallel across all (chunks x heads x seqs)
+            {
+                auto p_prep = ggml_metal_library_get_pipeline_gated_delta_net_prep(lib, op);
+                ggml_metal_encoder_set_pipeline(enc, p_prep);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  0);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 3);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 4);
+                ggml_metal_encoder_set_buffer  (enc, bid_ws,                               5);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, p_prep.smem, 0);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_chunks, (uint32_t) ne21, (uint32_t) ne23, 32, 4, 1);
+            }
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            // Pass 2: recurrent state update + output projection with coalesced shmem staging of K/Q
+            {
+                auto p_rec = ggml_metal_library_get_pipeline_gated_delta_net_recur(lib, op);
+                int ida = 0;
+                ggml_metal_encoder_set_pipeline(enc, p_rec);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++);
+                ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pk  ? pk  : op->src[0]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++);
+                ggml_metal_encoder_set_buffer  (enc, bid_ws,                               ida++);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, p_rec.smem, 0);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) ne21, (uint32_t) (ne20 / 32), (uint32_t) ne23, 32, 4, 1);
+            }
+            return n_fuse;
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    int ida = 0;
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args
