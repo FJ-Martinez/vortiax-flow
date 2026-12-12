@@ -1093,18 +1093,46 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
+    // GGML_METAL_MM_HC_DOWN=1: single-Y-tile kernel for Qwen4 hc_*_down_inject (q8_0, M in 257..272, K % 32 == 0).
+    //   Reads src1 (xn, 92 MB at T=2814) once instead of 5 times. =2 uses it for any N (tests).
+    static const int mm_hc_down = [] { const char * e = getenv("GGML_METAL_MM_HC_DOWN"); return e ? atoi(e) : 0; }();
+    if (use_tensor && !direct && tsrc0 == GGML_TYPE_Q8_0 && tsrc1 == GGML_TYPE_F32 && !prec_bf16 && !bc_inp &&
+        mm_hc_down > 0 && op->ne[0] > 256 && op->ne[0] <= 272 && (mm_hc_down == 2 || op->ne[1] >= 128)) {
+        snprintf(base, 256, "kernel_mul_mm_tensor_hc260_q8_0_f32");
+        snprintf(name, 256, "%s_ne12=%d_ne13=%d_r2=%d_r3=%d", base, ne12, ne13, r2, r3);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, ne12, FC_MUL_MM + 2);
+            ggml_metal_cv_set_int16(cv, ne13, FC_MUL_MM + 3);
+            ggml_metal_cv_set_int16(cv, r2,   FC_MUL_MM + 4);
+            ggml_metal_cv_set_int16(cv, r3,   FC_MUL_MM + 5);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nr0  = (int) op->ne[0]; // single Y tile covering all 260 rows
+        res.nr1  = 64;
+        res.nsg  = 8;
+        res.smem = (256 + 16) * 32 * sizeof(ggml_fp16_t);
+        return res;
+    }
+
     // GGML_METAL_MM_WIDE=1 (2026-12-12): tiles of 128 weight rows (8 simdgroups) for q8_0 / q4_K / q5_K / q6_K weights with
     //   256+ tokens and 1024+ rows: half the src1 reads (on the A20, -12 % on a 2048 x 12288 q4_K; a 260-row q8_0 loses
     //   +25 % to the wasted rows of its last tile). =2 uses it from 128 rows whatever the number of tokens (tests). Off by
-    //   default
+    //   default. GGML_METAL_MM_NK64=1 doubles the K-tile from 32 to 64 when K % 64 == 0 (halves barriers).
     static const int mm_wide = [] { const char * e = getenv("GGML_METAL_MM_WIDE"); return e ? atoi(e) : 0; }();
-    const bool wide = use_tensor && !direct && tsrc1 == GGML_TYPE_F32 && !prec_bf16 && mm_wide > 0 &&
+    static const int mm_nk64 = [] { const char * e = getenv("GGML_METAL_MM_NK64"); return e ? atoi(e) : 0; }();
+    const bool wide = use_tensor && !direct && !bc_inp && tsrc1 == GGML_TYPE_F32 && !prec_bf16 && mm_wide > 0 &&
         (tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K) &&
         (mm_wide == 2 ? op->ne[0] >= 128 : op->ne[0] >= 1024) && (mm_wide == 2 || op->ne[1] >= 256);
+    const bool wide_k64 = wide && mm_nk64 > 0 && (op->src[0]->ne[0] % 64 == 0);
     const int nra = wide ? 2*NRA : NRA;
     const bool bc_out_w = wide ? (op->ne[0] % nra != 0 || op->ne[1] % NRB != 0) : bc_out;
 
-    const char * infix = direct ? "_tensor_direct" : (wide ? "_tensor_w2" : (use_tensor ? "_tensor" : ""));
+    const char * infix = direct ? "_tensor_direct" : (wide_k64 ? "_tensor_w2k64" : (wide ? "_tensor_w2" : (use_tensor ? "_tensor" : "")));
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1130,7 +1158,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr0 = nra;
         res.nr1 = NRB;
 
-        const size_t smem_a = nra * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
+        const size_t smem_a = nra * (wide_k64 ? 2 * N_MM_NK_TOTAL : N_MM_NK_TOTAL) * sizeof(ggml_fp16_t);
         res.smem = direct ? 0 : smem_a;
 
         if (tsrc0 == GGML_TYPE_F8_E4M3) {
@@ -1577,6 +1605,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     // tile 64: the 64x64 f32 output staging (16 KB) is the largest use of the threadgroup memory
     res.smem = prec_f32 ? 12288 : (ntile > 32 ? 16384 : 8192);
 
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_swiglu(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+    const int ntile = ggml_metal_library_mul_mm_id_ntile(lib, op);
+
+    snprintf(base, 256, "kernel_mul_mm_id_tensor_swiglu_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(name, 256, "%s_nt=%d", base, ntile);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, ntile, FC_MUL_MM + 8);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    // 4 KB sa + (2 or 4 KB) sb in loop, 4 KB sc_g + 4 KB sc_u in epilogue -> 8 KB max for both ntile=32 and ntile=64
+    res.smem = 8192;
     return res;
 }
 
@@ -2085,11 +2137,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_amax_div(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_metal_library_t lib, int32_t n_expert_used) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_metal_library_t lib, int32_t n_expert_used, bool vec4) {
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_moe_reduce_f32");
+    snprintf(base, 256, "kernel_moe_reduce_f32%s", vec4 ? "_4" : "");
     snprintf(name, 256, "%s_n_expert_used=%d", base, n_expert_used);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

@@ -1165,6 +1165,113 @@ static const std::vector<ggml_op> ops_fused_add_unary_mul = { GGML_OP_ADD, GGML_
 static const std::vector<ggml_op> ops_fused_add_norm_1    = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_fused_add_norm_2    = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
+// MUL_MAT_ID (merged gate+up) + VIEW (gate) + VIEW (up) + GLU (SWIGLU).
+// Runs in a single Metal 4 tensor kernel reading input X once and skipping the full gate+up DRAM round-trip.
+// GGML_METAL_FUSED_MMID_GLU=1 enables it (read on every check for A/B).
+static const std::vector<ggml_op> ops_mmid_swiglu = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU
+};
+
+static bool ggml_metal_fusion_check_mmid_swiglu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(nodes);
+    const char * env = getenv("GGML_METAL_FUSED_MMID_GLU");
+    if (!ggml_metal_extra_fusion_enabled() || env == nullptr || atoi(env) == 0) {
+        return false;
+    }
+
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + 1];
+    if (raw_end - raw_start + 1 != 4) {
+        return false;
+    }
+
+    int raw_idxs[4];
+    for (int i = 0; i < 4; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != fusion->ops_all[i]) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * mmid = gf->nodes[raw_start + 0];
+    const ggml_tensor * vg   = gf->nodes[raw_start + 1];
+    const ggml_tensor * vu   = gf->nodes[raw_start + 2];
+    const ggml_tensor * glu  = gf->nodes[raw_start + 3];
+
+    if (ggml_get_src_scale(mmid, 0) != nullptr) {
+        return false;
+    }
+
+    const ggml_type t0 = mmid->src[0]->type;
+    if (t0 != GGML_TYPE_IQ2_XXS && t0 != GGML_TYPE_IQ2_XS && t0 != GGML_TYPE_IQ2_S &&
+        t0 != GGML_TYPE_IQ3_XXS && t0 != GGML_TYPE_Q4_K) {
+        return false;
+    }
+
+    if (mmid->src[1]->type != GGML_TYPE_F32 || mmid->src[2]->type != GGML_TYPE_I32 ||
+        mmid->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (ggml_prec_get_src(mmid, 1) == GGML_PREC_F32 || ggml_prec_get_src(mmid, 1) == GGML_PREC_BF16) {
+        return false;
+    }
+
+    if (ggml_is_transposed(mmid->src[0]) || ggml_is_transposed(mmid->src[1]) ||
+        !ggml_is_contiguous(mmid) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    if (mmid->src[0]->ne[0] % 32 != 0 || mmid->ne[0] % 128 != 0 || mmid->ne[3] != 1) {
+        return false;
+    }
+
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[0] != vg || glu->src[1] != vu) {
+        return false;
+    }
+
+    const int64_t n_ff = mmid->ne[0] / 2;
+    if (vg->view_src != mmid || vu->view_src != mmid ||
+        vg->view_offs != 0 || vu->view_offs != (size_t) n_ff * mmid->nb[0] ||
+        vg->ne[0] != n_ff || vg->ne[1] != mmid->ne[1] || vg->ne[2] != mmid->ne[2] || vg->ne[3] != 1 ||
+        vu->ne[0] != n_ff || vu->ne[1] != mmid->ne[1] || vu->ne[2] != mmid->ne[2] || vu->ne[3] != 1 ||
+        glu->ne[0] != n_ff || glu->ne[1] != mmid->ne[1] || glu->ne[2] != mmid->ne[2] || glu->ne[3] != 1) {
+        return false;
+    }
+
+    const int outputs[1] = { raw_end };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 4, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!ggml_metal_op_mul_mat_id_use_mm(mmid, true)) {
+            return false;
+        }
+        if (!mmid->data || !glu->data || !mmid->buffer || !glu->buffer) {
+            return false;
+        }
+        // ensure glu does not overlap mmid's full allocation (including extra_tpe + extra_ids tail)
+        if (mmid->buffer == glu->buffer) {
+            const int64_t m_start = (int64_t) mmid->data;
+            const int64_t m_end   = m_start + ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
+            const int64_t g_start = (int64_t) glu->data;
+            const int64_t g_end   = g_start + ggml_backend_buft_get_alloc_size(glu->buffer->buft, glu);
+            if ((g_start <= m_start && m_start < g_end) || (m_start <= g_start && g_start < m_end)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -1224,6 +1331,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_UNARY_MUL, ops_fused_add_unary_mul, {},     true,  ggml_metal_fusion_check_fused_unary_mul },
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_1,    {0},    true,  ggml_metal_fusion_check_fused_add_norm },
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_2,    {1},    true,  ggml_metal_fusion_check_fused_add_norm },
+    { GGML_METAL_FUSION_MMID_SWIGLU,   ops_mmid_swiglu,         {},     true,  ggml_metal_fusion_check_mmid_swiglu },
 };
 
 // ---- alloc deps -----------------------------------------------------------

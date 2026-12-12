@@ -503,6 +503,16 @@ static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q
                  : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)), uchar((q[j+4+k] >> 4) | ((q[j-0+k] & 0xc0) >> 2))};
 }
 
+static inline half4 vx_apply_sign4_lo(uchar4 g, uint s8) {
+    const half4 h = half4(g);
+    return select(h, -h, bool4(s8 & 1u, s8 & 2u, s8 & 4u, s8 & 8u));
+}
+
+static inline half4 vx_apply_sign4_hi(uchar4 g, uint s8) {
+    const half4 h = half4(g);
+    return select(h, -h, bool4(s8 & 16u, s8 & 32u, s8 & 64u, s8 & 128u));
+}
+
 template <typename type4x4>
 void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & reg) {
     device const uchar * q = xb->qs;
@@ -520,6 +530,22 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     for (int i = 0; i < 16; ++i) {
         reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * (q[i] & mask) - ml);
     }
+}
+
+template <>
+inline void dequantize_q4_K<half4x4>(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+    device const uchar * q = xb->qs + (il >> 2) * 32 + 16 * (il & 1);
+    const short is = (il >> 2) * 2;
+    const short sub = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, sub >> 1, xb->scales);
+    const half hdl  = (half) (float(xb->d)    * float(sc[0]));
+    const half hnml = (half) (-float(xb->dmin) * float(sc[1]));
+    const uchar shift = (sub >= 2) ? 4 : 0;
+    device const uchar4 * q4 = (device const uchar4 *) q;
+    reg[0] = fma(hdl, half4((q4[0] >> shift) & uchar4(0x0Fu)), hnml);
+    reg[1] = fma(hdl, half4((q4[1] >> shift) & uchar4(0x0Fu)), hnml);
+    reg[2] = fma(hdl, half4((q4[2] >> shift) & uchar4(0x0Fu)), hnml);
+    reg[3] = fma(hdl, half4((q4[3] >> shift) & uchar4(0x0Fu)), hnml);
 }
 
 template <typename type4x4>
@@ -578,6 +604,27 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg
     }
 }
 
+template <>
+inline void dequantize_q6_K<half4x4>(device const block_q6_K *xb, short il, thread half4x4 & reg) {
+    const float dl = float(xb->d) * float(xb->scales[(il & 1) + 2 * (il >> 1)]);
+    const half hdl  = (half) dl;
+    const half hnml = (half) (-dl * 32.0f);
+    device const uint16_t * ql = (device const uint16_t *)xb->ql + 32*(il >> 3) + 16*((il >> 1) & 1) + 8*(il & 1);
+    device const uint16_t * qh = (device const uint16_t *)xb->qh + 16*(il >> 3) + 8*(il & 1);
+    il = (il >> 1) & 3;
+    const uint32_t kmask1 = il > 1 ? (il > 2 ? 0xC0C0C0C0u : 0x30303030u) : (il > 0 ? 0x0C0C0C0Cu : 0x03030303u);
+    const uint32_t kmask2 = il > 1 ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
+    const uint8_t shr_h = il > 2 ? 2 : 0;
+    const uint8_t shl_h = il > 1 ? 0 : (il > 0 ? 2 : 4);
+    const uint8_t shr_l = il > 1 ? 4 : 0;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uint32_t  low = (uint32_t(ql[2*i]) | (uint32_t(ql[2*i+1]) << 16)) & kmask2;
+        const uint32_t high = (uint32_t(qh[2*i]) | (uint32_t(qh[2*i+1]) << 16)) & kmask1;
+        const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
+        reg[i] = fma(hdl, half4(as_type<uchar4>(q)), hnml);
+    }
+}
+
 template <typename type4x4>
 void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x4 & reg) {
     // il is 0...15 for QK_K = 256 => index of block of 32 is il/2
@@ -603,6 +650,24 @@ void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x
     }
 }
 
+template <>
+inline void dequantize_iq2_xxs<half4x4>(device const block_iq2_xxs * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il >> 1;
+    const short sub = il & 1;
+    device const uint16_t * q2 = xb->qs + (ib32 << 2);
+    const uint32_t aux32_g = uint32_t(q2[0]) | (uint32_t(q2[1]) << 16);
+    const uint32_t aux32_s = uint32_t(q2[2]) | (uint32_t(q2[3]) << 16);
+    const half hdl = (half) (float(xb->d) * (0.5f + float(aux32_s >> 28)) * 0.25f);
+    constant uchar4 * g0 = (constant uchar4 *) (iq2xxs_grid + ((aux32_g >> (sub ? 16 : 0)) & 0xFFu));
+    constant uchar4 * g1 = (constant uchar4 *) (iq2xxs_grid + ((aux32_g >> (sub ? 24 : 8)) & 0xFFu));
+    const uint s0 = ksigns_iq2xs[(aux32_s >> (14 * sub)) & 127u];
+    const uint s1 = ksigns_iq2xs[(aux32_s >> (14 * sub + 7)) & 127u];
+    reg[0] = vx_apply_sign4_lo(g0[0], s0) * hdl;
+    reg[1] = vx_apply_sign4_hi(g0[1], s0) * hdl;
+    reg[2] = vx_apply_sign4_lo(g1[0], s1) * hdl;
+    reg[3] = vx_apply_sign4_hi(g1[1], s1) * hdl;
+}
+
 template <typename type4x4>
 void dequantize_iq2_xs(device const block_iq2_xs * xb, short il, thread type4x4 & reg) {
     // il is 0...15 for QK_K = 256 => index of block of 32 is il/2
@@ -622,6 +687,23 @@ void dequantize_iq2_xs(device const block_iq2_xs * xb, short il, thread type4x4 
     for (int i = 0; i < 8; ++i) {
         reg[2+i/4][i%4] = (typename value_type<type4x4>::type) (dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f));
     }
+}
+
+template <>
+inline void dequantize_iq2_xs<half4x4>(device const block_iq2_xs * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il >> 1;
+    const short sub = il & 1;
+    device const uint16_t * q2 = xb->qs + (ib32 << 2) + (sub << 1);
+    const half hdl = (half) (float(xb->d) * (0.5f + float((xb->scales[ib32] >> (4 * sub)) & 0xFu)) * 0.25f);
+    const uint16_t w0 = q2[0], w1 = q2[1];
+    constant uchar4 * g0 = (constant uchar4 *) (iq2xs_grid + (w0 & 511u));
+    constant uchar4 * g1 = (constant uchar4 *) (iq2xs_grid + (w1 & 511u));
+    const uint s0 = ksigns_iq2xs[w0 >> 9];
+    const uint s1 = ksigns_iq2xs[w1 >> 9];
+    reg[0] = vx_apply_sign4_lo(g0[0], s0) * hdl;
+    reg[1] = vx_apply_sign4_hi(g0[1], s0) * hdl;
+    reg[2] = vx_apply_sign4_lo(g1[0], s1) * hdl;
+    reg[3] = vx_apply_sign4_hi(g1[1], s1) * hdl;
 }
 
 template <typename type4x4>
@@ -649,6 +731,22 @@ void dequantize_iq3_xxs(device const block_iq3_xxs * xb, short il, thread type4x
         reg[2][i] = (typename value_type<type4x4>::type) (dl * grid1[i] * (signs & kmask_iq2xs[i+0] ? -1.f : 1.f));
         reg[3][i] = (typename value_type<type4x4>::type) (dl * grid2[i] * (signs & kmask_iq2xs[i+4] ? -1.f : 1.f));
     }
+}
+
+template <>
+inline void dequantize_iq3_xxs<half4x4>(device const block_iq3_xxs * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il >> 1;
+    const short sub = il & 1;
+    device const uint8_t * q3 = xb->qs + (ib32 << 3) + (sub << 2);
+    device const uint16_t * gas = (device const uint16_t *) (xb->qs + QK_K/4) + (ib32 << 1);
+    const uint32_t aux32 = uint32_t(gas[0]) | (uint32_t(gas[1]) << 16);
+    const half hdl = (half) (float(xb->d) * (0.5f + float(aux32 >> 28)) * 0.5f);
+    const uint s0 = ksigns_iq2xs[(aux32 >> (14 * sub)) & 127u];
+    const uint s1 = ksigns_iq2xs[(aux32 >> (14 * sub + 7)) & 127u];
+    reg[0] = vx_apply_sign4_lo(*(constant uchar4 *) (iq3xxs_grid + q3[0]), s0) * hdl;
+    reg[1] = vx_apply_sign4_hi(*(constant uchar4 *) (iq3xxs_grid + q3[1]), s0) * hdl;
+    reg[2] = vx_apply_sign4_lo(*(constant uchar4 *) (iq3xxs_grid + q3[2]), s1) * hdl;
+    reg[3] = vx_apply_sign4_hi(*(constant uchar4 *) (iq3xxs_grid + q3[3]), s1) * hdl;
 }
 
 template <typename type4x4>
@@ -693,6 +791,23 @@ void dequantize_iq2_s(device const block_iq2_s * xb, short il, thread type4x4 & 
         reg[i/4+0][i%4] = (typename value_type<type4x4>::type) (dl * grid1[i] * select(1, -1, signs[0] & kmask_iq2xs[i]));
         reg[i/4+2][i%4] = (typename value_type<type4x4>::type) (dl * grid2[i] * select(1, -1, signs[1] & kmask_iq2xs[i]));
     }
+}
+
+template <>
+inline void dequantize_iq2_s<half4x4>(device const block_iq2_s * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il >> 1;
+    const short sub = il & 1;
+    device const uint8_t * qs = xb->qs + (ib32 << 2) + (sub << 1);
+    device const uint8_t * signs = qs + QK_K/8;
+    const uint8_t qh = xb->qh[ib32] >> (4 * sub);
+    const half hdl = (half) (float(xb->d) * (0.5f + float((xb->scales[ib32] >> (4 * sub)) & 0xFu)) * 0.25f);
+    constant uchar4 * g0 = (constant uchar4 *) (iq2s_grid + (qs[0] | ((qh << 8) & 0x300u)));
+    constant uchar4 * g1 = (constant uchar4 *) (iq2s_grid + (qs[1] | ((qh << 6) & 0x300u)));
+    const uint s0 = signs[0], s1 = signs[1];
+    reg[0] = vx_apply_sign4_lo(g0[0], s0) * hdl;
+    reg[1] = vx_apply_sign4_hi(g0[1], s0) * hdl;
+    reg[2] = vx_apply_sign4_lo(g1[0], s1) * hdl;
+    reg[3] = vx_apply_sign4_hi(g1[1], s1) * hdl;
 }
 
 template <typename type4x4>

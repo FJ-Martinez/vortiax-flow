@@ -702,3 +702,39 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// Vectorized float4 MoE reduction (ne00 % 4 == 0): 4x fewer threadgroups, 128-bit coalesced loads/stores,
+// weights loaded once per threadgroup in shmem instead of ne00 times per token.
+kernel void kernel_moe_reduce_f32_4(
+        constant   ggml_metal_kargs_moe_reduce & args,
+        device const float * experts,
+        device const float * weights,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int64_t token = tgpig.x;
+    const int64_t ne00_4 = args.ne00 >> 2;
+    const int64_t col4  = (int64_t) tgpig.y * ntg.x + tpitg.x;
+    if (token >= args.ne02) {
+        return;
+    }
+
+    const int n_expert_used = FC_moe_reduce_n_expert_used;
+    threadgroup float sw[32];
+    if (tpitg.x < (uint) n_expert_used) {
+        sw[tpitg.x] = weights[token * n_expert_used + tpitg.x];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (col4 >= ne00_4) {
+        return;
+    }
+
+    device const float4 * exp4 = (device const float4 *) experts + token * (int64_t) n_expert_used * ne00_4 + col4;
+    float4 sum = float4(0.0f);
+    FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
+        sum = fma(exp4[e * ne00_4], sw[e], sum);
+    }
+    ((device float4 *) dst)[token * ne00_4 + col4] = sum;
+}
