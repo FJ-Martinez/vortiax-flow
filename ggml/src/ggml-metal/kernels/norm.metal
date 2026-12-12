@@ -358,8 +358,11 @@ kernel void kernel_rms_norm_mul_sigmoid_mul_f32_4(
     if (ntg.x == 32 && args.ne00_4 == 32) {
         const float4 xv = x4[tiisg];
         const float sumf = simd_sum(dot(xv, xv));
-        const float scale = 1.0f / sqrt(sumf / args.ne00 + args.eps);
-        float4 normed = (xv * scale) * w4[tiisg];
+        const float mean = sumf / args.ne00;
+        const float scale = 1.0f / sqrt(mean + args.eps);
+        float4 tmp = xv * scale;
+        tmp = as_type<float4>(as_type<uint4>(tmp) ^ args.zero);
+        float4 normed = tmp * w4[tiisg];
         normed = as_type<float4>(as_type<uint4>(normed) ^ args.zero);
         const float4 gv = g4[tiisg];
         float4 sig = 1.0f / (1.0f + exp(-gv));
@@ -400,7 +403,9 @@ kernel void kernel_rms_norm_mul_sigmoid_mul_f32_4(
     k = 0;
     for (int i00 = tpitg.x; i00 < args.ne00_4; i00 += ntg.x, ++k) {
         const float4 xv = (k < 2) ? reg_x[k] : x4[i00];
-        float4 normed = (xv * scale) * w4[i00];
+        float4 tmp = xv * scale;
+        tmp = as_type<float4>(as_type<uint4>(tmp) ^ args.zero);
+        float4 normed = tmp * w4[i00];
         normed = as_type<float4>(as_type<uint4>(normed) ^ args.zero);
         const float4 gv = g4[i00];
         float4 sig = 1.0f / (1.0f + exp(-gv));

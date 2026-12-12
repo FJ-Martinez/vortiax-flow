@@ -3255,7 +3255,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   channels,
                             int   il,
                            bool   conv_view = false,
-                           bool   direct_tail = false);
+                  ggml_tensor **  out_direct_tail = nullptr);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);

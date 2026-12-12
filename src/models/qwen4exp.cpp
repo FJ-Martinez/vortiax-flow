@@ -1285,9 +1285,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     // VX_CONV_DIRECT (default 1): store the recurrent conv state from the tiny tail of qkv_mixed so the full
     // CONCAT has a single consumer (SSM_CONV+SILU) and can be fused into a direct coalesced kernel on Metal.
+    // The state store is emitted AFTER expanding conv_output_silu so build_rs reads the prior state first.
     static const bool conv_direct = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
+    ggml_tensor * conv_tail_t = nullptr;
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, llm_conv_view(), conv_direct);
+            conv_kernel_size - 1, conv_channels, il, llm_conv_view(), conv_direct ? &conv_tail_t : nullptr);
 
     // single-token decode with the sequence state already in its own cell: hand the gated delta net op a view of the
     //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
@@ -1317,6 +1319,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
+    if (conv_tail_t != nullptr) {
+        ggml_build_forward_expand(gf, conv_output_silu);
+        build_conv_state_store(inp, conv_states_all, conv_tail_t, conv_kernel_size - 1, 0);
+    }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -1691,7 +1698,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              channels,
         int                  il,
         bool                 conv_view,
-        bool                 direct_tail) {
+        ggml_tensor **       out_direct_tail) {
+    if (out_direct_tail != nullptr) {
+        *out_direct_tail = nullptr;
+    }
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, conv_view);
     }
@@ -1714,11 +1724,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const int64_t n_seq_tokens = x->ne[1];
     const int64_t K = (int64_t) cparams.n_rs_seq + 1;
     const int64_t tail_len = state_cols + K;
-    if (direct_tail && n_seq_tokens >= tail_len) {
+    if (out_direct_tail != nullptr && n_seq_tokens >= tail_len) {
         ggml_tensor * x_tail = ggml_view_3d(ctx0, x, channels, tail_len, n_seqs,
                 x->nb[1], x->nb[2], (size_t) (n_seq_tokens - tail_len) * x->nb[1]);
-        ggml_tensor * tail_t = ggml_cont(ctx0, ggml_transpose(ctx0, x_tail));
-        build_conv_state_store(inp, conv_states_all, tail_t, state_cols, 0);
+        *out_direct_tail = ggml_cont(ctx0, ggml_transpose(ctx0, x_tail));
         return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
     }
 
