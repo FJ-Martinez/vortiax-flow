@@ -1473,14 +1473,15 @@ int ggml_metal_library_mul_mm_id_ntile(ggml_metal_library_t lib, const ggml_tens
     // GGML_METAL_MMID_TILE64=1: 64 entries per tile with the tensor kernel when the experts get 48+ entries on average
     //   (long prefill batches): each weight tile is dequantized half as many times. Same sums in the same order as 32
     //   (the text must not change). Off by default until measured on a GPU with the tensor API (A19/A20, M5)
-    static const bool tile64 = [] { const char * e = getenv("GGML_METAL_MMID_TILE64"); return e && atoi(e) != 0; }();
+    //   GGML_METAL_MMID_TILE64=2 uses 64 whatever the number of entries (tests)
+    static const int tile64 = [] { const char * e = getenv("GGML_METAL_MMID_TILE64"); return e ? atoi(e) : 0; }();
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && op->src[1]->type == GGML_TYPE_F32;
     if (!tile64 || !props_dev->has_tensor || prec_f32) {
         return 32;
     }
     const int64_t n_entries = op->src[2]->ne[0]*op->src[2]->ne[1];
-    return n_entries >= 48*op->src[0]->ne[2] ? 64 : 32;
+    return tile64 == 2 || n_entries >= 48*op->src[0]->ne[2] ? 64 : 32;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20, int ntile) {

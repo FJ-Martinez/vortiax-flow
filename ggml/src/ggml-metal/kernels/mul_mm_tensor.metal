@@ -326,8 +326,9 @@ kernel void kernel_mul_mm_id_tensor(
 
     const short iy = 8*(tiitg % NL1);
 
-    // skip the upper half of the token tile when the expert did not fill it
-    constexpr short NR1H = NR1/2;
+    // the token tile is split in quarters of 16 tokens (2 with NR1 = 32, 4 with NR1 = 64), skipped when the expert did not
+    //   fill them: each token row goes through the same 16x64x32 matmul in the same order whatever the tile
+    constexpr short NR1H = 16;
 
     auto tA  = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
 
