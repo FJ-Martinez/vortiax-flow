@@ -3835,7 +3835,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 };
 
                 const char * e_n2 = getenv("GGML_METAL_HC_UP_PRE_N2");
-                const bool use_n2 = (e_n2 == nullptr || atoi(e_n2) != 0) && (ne00 % 64 == 0) && (ne1 >= 64);
+                const bool use_n2 = (e_n2 != nullptr && atoi(e_n2) != 0) && (ne00 % 64 == 0) && (ne1 >= 64);
                 auto pipeline = ggml_metal_library_get_pipeline_fused_hc_up_pre(lib, x->type == GGML_TYPE_F16, use_n2);
                 ggml_metal_encoder_set_pipeline(enc, pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
