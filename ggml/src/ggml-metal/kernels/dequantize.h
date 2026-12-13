@@ -532,8 +532,7 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     }
 }
 
-template <>
-inline void dequantize_q4_K<half4x4>(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+static inline void dequantize_q4_K_h4(device const block_q4_K * xb, short il, thread half4x4 & reg) {
     device const uchar * q = xb->qs + (il >> 2) * 32 + 16 * (il & 1);
     const short is = (il >> 2) * 2;
     const short sub = il & 3;
@@ -604,8 +603,7 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg
     }
 }
 
-template <>
-inline void dequantize_q6_K<half4x4>(device const block_q6_K *xb, short il, thread half4x4 & reg) {
+static inline void dequantize_q6_K_h4(device const block_q6_K *xb, short il, thread half4x4 & reg) {
     const float dl = float(xb->d) * float(xb->scales[(il & 1) + 2 * (il >> 1)]);
     const half hdl  = (half) dl;
     const half hnml = (half) (-dl * 32.0f);
@@ -650,8 +648,7 @@ void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x
     }
 }
 
-template <>
-inline void dequantize_iq2_xxs<half4x4>(device const block_iq2_xxs * xb, short il, thread half4x4 & reg) {
+static inline void dequantize_iq2_xxs_h4(device const block_iq2_xxs * xb, short il, thread half4x4 & reg) {
     const int ib32 = il >> 1;
     const short sub = il & 1;
     device const uint16_t * q2 = xb->qs + (ib32 << 2);
@@ -689,8 +686,7 @@ void dequantize_iq2_xs(device const block_iq2_xs * xb, short il, thread type4x4 
     }
 }
 
-template <>
-inline void dequantize_iq2_xs<half4x4>(device const block_iq2_xs * xb, short il, thread half4x4 & reg) {
+static inline void dequantize_iq2_xs_h4(device const block_iq2_xs * xb, short il, thread half4x4 & reg) {
     const int ib32 = il >> 1;
     const short sub = il & 1;
     device const uint16_t * q2 = xb->qs + (ib32 << 2) + (sub << 1);
@@ -733,8 +729,7 @@ void dequantize_iq3_xxs(device const block_iq3_xxs * xb, short il, thread type4x
     }
 }
 
-template <>
-inline void dequantize_iq3_xxs<half4x4>(device const block_iq3_xxs * xb, short il, thread half4x4 & reg) {
+static inline void dequantize_iq3_xxs_h4(device const block_iq3_xxs * xb, short il, thread half4x4 & reg) {
     const int ib32 = il >> 1;
     const short sub = il & 1;
     device const uint8_t * q3 = xb->qs + (ib32 << 3) + (sub << 2);
@@ -793,8 +788,7 @@ void dequantize_iq2_s(device const block_iq2_s * xb, short il, thread type4x4 & 
     }
 }
 
-template <>
-inline void dequantize_iq2_s<half4x4>(device const block_iq2_s * xb, short il, thread half4x4 & reg) {
+static inline void dequantize_iq2_s_h4(device const block_iq2_s * xb, short il, thread half4x4 & reg) {
     const int ib32 = il >> 1;
     const short sub = il & 1;
     device const uint8_t * qs = xb->qs + (ib32 << 2) + (sub << 1);
