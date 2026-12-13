@@ -432,6 +432,12 @@ struct llama_moe_stream {
     ggml_tensor *           mtp_draft_head = nullptr;
     ggml_context_ptr        mtp_draft_head_ctx;
     ggml_backend_buffer_ptr mtp_draft_head_buf;
+    // two-stage shortlist head (LLAMA_HEAD_SHORTLIST=q1_0:1024|q1_0:2048): compact stage-1 copy of vocab_head that selects
+    //   head_shortlist_k candidate rows per column on GPU, followed by exact vocab_head evaluation on those candidates only
+    ggml_tensor *           head_shortlist   = nullptr;
+    int32_t                 head_shortlist_k = 0;
+    ggml_context_ptr        head_shortlist_ctx;
+    ggml_backend_buffer_ptr head_shortlist_buf;
     ggml_tensor *           vocab_full = nullptr;   // [1, n_vocab] F32, persistent, -inf outside the kept rows
     // compact logits - the graph returns only the n_keep logits of the kept tokens (no scatter into the
     //   full vocabulary, 0.44 ms on the iPhone) and the sampler maps positions to token ids with vocab_ids_host. Set by the

@@ -693,6 +693,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     if (mstream && mstream->vocab_head != nullptr && (cur->ne[1] == 1 || params.vocab_compact || kept_only)) {
         cb(cur, "head_input", -1);
         ggml_tensor * lk = build_lora_mm(mstream->vocab_head, cur);   // [n_keep, n_out]
+        if (lk->op == GGML_OP_MUL_MAT && lk->src[0] == mstream->vocab_head &&
+                lk->src[2] == nullptr && lk->src[3] == nullptr &&
+                mstream->head_shortlist != nullptr && mstream->head_shortlist_k > 0 &&
+                cur->ne[1] >= 1 && cur->ne[1] <= 8) {
+            lk->src[4] = mstream->head_shortlist;
+            lk->op_params[4] = mstream->head_shortlist_k;
+        }
         if (params.vocab_compact) {
             cur = lk;
         } else {
@@ -804,6 +811,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         head_w = mstream->mtp_draft_head;
     }
     cur = build_lora_mm(head_w, cur);
+    if (mstream && mstream->head_shortlist != nullptr && mstream->head_shortlist_k > 0 &&
+            model.output == mstream->vocab_head && head_w == mstream->vocab_head &&
+            cur->op == GGML_OP_MUL_MAT && cur->src[0] == mstream->vocab_head &&
+            cur->src[2] == nullptr && cur->src[3] == nullptr &&
+            cur->ne[1] >= 1 && cur->ne[1] <= 8) {
+        cur->src[4] = mstream->head_shortlist;
+        cur->op_params[4] = mstream->head_shortlist_k;
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

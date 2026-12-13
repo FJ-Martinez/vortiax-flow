@@ -225,6 +225,10 @@ constant bool  FC_mul_mv_id_neg_raw [[function_constant(FC_MUL_MV + 8)]];
 constant bool  FC_mul_mv_id_neg = is_function_constant_defined(FC_mul_mv_id_neg_raw) ? FC_mul_mv_id_neg_raw : true;
 constant short FC_mul_mv_grp_mmax_raw [[function_constant(FC_MUL_MV + 9)]];
 constant short FC_mul_mv_grp_mmax = is_function_constant_defined(FC_mul_mv_grp_mmax_raw) ? FC_mul_mv_grp_mmax_raw : 4;
+constant short FC_shortlist_ksg_raw [[function_constant(FC_MUL_MV + 10)]];
+constant short FC_shortlist_ksg = is_function_constant_defined(FC_shortlist_ksg_raw) ? FC_shortlist_ksg_raw : 2;
+constant short FC_shortlist_nc_raw  [[function_constant(FC_MUL_MV + 11)]];
+constant short FC_shortlist_nc  = is_function_constant_defined(FC_shortlist_nc_raw)  ? FC_shortlist_nc_raw  : 1;
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(
@@ -4807,3 +4811,176 @@ template [[host_name("kernel_mul_mv_id_grp_reduce_iq2_xxs_f32")]] kernel kernel_
 template [[host_name("kernel_mul_mv_id_grp_reduce_iq2_xs_f32")]]  kernel kernel_mul_mv_id_grp_reduce_t kernel_mul_mv_id_grp_reduce<iq_grp_iq2_xs>;
 template [[host_name("kernel_mul_mv_id_grp_reduce_iq2_s_f32")]]   kernel kernel_mul_mv_id_grp_reduce_t kernel_mul_mv_id_grp_reduce<iq_grp_iq2_s>;
 template [[host_name("kernel_mul_mv_id_grp_reduce_iq3_xxs_f32")]] kernel kernel_mul_mv_id_grp_reduce_t kernel_mul_mv_id_grp_reduce<iq_grp_iq3_xxs>;
+
+// =================================================================================================
+// Two-stage shortlist LM head (LLAMA_HEAD_SHORTLIST=q1_0:1024|q1_0:2048):
+//   Stage 1: scans the compact Q1_0 head (40.5 MiB for 147.6k x 2048) ONCE across all active columns
+//            (1..4 per y-group) with 512 strided simdgroups (128 TGs x 4 SGs); each SG tracks its
+//            own top-K_SG (K_SG=1/2/4 -> M=512/1024/2048 candidates) with zero inter-SG merge.
+//   Stage 2: evaluates exact Q5_K dot product on only the M shortlisted rows per column and scatters
+//            into the -INFINITY-initialized dst tensor (100% bit-exact Q5_K logits on top-20).
+// =================================================================================================
+
+[[host_name("kernel_shortlist_pick_and_clear_f32")]]
+kernel void kernel_shortlist_pick_and_clear_f32(
+        constant ggml_metal_kargs_head_shortlist & args,
+        device       char    * dst,
+        device       int32_t * cand_ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int NSG = 4;
+    constexpr int N_SG_TOTAL = 512; // 128 TGs x 4 SGs
+    const short K_SG = FC_shortlist_ksg;
+    const int sg_global = (int) tgpig.x * NSG + (int) sgitg;
+    const int col = (int) tgpig.y;
+    if (col >= args.ne11) {
+        return;
+    }
+
+    device float * dst_col = (device float *) (dst + (uint64_t) col * args.nb1);
+
+    float   v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+    int32_t i0 = -1,        i1 = -1,        i2 = -1,        i3 = -1;
+
+    // 100% coalesced 32-lane strided scan across the full vocabulary + in-place -INFINITY clear
+    for (int r = sg_global * 32 + (int) tiisg; r < args.ne01; r += N_SG_TOTAL * 32) {
+        const float val = dst_col[r];
+        dst_col[r] = -INFINITY;
+        if (K_SG == 1) {
+            if (val > v0) { v0 = val; i0 = r; }
+        } else if (K_SG == 2) {
+            if (val > v1) {
+                if (val > v0) { v1 = v0; i1 = i0; v0 = val; i0 = r; }
+                else          { v1 = val; i1 = r; }
+            }
+        } else {
+            if (val > v3) {
+                if (val > v0)      { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = val; i0 = r; }
+                else if (val > v1) { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = val; i1 = r; }
+                else if (val > v2) { v3 = v2; i3 = i2; v2 = val; i2 = r; }
+                else               { v3 = val; i3 = r; }
+            }
+        }
+    }
+
+    device int32_t * cand_out = cand_ids + (uint64_t) col * args.n_cands + (uint64_t) sg_global * K_SG;
+
+    float   cur_v = v0;
+    int32_t cur_i = i0;
+    short   cur_k = 0;
+    for (short p = 0; p < K_SG; ++p) {
+        const float mx = simd_max(cur_v);
+        const uint32_t bmask = uint32_t(simd_vote::vote_t(simd_ballot(cur_v == mx && cur_i >= 0)));
+        const int win_lane = (bmask != 0u) ? (int) ctz(bmask) : 0;
+        const int32_t win_row = (bmask != 0u) ? simd_broadcast(cur_i, win_lane) : -1;
+        if (tiisg == 0) {
+            cand_out[p] = win_row;
+        }
+        if (p + 1 < K_SG && (int) tiisg == win_lane) {
+            ++cur_k;
+            if (cur_k == 1)      { cur_v = v1; cur_i = i1; }
+            else if (cur_k == 2) { cur_v = v2; cur_i = i2; }
+            else if (cur_k == 3) { cur_v = v3; cur_i = i3; }
+            else                 { cur_v = -INFINITY; cur_i = -1; }
+        }
+    }
+}
+
+[[host_name("kernel_head_shortlist_stage2_q5_K_f32")]]
+kernel void kernel_head_shortlist_stage2_q5_K_f32(
+        constant ggml_metal_kargs_head_shortlist & args,
+        device const char    * src0_s2,
+        device const char    * src1,
+        device const int32_t * cand_ids,
+        device       char    * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int ci  = (int) tgpig.x * 4 + (int) sgitg;
+    const int col = (int) tgpig.y;
+    if (ci >= args.n_cands || col >= args.ne11) {
+        return;
+    }
+    const int row = cand_ids[(uint64_t) col * args.n_cands + ci];
+    if (row < 0 || row >= args.ne01) {
+        return;
+    }
+
+    const int nb = args.ne00 / QK_K;
+    device const block_q5_K * x  = (device const block_q5_K *) (src0_s2 + (uint64_t) row * args.nb01_s2);
+    device const float      * yy = (device const float      *) (src1    + (uint64_t) col * args.nb11);
+
+    constexpr uint16_t kmask1 = 0x3f3f;
+    constexpr uint16_t kmask2 = 0x0f0f;
+    constexpr uint16_t kmask3 = 0xc0c0;
+
+    const short tid = tiisg / 4;
+    const short ix  = tiisg % 4;
+    const short iq  = tid / 4;
+    const short ir  = tid % 4;
+    const short l0  = 8 * ir;
+    const short q_offset = 32 * iq + l0;
+    const short y_offset = 64 * iq + l0;
+
+    const uint8_t hm1 = 1u << (2 * iq);
+    const uint8_t hm2 = hm1 << 1;
+    const uint8_t hm3 = hm1 << 4;
+    const uint8_t hm4 = hm2 << 4;
+
+    uint16_t sc16[4];
+    thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
+
+    float sumf = 0.0f;
+    float yl[16], yh[16];
+    device const float * y1 = yy + ix * QK_K + y_offset;
+
+    for (int i = ix; i < nb; i += 4) {
+        device const uint8_t  * q1 = x[i].qs + q_offset;
+        device const uint8_t  * q2 = q1 + 64;
+        device const uint8_t  * qh = x[i].qh + l0;
+        device const half     * dh = &x[i].d;
+        device const uint16_t * a  = (device const uint16_t *) x[i].scales + iq;
+
+        device const float * y2 = y1 + 128;
+        float4 sumy = { 0.f, 0.f, 0.f, 0.f };
+        for (short l = 0; l < 8; ++l) {
+            yl[l + 0] = y1[l +  0]; sumy[0] += yl[l + 0];
+            yl[l + 8] = y1[l + 32]; sumy[1] += yl[l + 8];
+            yh[l + 0] = y2[l +  0]; sumy[2] += yh[l + 0];
+            yh[l + 8] = y2[l + 32]; sumy[3] += yh[l + 8];
+        }
+
+        sc16[0] = a[0] & kmask1;
+        sc16[1] = a[2] & kmask1;
+        sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
+        sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
+
+        float4 acc1 = { 0.f };
+        float4 acc2 = { 0.f };
+        FOR_UNROLL (short l = 0; l < 8; ++l) {
+            uint8_t h = qh[l];
+            acc1[0] += yl[l + 0] * (q1[l] & 0x0F);
+            acc1[1] += yl[l + 8] * (q1[l] & 0xF0);
+            acc1[2] += yh[l + 0] * (q2[l] & 0x0F);
+            acc1[3] += yh[l + 8] * (q2[l] & 0xF0);
+            acc2[0] += h & hm1 ? yl[l + 0] : 0.f;
+            acc2[1] += h & hm2 ? yl[l + 8] : 0.f;
+            acc2[2] += h & hm3 ? yh[l + 0] : 0.f;
+            acc2[3] += h & hm4 ? yh[l + 8] : 0.f;
+        }
+
+        sumf += dh[0] * (sc8[0] * (acc1[0]        + 16.f * acc2[0]) +
+                         sc8[1] * (acc1[1] / 16.f + 16.f * acc2[1]) +
+                         sc8[4] * (acc1[2]        + 16.f * acc2[2]) +
+                         sc8[5] * (acc1[3] / 16.f + 16.f * acc2[3])) -
+                dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+
+        y1 += 4 * QK_K;
+    }
+
+    const float tot = simd_sum(sumf);
+    if (tiisg == 0) {
+        ((device float *) (dst + (uint64_t) col * args.nb1))[row] = tot;
+    }
+}

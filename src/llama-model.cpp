@@ -3229,9 +3229,89 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Two-stage shortlist LM head (LLAMA_HEAD_SHORTLIST=<type>:<n_cands>, e.g. q1_0:1024 or q1_0:2048):
+    //   requantizes vocab_head to a compact Stage-1 copy (40.5 MiB for q1_0) used by BOTH verify and draft to pick
+    //   candidate rows, followed by exact Stage-2 vocab_head (q5_K) on only those candidates. When active, supersedes
+    //   LLAMA_MTP_DRAFT_HEAD so we never hold two extra copies of the head in RAM.
+    bool shortlist_active = false;
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->vocab_head != nullptr) {
+        if (const char * env = getenv("LLAMA_HEAD_SHORTLIST")) {
+            char tname[64] = { 0 };
+            int32_t n_cands = 1024;
+            const char * colon = strchr(env, ':');
+            if (colon != nullptr) {
+                const size_t len = std::min<size_t>(sizeof(tname) - 1, (size_t) (colon - env));
+                memcpy(tname, env, len);
+                n_cands = atoi(colon + 1);
+            } else {
+                snprintf(tname, sizeof(tname), "%s", env);
+            }
+            ggml_type dtype = GGML_TYPE_COUNT;
+            for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+                const char * name = ggml_type_name((ggml_type) t);
+                if (name && strcmp(name, tname) == 0 && ggml_get_type_traits((ggml_type) t)->from_float_ref != nullptr) {
+                    dtype = (ggml_type) t;
+                }
+            }
+            ggml_tensor * src = pimpl->moe_stream->vocab_head;
+            const auto * src_tr = ggml_get_type_traits(src->type);
+            const bool dtype_ok = (dtype == GGML_TYPE_Q1_0 || dtype == GGML_TYPE_Q2_0 || dtype == GGML_TYPE_Q2_K);
+            if (!dtype_ok || src->type != GGML_TYPE_Q5_K || (src->ne[0] % 256) != 0 ||
+                    src_tr->to_float == nullptr || n_cands < 512) {
+                LLAMA_LOG_WARN("%s: shortlist head: unsupported spec '%s' (head=%s [%lld,%lld])\n",
+                        __func__, env, ggml_type_name(src->type), (long long) src->ne[0], (long long) src->ne[1]);
+            } else {
+                const int64_t t0 = ggml_time_us();
+                const int64_t n_per_row = src->ne[0], n_rows = src->ne[1];
+                const int32_t ksg = std::max<int32_t>(1, std::min<int32_t>(4, (n_cands + 511) / 512));
+                const int32_t m_eff = 512 * ksg;
+                ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+                ggml_context * dctx = ggml_init(ip);
+                ggml_tensor * dst = ggml_new_tensor_2d(dctx, dtype, n_per_row, n_rows);
+                ggml_format_name(dst, "output.kept_shortlist");
+                ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx,
+                        ggml_backend_dev_buffer_type(dev_layer((int) layers.size() - 1)));
+                if (dbuf == nullptr) {
+                    ggml_free(dctx);
+                    LLAMA_LOG_WARN("%s: shortlist head: cannot allocate %.1f MiB\n", __func__, ggml_nbytes(dst) / 1048576.0);
+                } else {
+                    const int64_t chunk = 4096;
+                    const size_t src_rb = ggml_row_size(src->type, n_per_row), dst_rb = ggml_row_size(dtype, n_per_row);
+                    std::vector<uint8_t> qsrc(chunk * src_rb), qdst(chunk * dst_rb);
+                    std::vector<float> f32(chunk * n_per_row);
+                    const int n_thr = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+                    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk) {
+                        const int64_t nr = std::min(chunk, n_rows - r0);
+                        ggml_backend_tensor_get(src, qsrc.data(), r0 * src_rb, nr * src_rb);
+                        std::vector<std::thread> thr;
+                        const int64_t per = (nr + n_thr - 1) / n_thr;
+                        for (int k = 0; k < n_thr; k++) {
+                            const int64_t a = k * per, b = std::min(nr, a + per);
+                            if (a >= b) { break; }
+                            thr.emplace_back([&, a, b]() {
+                                src_tr->to_float(qsrc.data() + a * src_rb, f32.data() + a * n_per_row, (b - a) * n_per_row);
+                                ggml_quantize_chunk(dtype, f32.data(), qdst.data(), a * n_per_row, b - a, n_per_row, nullptr);
+                            });
+                        }
+                        for (auto & t : thr) { t.join(); }
+                        ggml_backend_tensor_set(dst, qdst.data(), r0 * dst_rb, nr * dst_rb);
+                    }
+                    pimpl->moe_stream->head_shortlist = dst;
+                    pimpl->moe_stream->head_shortlist_k = m_eff;
+                    pimpl->moe_stream->head_shortlist_ctx.reset(dctx);
+                    pimpl->moe_stream->head_shortlist_buf.reset(dbuf);
+                    shortlist_active = true;
+                    LLAMA_LOG_INFO("%s: shortlist head %s -> %s (M=%d): %.1f MiB (%.2f s)\n", __func__,
+                            ggml_type_name(src->type), ggml_type_name(dtype), m_eff,
+                            ggml_nbytes(dst) / 1048576.0, (ggml_time_us() - t0) / 1e6);
+                }
+            }
+        }
+    }
+
     // MTP draft head in fewer bits (LLAMA_MTP_DRAFT_HEAD = a ggml type name, e.g. q2_K or q3_K): requantized at load from
     //   the pruned head, in chunks of rows on several threads (no imatrix: only types that do not require one)
-    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->vocab_head != nullptr) {
+    if (!shortlist_active && pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->vocab_head != nullptr) {
         if (const char * env = getenv("LLAMA_MTP_DRAFT_HEAD")) {
             ggml_type dtype = GGML_TYPE_COUNT;
             for (int t = 0; t < GGML_TYPE_COUNT; t++) {

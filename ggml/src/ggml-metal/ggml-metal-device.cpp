@@ -1710,6 +1710,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_zero_f32_4(ggml_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shortlist_pick(ggml_metal_library_t lib, int ksg) {
+    const char * base = "kernel_shortlist_pick_and_clear_f32";
+    char name[128];
+    snprintf(name, sizeof(name), "%s_ksg=%d", base, ksg);
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, (int16_t) ksg, FC_MUL_MV + 10);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+    res.nsg = 4;
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_head_shortlist_s2(ggml_metal_library_t lib) {
+    const char * name = "kernel_head_shortlist_stage2_q5_K_f32";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.nsg = 4;
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
