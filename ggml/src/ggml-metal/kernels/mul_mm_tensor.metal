@@ -54,16 +54,6 @@ kernel void kernel_cvt_f32_f16_2d(
     d4[i4] = half4(s4[i4]);
 }
 
-// Fast coalesced float4 zeroing for GGML_METAL_FUSED_MMID_REDUCE=1 (zeroes [ne0, ne1] moe_out before atomic adds)
-kernel void kernel_zero_f32_4(
-        constant uint64_t & n4,
-        device float4 * dst,
-        uint tid [[thread_position_in_grid]]) {
-    if ((uint64_t) tid < n4) {
-        dst[tid] = float4(0.0f);
-    }
-}
-
 // each block_q contains 16*nl weights
 template<
     typename SA, typename block_q, short nl,

@@ -47,8 +47,10 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
+    const char * e = getenv("GGML_METAL_MMID_MIN");
+    const int64_t min_ne21 = (e && atoi(e) > 0) ? atoi(e) : 32;
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= min_ne21;
 }
 
 // the most src1 rows of the few-row MMA kernels

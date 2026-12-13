@@ -1,5 +1,15 @@
 #include "common.h"
 
+// Fast coalesced float4 zeroing for fused MMID reduce (zeroes [ne0, ne1] moe_out before atomic adds)
+kernel void kernel_zero_f32_4(
+        constant uint64_t & n4,
+        device float4 * dst,
+        uint tid [[thread_position_in_grid]]) {
+    if ((uint64_t) tid < n4) {
+        dst[tid] = float4(0.0f);
+    }
+}
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,

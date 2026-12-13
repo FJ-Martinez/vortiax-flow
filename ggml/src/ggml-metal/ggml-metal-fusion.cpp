@@ -1180,8 +1180,11 @@ static bool ggml_metal_fusion_check_mmid_swiglu(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(nodes);
-    const char * env = getenv("GGML_METAL_FUSED_MMID_GLU");
-    if (!ggml_metal_extra_fusion_enabled() || env == nullptr || atoi(env) == 0) {
+    const char * env_mm  = getenv("GGML_METAL_FUSED_MMID_GLU");
+    const char * env_grp = getenv("GGML_METAL_MV_ID_GRP_GLU");
+    const bool en_mm  = env_mm  != nullptr && atoi(env_mm)  != 0;
+    const bool en_grp = env_grp != nullptr && atoi(env_grp) != 0;
+    if (!ggml_metal_extra_fusion_enabled() || (!en_mm && !en_grp)) {
         return false;
     }
 
@@ -1251,14 +1254,16 @@ static bool ggml_metal_fusion_check_mmid_swiglu(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!ggml_metal_op_mul_mat_id_use_mm(mmid, true)) {
+        const bool use_mm  = ggml_metal_op_mul_mat_id_use_mm(mmid, true);
+        const bool use_grp = !use_mm && ggml_metal_op_mul_mat_id_use_mv_grp(mmid, 1);
+        if (!((use_mm && en_mm) || (use_grp && en_grp))) {
             return false;
         }
         if (!mmid->data || !glu->data || !mmid->buffer || !glu->buffer) {
             return false;
         }
-        // ensure glu does not overlap mmid's full allocation (including extra_tpe + extra_ids tail)
-        if (mmid->buffer == glu->buffer) {
+        // ensure glu does not overlap mmid's full allocation (including extra_tpe + extra_ids tail) when using mm_id
+        if (use_mm && mmid->buffer == glu->buffer) {
             const int64_t m_start = (int64_t) mmid->data;
             const int64_t m_end   = m_start + ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
             const int64_t g_start = (int64_t) glu->data;
@@ -1291,9 +1296,11 @@ static bool ggml_metal_fusion_check_mmid_reduce(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(nodes);
-    const char * env = getenv("GGML_METAL_FUSED_MMID_REDUCE");
-    const int env_val = env ? atoi(env) : 0;
-    if (!ggml_metal_extra_fusion_enabled() || env_val == 0) {
+    const char * env_mm  = getenv("GGML_METAL_FUSED_MMID_REDUCE");
+    const char * env_grp = getenv("GGML_METAL_MV_ID_GRP_REDUCE");
+    const int env_val = env_mm ? atoi(env_mm) : 0;
+    const bool en_grp = env_grp != nullptr && atoi(env_grp) != 0;
+    if (!ggml_metal_extra_fusion_enabled() || (env_val == 0 && !en_grp)) {
         return false;
     }
 
@@ -1351,7 +1358,11 @@ static bool ggml_metal_fusion_check_mmid_reduce(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!ggml_metal_op_mul_mat_id_use_mm(mmid, true) || (env_val != 2 && mmid->ne[2] < 64)) {
+        const bool use_mm  = ggml_metal_op_mul_mat_id_use_mm(mmid, true);
+        const bool use_grp = !use_mm && ggml_metal_op_mul_mat_id_use_mv_grp(mmid, 2);
+        const bool ok_mm   = use_mm && env_val != 0 && (env_val == 2 || mmid->ne[2] >= 64);
+        const bool ok_grp  = use_grp && en_grp;
+        if (!ok_mm && !ok_grp) {
             return false;
         }
         if (!mmid->data || !mmid->buffer || !mmid->src[0]->data || !mmid->src[1]->data ||
@@ -1362,8 +1373,8 @@ static bool ggml_metal_fusion_check_mmid_reduce(
         if (!bd || ggml_metal_buffer_get_id((ggml_metal_buffer_t) bd->context, match.dst).offs % 16 != 0) {
             return false;
         }
-        // dst may alias mmid's elided body, but must NOT overlap mmid's extra_tpe + extra_ids tail
-        if (mmid->buffer == match.dst->buffer) {
+        // dst may alias mmid's elided body, but must NOT overlap mmid's extra_tpe + extra_ids tail when using mm_id
+        if (ok_mm && mmid->buffer == match.dst->buffer) {
             const int64_t t_start = (int64_t) mmid->data + (int64_t) ggml_nbytes(mmid);
             const int64_t t_end   = (int64_t) mmid->data + (int64_t) ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
             const int64_t d_start = (int64_t) match.dst->data;
