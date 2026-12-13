@@ -258,10 +258,11 @@ typedef decltype(kernel_fused_add_rms_norm_mul_impl<float4, 1>) kernel_fused_add
 template [[host_name("kernel_fused_add_rms_norm_mul_f32_4_a1")]] kernel kernel_fused_add_rms_norm_mul_t kernel_fused_add_rms_norm_mul_impl<float4, 1>;
 template [[host_name("kernel_fused_add_rms_norm_mul_f32_4_a2")]] kernel kernel_fused_add_rms_norm_mul_t kernel_fused_add_rms_norm_mul_impl<float4, 2>;
 
-// Fused DSV4_HC_POST (nocomb) + RMS_NORM + MUL (GGML_METAL_FUSION_HC_POST_NORM):
+// Fused DSV4_HC_POST (nocomb) + RMS_NORM + MUL [+ CAST(F16)] (GGML_METAL_FUSION_HC_POST_NORM[_F16]):
 //   Grid: (hc=4, n_tokens, 1). Computes res_new = block_out * post_s + residual in float4 registers,
 //   writes res_new once to dstr, and normalizes + scales straight from registers with zero re-read of dstr.
-kernel void kernel_fused_hc_post_rms_norm_mul_f32_4(
+template <typename TY4>
+kernel void kernel_fused_hc_post_rms_norm_mul_impl(
         constant ggml_metal_kargs_hc_post_norm & args,
         device const char * srcx,
         device const char * srcr,
@@ -294,7 +295,7 @@ kernel void kernel_fused_hc_post_rms_norm_mul_f32_4(
     device const float4 * r4  = (device const float4 *) (srcr + s * args.nb_r1 + it * args.nb_r2);
     device       float4 * dr4 = (device       float4 *) (dstr + s * args.nb_dr1 + it * args.nb_dr2);
     device const float4 * w4  = (device const float4 *) (srcw + (s % args.ne_w1) * args.nb_w1);
-    device       float4 * y4  = (device       float4 *) (dsty + s * args.nb_y1 + it * args.nb_y2);
+    device       TY4    * y4  = (device       TY4    *) (dsty + s * args.nb_y1 + it * args.nb_y2);
 
     float4 reg_v[2];
     float sumf = 0.0f;
@@ -327,9 +328,13 @@ kernel void kernel_fused_hc_post_rms_norm_mul_f32_4(
     k = 0;
     for (int i00 = tpitg.x; i00 < args.n_embd_4; i00 += ntg.x, ++k) {
         const float4 v = (k < 2) ? reg_v[k] : dr4[i00];
-        y4[i00] = (v * scale) * w4[i00];
+        y4[i00] = TY4((v * scale) * w4[i00]);
     }
 }
+
+typedef decltype(kernel_fused_hc_post_rms_norm_mul_impl<float4>) kernel_fused_hc_post_rms_norm_mul_t;
+template [[host_name("kernel_fused_hc_post_rms_norm_mul_f32_4")]] kernel kernel_fused_hc_post_rms_norm_mul_t kernel_fused_hc_post_rms_norm_mul_impl<float4>;
+template [[host_name("kernel_fused_hc_post_rms_norm_mul_f16_4")]] kernel kernel_fused_hc_post_rms_norm_mul_t kernel_fused_hc_post_rms_norm_mul_impl<half4>;
 
 // Fused RMS_NORM + MUL(w) + SIGMOID(gate) + MUL (GGML_METAL_FUSION_NORM_GATED):
 //   Fast zero-barrier single-simdgroup path for head_dim=128 (ne00_4 == 32, ntg.x == 32),

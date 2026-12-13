@@ -6950,8 +6950,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         struct ggml_tensor  * weights,
         float                 scale,
         bool                  gated) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
-    GGML_ASSERT(weights->type == x->type);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16 || (gated && x->type == GGML_TYPE_F16));
+    GGML_ASSERT(weights->type == x->type || (gated && x->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32));
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -6970,7 +6970,7 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     }
     GGML_ASSERT(weights->ne[3] == 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, x->type, n_embd, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, weights->type, n_embd, n_tokens);
 
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, gated ? 1 : 0);

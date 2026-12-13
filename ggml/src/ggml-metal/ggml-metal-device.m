@@ -2574,7 +2574,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[2]);
         case GGML_OP_DSV4_HC_PRE:
             return has_simdgroup_reduction &&
-                op->src[0]->type == GGML_TYPE_F32 &&
+                (op->src[0]->type == GGML_TYPE_F32 ||
+                    (ggml_get_op_params_i32(op, 1) != 0 && op->src[0]->type == GGML_TYPE_F16)) &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->type         == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]) &&

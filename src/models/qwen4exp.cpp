@@ -406,6 +406,13 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), prescaled ? w_norm_s : w_norm);
+    // VX_HC_NORM_F16=1: store normed HC streams in F16 during prefill (nt >= 64), halving xn DRAM traffic
+    // across HC_POST_NORM (write), hc_down_inject (read), and HC_UP_PRE (read).
+    const char * e_hcf16 = getenv("VX_HC_NORM_F16");
+    if (e_hcf16 != nullptr && atoi(e_hcf16) != 0 &&
+            nt >= 64 && cparams.fused_dsv4_hc_pre && il >= 0 && w_down_inject != nullptr) {
+        xn = ggml_cast(ctx0, xn, GGML_TYPE_F16);
+    }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 

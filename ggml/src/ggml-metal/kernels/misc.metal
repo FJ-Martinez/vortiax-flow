@@ -1220,7 +1220,8 @@ kernel void kernel_dsv4_hc_pre_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
-kernel void kernel_dsv4_hc_pre_gated_f32(
+template <typename TX>
+kernel void kernel_dsv4_hc_pre_gated_impl(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
         device const char * gate,
@@ -1241,12 +1242,16 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     float result = 0.0f;
     FOR_UNROLL (int ih = 0; ih < FC_dsv4_hc_n_hc; ++ih) {
         const float g  = 1.0f/(1.0f + exp(-*(device const float *) (gb + ih*args.nb_w1)));
-        const float xv = *(device const float *) (xb + ih*args.nb_x1);
+        const float xv = (float) *(device const TX *) (xb + ih*args.nb_x1);
         result = fma(xv, g, result);
     }
 
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
+
+typedef decltype(kernel_dsv4_hc_pre_gated_impl<float>) kernel_dsv4_hc_pre_gated_t;
+template [[host_name("kernel_dsv4_hc_pre_gated_f32")]] kernel kernel_dsv4_hc_pre_gated_t kernel_dsv4_hc_pre_gated_impl<float>;
+template [[host_name("kernel_dsv4_hc_pre_gated_f16")]] kernel kernel_dsv4_hc_pre_gated_t kernel_dsv4_hc_pre_gated_impl<half>;
 
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,

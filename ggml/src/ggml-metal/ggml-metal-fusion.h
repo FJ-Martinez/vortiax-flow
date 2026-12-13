@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+#define GGML_METAL_FUSION_MAX 20
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -49,8 +49,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_TOPK_SIGMOID,  // SIGMOID + bias ADD + ARGSORT + GET_ROWS + norm (lfm2moe / DeepSeek-style routing)
     GGML_METAL_FUSION_AMAX_DIV,      // ABS + POOL_1D max + SCALE/LOG/CEIL/CLAMP/EXP + DIV (max-abs rescale of the expert down input)
     GGML_METAL_FUSION_MMID_SWIGLU,   // MUL_MAT_ID (merged gate+up) + VIEW + VIEW + GLU (SWIGLU)
-    GGML_METAL_FUSION_HC_POST_NORM,  // DSV4_HC_POST (nocomb) + RMS_NORM + MUL (updates residual & produces normed streams)
-    GGML_METAL_FUSION_HC_UP_PRE,     // MUL_MAT (q4_K hc_up) + RESHAPE(s) + DSV4_HC_PRE (gated)
+    GGML_METAL_FUSION_MMID_REDUCE,   // MUL_MAT_ID (down) + MUL(probs) + VIEWx8 + ADDx7 (atomic weighted reduction)
+    GGML_METAL_FUSION_HC_POST_NORM,     // DSV4_HC_POST (nocomb) + RMS_NORM + MUL (updates residual & produces normed streams)
+    GGML_METAL_FUSION_HC_POST_NORM_F16, // DSV4_HC_POST (nocomb) + RMS_NORM + MUL + CPY(F16) (normed streams directly in F16)
+    GGML_METAL_FUSION_HC_UP_PRE,        // MUL_MAT (q4_K hc_up) + RESHAPE(s) + DSV4_HC_PRE (gated)
     GGML_METAL_FUSION_CONCAT_SSM_CONV_SILU, // CONCAT(state, transpose(x)) + SSM_CONV + UNARY(SILU)
     GGML_METAL_FUSION_NORM_GATED,    // RMS_NORM + MUL(w) + [VIEW] + UNARY(SIGMOID) + MUL
 } ggml_metal_fusion_id;

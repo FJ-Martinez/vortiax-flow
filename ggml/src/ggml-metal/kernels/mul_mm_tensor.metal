@@ -33,6 +33,16 @@ kernel void kernel_cvt_f32_f16_2d(
     d4[i4] = half4(s4[i4]);
 }
 
+// Fast coalesced float4 zeroing for GGML_METAL_FUSED_MMID_REDUCE=1 (zeroes [ne0, ne1] moe_out before atomic adds)
+kernel void kernel_zero_f32_4(
+        constant uint64_t & n4,
+        device float4 * dst,
+        uint tid [[thread_position_in_grid]]) {
+    if ((uint64_t) tid < n4) {
+        dst[tid] = float4(0.0f);
+    }
+}
+
 // each block_q contains 16*nl weights
 template<
     typename SA, typename block_q, short nl,
@@ -56,14 +66,15 @@ struct mul_mm_tensor_dequant<SA, block_f8_e4m3, nl, dequantize_func, T0, T1> {
     }
 };
 
-// WR = 2 (GGML_METAL_MM_WIDE, 2026-12-12): tiles of 128 weight rows with 8 simdgroups instead of 64 rows with 4, so each
-//   threadgroup reads its 128 tokens of src1 for twice as many rows (half the src1 traffic of long prefill batches)
+// WR = 2 (GGML_METAL_MM_WIDE, 2026-12-12): tiles of 128 weight rows with 8 simdgroups instead of 64 rows with 4
+// WRN = 2 (GGML_METAL_MM_B_F16=2|3|4): tiles of 128 token columns along N (halves dequantization work & A weight traffic)
 // NK_MUL = 2 (GGML_METAL_MM_NK64): 64-col K tiles (halves threadgroup barriers)
 // STATIC_K = true: static K extent in matmul2d_descriptor when K % NK_TOTAL == 0 (no dynamic_extent or per-element K bounds)
+// DBUF = true: double-buffered threadgroup A tile (1 barrier per K step, overlaps NAX matmul with next-K dequant)
 template<
     typename SA, typename SB,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<SA>::type &),
-    typename T0, typename T1, short WR = 1, short NK_MUL = 1, bool STATIC_K = false>
+    typename T0, typename T1, short WR = 1, short NK_MUL = 1, bool STATIC_K = false, short WRN = 1, short NSG_MUL = 0, bool DBUF = false>
 kernel void kernel_mul_mm_tensor(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
@@ -97,10 +108,11 @@ kernel void kernel_mul_mm_tensor(
     const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
 
     // Tile dimensions
-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
+    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X * WRN;
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y * WR;
     constexpr int NK_CHUNK = N_MM_NK * NK_MUL;
     constexpr int NK_TOTAL = SZ_SIMDGROUP * NK_CHUNK;
+    constexpr int NSG = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y * (NSG_MUL > 0 ? NSG_MUL : WR);
 
     // Tile offsets in output matrix (optional 2D L2/SLC swizzle: sweep Y inner within SW column-tiles)
     uint gx = tgpig.x;
@@ -119,12 +131,12 @@ kernel void kernel_mul_mm_tensor(
     const int ra = (int) gy * NRA;
     const int rb = (int) gx * NRB;
 
-    // Threadgroup memory for dequantized A tile only
+    // Threadgroup memory for dequantized A tile only (double-buffered when DBUF == true)
     threadgroup SA * sa = (threadgroup SA *)(shmem);
 
     // Work-item count for A loading
     constexpr int A_WORK_ITEMS = NRA * NK_CHUNK;
-    constexpr int NUM_THREADS = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y * WR;
+    constexpr int NUM_THREADS = N_SIMDWIDTH * NSG;
 
 #if defined(GGML_METAL_HAS_BF16)
     constexpr bool use_lut = is_same<block_q, block_f8_e4m3>::value && (is_same<SA, half>::value || is_same<SA, bfloat>::value);
@@ -132,7 +144,7 @@ kernel void kernel_mul_mm_tensor(
     constexpr bool use_lut = is_same<SA, half>::value && is_same<block_q, block_f8_e4m3>::value;
 #endif
 
-    threadgroup SA * lut = (threadgroup SA *)(shmem + NRA*NK_TOTAL*sizeof(SA));
+    threadgroup SA * lut = (threadgroup SA *)(shmem + (DBUF ? 2 : 1)*NRA*NK_TOTAL*sizeof(SA));
     if (use_lut) {
         for (int i = tiitg; i < 256; i += NUM_THREADS) {
             lut[i] = (SA) f8_e4m3_to_fp32(i);
@@ -155,30 +167,23 @@ kernel void kernel_mul_mm_tensor(
         mpp::tensor_ops::matmul2d_descriptor(
             NRB, NRA, STATIC_K ? NK_TOTAL : static_cast<int>(dynamic_extent), false, true, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y * WR>> mm;
+        execution_simdgroups<NSG>> mm;
 
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
-    // Accumulate partial results over K dimension
-    for (int loop_k = 0; loop_k < K; loop_k += NK_TOTAL) {
-        // === PHASE 1: Dequantization of A into threadgroup memory ===
+    auto dequant_a_tile = [&](int loop_k, threadgroup SA * sa_buf) {
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
             const int row = work / NK_CHUNK;
             const int k_chunk = work % NK_CHUNK;
             const int k_pos = loop_k + k_chunk * 16;
             const short k_base = k_chunk * 16;
 
-            // Bounds check: skip device read if row is out of matrix bounds
             if (ra + row < M) {
                 if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
-                    // Element-wise reads when K is not aligned (nb01 not aligned for half4x4/float4x4).
-                    // MSL spec Table 2.5: half4x4 requires 8-byte alignment. When K is odd,
-                    // nb01 = K*2 is not 8-byte aligned, so odd-row pointers are misaligned.
-                    // Mirrors the legacy kernel's existing guard.
                     device const T0 * row_ptr = (device const T0 *)(srcA + args.nb01 * (ra + row) + offset0);
 
                     FOR_UNROLL (short i = 0; i < 16; i++) {
-                        sa[row * NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? (SA) row_ptr[k_pos + i] : (SA)0;
+                        sa_buf[row * NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? (SA) row_ptr[k_pos + i] : (SA)0;
                     }
                 } else {
                     const int block_idx = k_pos / (16 * nl);
@@ -190,37 +195,65 @@ kernel void kernel_mul_mm_tensor(
                     mul_mm_tensor_dequant<SA, block_q, nl, dequantize_func, T0, T1>::apply(row_ptr + block_idx, il, temp_a, lut);
 
                     if (STATIC_K || !FC_mul_mm_bc_inp) {
-                        threadgroup vec<SA, 4> * sa4 = (threadgroup vec<SA, 4> *) (sa + row * NK_TOTAL + k_base);
+                        threadgroup vec<SA, 4> * sa4 = (threadgroup vec<SA, 4> *) (sa_buf + row * NK_TOTAL + k_base);
                         sa4[0] = temp_a[0];
                         sa4[1] = temp_a[1];
                         sa4[2] = temp_a[2];
                         sa4[3] = temp_a[3];
                     } else {
                         FOR_UNROLL (short i = 0; i < 16; i++) {
-                            // Zero-pad A for K positions beyond valid range (handles partial K iterations)
-                            sa[row * NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
+                            sa_buf[row * NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
                         }
                     }
                 }
             } else {
-                // Zero-pad rows beyond matrix bounds
-                threadgroup vec<SA, 4> * sa4 = (threadgroup vec<SA, 4> *) (sa + row * NK_TOTAL + k_base);
+                threadgroup vec<SA, 4> * sa4 = (threadgroup vec<SA, 4> *) (sa_buf + row * NK_TOTAL + k_base);
                 const vec<SA, 4> z = vec<SA, 4>(0);
                 sa4[0] = z; sa4[1] = z; sa4[2] = z; sa4[3] = z;
             }
         }
+    };
 
+    if (DBUF) {
+        threadgroup SA * sa0 = sa;
+        threadgroup SA * sa1 = sa + NRA * NK_TOTAL;
+        dequant_a_tile(0, sa0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // === PHASE 2: Tensor matmul ===
-        const int kExt = STATIC_K ? NK_TOTAL : min(NK_TOTAL, K - loop_k);
+        int buf = 0;
+        for (int loop_k = 0; loop_k < K; loop_k += NK_TOTAL) {
+            threadgroup SA * cur_sa  = (buf == 0) ? sa0 : sa1;
+            threadgroup SA * next_sa = (buf == 0) ? sa1 : sa0;
+            const int kExt = STATIC_K ? NK_TOTAL : min(NK_TOTAL, K - loop_k);
 
-        auto tAv = tensor(sa, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK_TOTAL}));
-        auto tBv = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(kExt, N - rb), array<int, 2>({1, strideB}));
+            auto tAv = tensor(cur_sa, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK_TOTAL}));
+            auto tBv = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(kExt, N - rb), array<int, 2>({1, strideB}));
 
-        mm.run(tBv, tAv, cT);
+            mm.run(tBv, tAv, cT);
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (loop_k + NK_TOTAL < K) {
+                dequant_a_tile(loop_k + NK_TOTAL, next_sa);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            buf ^= 1;
+        }
+    } else {
+        // Accumulate partial results over K dimension
+        for (int loop_k = 0; loop_k < K; loop_k += NK_TOTAL) {
+            dequant_a_tile(loop_k, sa);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // === PHASE 2: Tensor matmul ===
+            const int kExt = STATIC_K ? NK_TOTAL : min(NK_TOTAL, K - loop_k);
+
+            auto tAv = tensor(sa, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK_TOTAL}));
+            auto tBv = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(kExt, N - rb), array<int, 2>({1, strideB}));
+
+            mm.run(tBv, tAv, cT);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     // Store result tile to output matrix (with batch offset)
@@ -343,7 +376,8 @@ kernel void kernel_mul_mm_tensor_hc260_q8_0_f32(
 // Fused hc_*_up (q4_K MUL_MAT [K->hc*n_embd]) + DSV4_HC_PRE (sigmoid gate & stream mean):
 //   Computes W_up[h] @ lo one stream h at a time in 64x64 tiles (16 KB shmem), applies sigmoid(gate) * xn[h]
 //   directly in registers, and writes mixed [n_embd, N]. Eliminates the entire 92 MB gate DRAM round-trip.
-kernel void kernel_mul_mm_tensor_hc_up_pre_q4_K_f32(
+template <typename TX>
+kernel void kernel_mul_mm_tensor_hc_up_pre_q4_K_impl(
         constant ggml_metal_kargs_mul_mm_hc_up_pre & args,
         device const char * srcA,
         device const char * srcB,
@@ -421,7 +455,7 @@ kernel void kernel_mul_mm_tensor_hc_up_pre_q4_K_f32(
             if (jj < tileN) {
                 const float4 g  = ((threadgroup float4 *) (sc + jj * NRA))[col4];
                 const float4 sg = 1.0f / (1.0f + exp(-g));
-                const float4 xv = ((device const float4 *) (srcX + (uint64_t)(rb + jj) * args.nb_x2 + (uint64_t) h * args.nb_x1 + (uint64_t) ra * sizeof(float)))[col4];
+                const float4 xv = float4(((device const vec<TX, 4> *) (srcX + (uint64_t)(rb + jj) * args.nb_x2 + (uint64_t) h * args.nb_x1 + (uint64_t) ra * sizeof(TX)))[col4]);
                 acc[r] = fma(xv, sg, acc[r]);
             }
         }
@@ -436,6 +470,10 @@ kernel void kernel_mul_mm_tensor_hc_up_pre_q4_K_f32(
         }
     }
 }
+
+typedef decltype(kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<float>) kernel_mul_mm_tensor_hc_up_pre_q4_K_t;
+template [[host_name("kernel_mul_mm_tensor_hc_up_pre_q4_K_f32")]] kernel kernel_mul_mm_tensor_hc_up_pre_q4_K_t kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<float>;
+template [[host_name("kernel_mul_mm_tensor_hc_up_pre_q4_K_f16")]] kernel kernel_mul_mm_tensor_hc_up_pre_q4_K_t kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<half>;
 
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>
@@ -493,19 +531,20 @@ kernel void kernel_mul_mm_tensor_direct(
     cT.store(tD);
 }
 
-template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
-kernel void kernel_mul_mm_id_tensor(
+template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1, bool REDUCE>
+inline void mul_mm_id_tensor_body(
         constant ggml_metal_kargs_mul_mm_id & args,
         device const char * src0,
         device const char * src1,
         device const char * htpe,
         device const char * hids,
         device       char * dst,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+        device const float * weights,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiitg,
+        ushort tiisg,
+        ushort sgitg) {
     using S0_4x4 = typename value_type_4x4<S0>::type;
     using S0_8x8 = typename value_type_8x8<S0>::type;
     using S1_2x4 = typename value_type_2x4<S1>::type;
@@ -747,22 +786,68 @@ kernel void kernel_mul_mm_id_tensor(
         const short ide = id % args.ne20;
         const int   idt = id / args.ne20;
 
-        device float  * D  = (device float  *) dst + r0 + (uint64_t) ide*args.ne0 + (uint64_t) idt*args.ne1*args.ne0;
-        device float4 * D4 = (device float4 *) D;
-
         threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
-        threadgroup float4 * C4 = (threadgroup float4 *) C;
 
-        int i = tiisg;
-        for (; i < nr0/4; i += 32) {
-            *(D4 + i) = *(C4 + i);
-        }
+        if (REDUCE) {
+            const float w = weights[(uint64_t) idt * args.ne20 + ide];
+            device atomic<float> * DA = (device atomic<float> *) dst + r0 + (uint64_t) idt * args.ne0;
+            for (int i = tiisg; i < nr0; i += 32) {
+                atomic_fetch_add_explicit(DA + i, C[i] * w, memory_order_relaxed);
+            }
+        } else {
+            device float  * D  = (device float  *) dst + r0 + (uint64_t) ide*args.ne0 + (uint64_t) idt*args.ne1*args.ne0;
+            device float4 * D4 = (device float4 *) D;
+            threadgroup float4 * C4 = (threadgroup float4 *) C;
 
-        i = (4*(nr0/4)) + tiisg;
-        for (; i < nr0; i += 32) {
-            *(D + i) = *(C + i);
+            int i = tiisg;
+            for (; i < nr0/4; i += 32) {
+                *(D4 + i) = *(C4 + i);
+            }
+
+            i = (4*(nr0/4)) + tiisg;
+            for (; i < nr0; i += 32) {
+                *(D + i) = *(C + i);
+            }
         }
     }
+}
+
+template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+kernel void kernel_mul_mm_id_tensor(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * htpe,
+        device const char * hids,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    mul_mm_id_tensor_body<S0, S1, block_q, nl, dequantize_func, T0, T1, false>(
+            args, src0, src1, htpe, hids, dst, nullptr, shmem, tgpig, tiitg, tiisg, sgitg);
+}
+
+// Fused ffn_moe_down (MUL_MAT_ID) + weighted MOE_REDUCE (GGML_METAL_FUSION_MMID_REDUCE):
+//   Scales each expert row by weights[tok, ide] directly from shmem and atomically accumulates into
+//   zeroed [ne0, T] dst (23 MB, fits in A20 SLC). Eliminates 184 MB down write + 207 MB MOE_REDUCE per layer.
+template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+kernel void kernel_mul_mm_id_tensor_reduce(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * htpe,
+        device const char * hids,
+        device       char * dst,
+        device const float * weights,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    mul_mm_id_tensor_body<S0, S1, block_q, nl, dequantize_func, T0, T1, true>(
+            args, src0, src1, htpe, hids, dst, weights, shmem, tgpig, tiitg, tiisg, sgitg);
 }
 
 // Fused MoE gate_up + SwiGLU tensor kernel (GGML_METAL_FUSION_MMID_SWIGLU):
@@ -1170,6 +1255,18 @@ template [[host_name("kernel_mul_mm_tensor_w2k64_q8_0_f16")]] kernel mul_mm_tens
 template [[host_name("kernel_mul_mm_tensor_w2k64_q4_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, half, 2, 2, true>;
 template [[host_name("kernel_mul_mm_tensor_w2k64_q5_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, half, 2, 2, true>;
 template [[host_name("kernel_mul_mm_tensor_w2k64_q6_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, half, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2_q8_0_f16")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q8_0,    2,     dequantize_q8_0,    float, half, 1, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2_q4_K_f16")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, half, 1, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2_q5_K_f16")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, half, 1, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2_q6_K_f16")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, half, 1, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2s4_q8_0_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q8_0,    2,     dequantize_q8_0,    float, half, 1, 1, true, 2, 1, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2s4_q4_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, half, 1, 1, true, 2, 1, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2s4_q5_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, half, 1, 1, true, 2, 1, true>;
+template [[host_name("kernel_mul_mm_tensor_wn2s4_q6_K_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, half, 1, 1, true, 2, 1, true>;
+template [[host_name("kernel_mul_mm_tensor_w2n2_q8_0_f16")]]  kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q8_0,    2,     dequantize_q8_0,    float, half, 2, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_w2n2_q4_K_f16")]]  kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, half, 2, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_w2n2_q5_K_f16")]]  kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, half, 2, 1, true, 2, 2, true>;
+template [[host_name("kernel_mul_mm_tensor_w2n2_q6_K_f16")]]  kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, half, 2, 1, true, 2, 2, true>;
 template [[host_name("kernel_mul_mm_tensor_iq2_xxs_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float, half>;
 template [[host_name("kernel_mul_mm_tensor_iq2_xs_f16")]]  kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float, half>;
 template [[host_name("kernel_mul_mm_tensor_iq3_xxs_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float, half>;
@@ -1317,6 +1414,14 @@ template [[host_name("kernel_mul_mm_id_tensor_w2_iq2_xs_f32")]]  kernel mul_mm_i
 template [[host_name("kernel_mul_mm_id_tensor_w2_iq2_s_f32")]]   kernel mul_mm_id_tensor_w2_t kernel_mul_mm_id_tensor_w2<half, half, block_iq2_s,   QK_NL, dequantize_iq2_s,   float, float>;
 template [[host_name("kernel_mul_mm_id_tensor_w2_iq3_xxs_f32")]] kernel mul_mm_id_tensor_w2_t kernel_mul_mm_id_tensor_w2<half, half, block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float, float>;
 template [[host_name("kernel_mul_mm_id_tensor_w2_q4_K_f32")]]    kernel mul_mm_id_tensor_w2_t kernel_mul_mm_id_tensor_w2<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, float>;
+
+typedef decltype(kernel_mul_mm_id_tensor_reduce<half, half, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float, float>) mul_mm_id_tensor_reduce_t;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_iq2_xxs_f32")]] kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float, float>;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_iq2_xs_f32")]]  kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float, float>;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_iq2_s_f32")]]   kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_iq2_s,   QK_NL, dequantize_iq2_s,   float, float>;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_iq3_xxs_f32")]] kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float, float>;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_q4_K_f32")]]    kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, float>;
+template [[host_name("kernel_mul_mm_id_tensor_reduce_q8_0_f32")]]    kernel mul_mm_id_tensor_reduce_t kernel_mul_mm_id_tensor_reduce<half, half, block_q8_0,    2,     dequantize_q8_0,    float, float>;
 
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_id_tensor_f8_e4m3_bf16")]] kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<bfloat, bfloat, block_f8_e4m3, 2, dequantize_f8_e4m3, float, bfloat>;
