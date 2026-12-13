@@ -10288,6 +10288,7 @@ static void ggml_compute_forward_ssm_conv_f32(
     // src0 may be strided (a transposed view): element (i0, i1) of the window at i0*nb00 + i1*nb01
     const size_t nb00 = src0->nb[0];
     const size_t nb01 = src0->nb[1];
+    const int    dil  = ggml_get_op_params_i32(dst, 0) > 0 ? ggml_get_op_params_i32(dst, 0) : 1;
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10314,7 +10315,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += *(const float *) ((const char *) s + i0*nb00 + i1*nb01) * c[i0 + i1*nc];
+                    sumf += *(const float *) ((const char *) s + (size_t) (i0 * dil) * nb00 + i1*nb01) * c[i0 + i1*nc];
                 }
                 x[i1] = sumf;
             }

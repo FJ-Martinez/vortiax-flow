@@ -13,6 +13,7 @@ constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 constant short   FC_mul_mm_id_ntile     [[function_constant(FC_MUL_MM + 8)]]; // tokens per tile of kernel_mul_mm_id_tensor: 32 or 64
 constant short   FC_mul_mm_swizzle      [[function_constant(FC_MUL_MM + 9)]]; // L2/SLC swizzle group width along N (0 = off, 1/2/4/8)
 constant bool    FC_mul_mm_id_swizzle   [[function_constant(FC_MUL_MM + 10)]]; // true: grid is (y, tile) so same expert tile stays hot in L2
+constant bool    FC_mul_mm_id_dbuf      [[function_constant(FC_MUL_MM + 11)]]; // true: double-buffered sa/sb in mul_mm_id_tensor (1 barrier/K-step)
 
 // Fast coalesced F32 -> F16 2D row converter for GGML_METAL_MM_B_F16=1 (ne00 % 4 == 0, nb11 % 16 == 0)
 kernel void kernel_cvt_f32_f16_2d(
@@ -475,6 +476,165 @@ typedef decltype(kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<float>) kernel_mul_mm_
 template [[host_name("kernel_mul_mm_tensor_hc_up_pre_q4_K_f32")]] kernel kernel_mul_mm_tensor_hc_up_pre_q4_K_t kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<float>;
 template [[host_name("kernel_mul_mm_tensor_hc_up_pre_q4_K_f16")]] kernel kernel_mul_mm_tensor_hc_up_pre_q4_K_t kernel_mul_mm_tensor_hc_up_pre_q4_K_impl<half>;
 
+// 8-simdgroup NRB=128, NK=64 double-buffered variant of hc_up_pre (GGML_METAL_HC_UP_PRE_N2=1, default on):
+//   - 256 threads load 64x64 half A tile (1 dequantize_q4_K/thread, 0 idle threads), double-buffered in 16 KB shmem
+//   - 4x fewer K-loop barriers (K=256 -> 4 steps x 1 barrier), 2x less q4_K dequant work, 2D L2/SLC swizzle (sw=2)
+//   - Two 64x64 matmul2d accumulators sharing tA, flushed sequentially through 16 KB sc (same 16 KB shmem budget)
+template <typename TX>
+kernel void kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_impl(
+        constant ggml_metal_kargs_mul_mm_hc_up_pre & args,
+        device const char * srcA,
+        device const char * srcB,
+        device const char * srcX,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tgpg  [[threadgroups_per_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int K = args.ne00;
+    const int N = args.ne1;
+
+    constexpr int NRA      = 64;
+    constexpr int NRB_HALF = 64;
+    constexpr int NRB      = 128;
+    constexpr int NK       = 64;
+
+    // 2D L2/SLC swizzle (sw=2 along N, same as wn2)
+    constexpr uint sw = 2;
+    const uint tid = tgpig.y * tgpg.x + tgpig.x;
+    const uint group_size = tgpg.y * sw;
+    const uint group_id = tid / group_size;
+    const uint rem = tid - group_id * group_size;
+    const uint x0 = group_id * sw;
+    const uint w_eff = min(sw, tgpg.x - x0);
+    const uint gy = rem / w_eff;
+    const uint gx = x0 + (rem - gy * w_eff);
+
+    const int ra = (int) gy * NRA;
+    const int rb = (int) gx * NRB;
+    const int tileN  = min(NRB, N - rb);
+    const int tileN0 = min(NRB_HALF, tileN);
+    const int tileN1 = max(0, tileN - NRB_HALF);
+
+    threadgroup half  * sa0 = (threadgroup half  *) shmem;             // 64*64*2 = 8 KB
+    threadgroup half  * sa1 = sa0 + NRA * NK;                          // 64*64*2 = 8 KB (16 KB total)
+    threadgroup float * sc  = (threadgroup float *) shmem;             // 64*64*4 = 16 KB (aliased)
+
+    device float * ptrB = (device float *) srcB;
+    const int strideB = args.nb11 / sizeof(float);
+
+    auto tA_decl = tensor(sa0,  dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK}));
+    auto tB_decl = tensor(ptrB, dextents<int32_t, 2>(K,  N),   array<int, 2>({1, strideB}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NRB_HALF, NRA, NK, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<8>> mm;
+
+    float4 acc0[4];
+    float4 acc1[4];
+    FOR_UNROLL (int r = 0; r < 4; ++r) {
+        acc0[r] = float4(0.0f);
+        acc1[r] = float4(0.0f);
+    }
+
+    // 256 threads: 16 rows x 16 float4s in epilogue, 64 rows x 4 16-elem chunks in dequant
+    const int col4    = tiitg & 15;
+    const int row0    = tiitg >> 4; // 0..15
+    const int a_row   = tiitg >> 2; // 0..63
+    const int k_chunk = tiitg & 3;  // 0..3
+
+    for (int h = 0; h < args.n_hc; ++h) {
+        auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB_decl), decltype(tA_decl), float>();
+        auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB_decl), decltype(tA_decl), float>();
+        device const block_q4_K * row_ptr = (device const block_q4_K *) (srcA + (uint64_t)(h * args.n_embd + ra + a_row) * args.nb01);
+
+        auto dequant_a = [&](int loop_k, threadgroup half * dst_sa) {
+            const int k_pos     = loop_k + k_chunk * 16;
+            const int block_idx = k_pos / (16 * QK_NL);
+            const short il      = (k_pos / 16) % QK_NL;
+            half4x4 temp_a;
+            dequantize_q4_K(row_ptr + block_idx, il, temp_a);
+            threadgroup half4 * sa4 = (threadgroup half4 *) (dst_sa + a_row * NK + k_chunk * 16);
+            sa4[0] = temp_a[0]; sa4[1] = temp_a[1]; sa4[2] = temp_a[2]; sa4[3] = temp_a[3];
+        };
+
+        dequant_a(0, sa0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int buf = 0;
+        for (int loop_k = 0; loop_k < K; loop_k += NK) {
+            threadgroup half * cur_sa  = (buf == 0) ? sa0 : sa1;
+            threadgroup half * next_sa = (buf == 0) ? sa1 : sa0;
+
+            auto tAv  = tensor(cur_sa, dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK}));
+            auto tBv0 = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(NK, tileN0), array<int, 2>({1, strideB}));
+            mm.run(tBv0, tAv, cT0);
+            if (tileN1 > 0) {
+                auto tBv1 = tensor(ptrB + loop_k + (rb + NRB_HALF) * strideB, dextents<int32_t, 2>(NK, tileN1), array<int, 2>({1, strideB}));
+                mm.run(tBv1, tAv, cT1);
+            }
+
+            if (loop_k + NK < K) {
+                dequant_a(loop_k + NK, next_sa);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            buf ^= 1;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tC0 = tensor(sc, dextents<int32_t, 2>(NRA, tileN0), array<int, 2>({1, NRA}));
+        cT0.store(tC0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (int r = 0; r < 4; ++r) {
+            const int jj = row0 + 16 * r;
+            if (jj < tileN0) {
+                const float4 g  = ((threadgroup float4 *) (sc + jj * NRA))[col4];
+                const float4 sg = 1.0f / (1.0f + exp(-g));
+                const float4 xv = float4(((device const vec<TX, 4> *) (srcX + (uint64_t)(rb + jj) * args.nb_x2 + (uint64_t) h * args.nb_x1 + (uint64_t) ra * sizeof(TX)))[col4]);
+                acc0[r] = fma(xv, sg, acc0[r]);
+            }
+        }
+
+        if (tileN1 > 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tC1 = tensor(sc, dextents<int32_t, 2>(NRA, tileN1), array<int, 2>({1, NRA}));
+            cT1.store(tC1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (int r = 0; r < 4; ++r) {
+                const int jj = row0 + 16 * r;
+                if (jj < tileN1) {
+                    const float4 g  = ((threadgroup float4 *) (sc + jj * NRA))[col4];
+                    const float4 sg = 1.0f / (1.0f + exp(-g));
+                    const float4 xv = float4(((device const vec<TX, 4> *) (srcX + (uint64_t)(rb + NRB_HALF + jj) * args.nb_x2 + (uint64_t) h * args.nb_x1 + (uint64_t) ra * sizeof(TX)))[col4]);
+                    acc1[r] = fma(xv, sg, acc1[r]);
+                }
+            }
+        }
+
+        if (h + 1 < args.n_hc) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    FOR_UNROLL (int r = 0; r < 4; ++r) {
+        const int jj = row0 + 16 * r;
+        if (jj < tileN0) {
+            ((device float4 *) (dst + (uint64_t)(rb + jj) * args.nb_d1 + (uint64_t) ra * sizeof(float)))[col4] = args.scale * acc0[r];
+        }
+        if (jj < tileN1) {
+            ((device float4 *) (dst + (uint64_t)(rb + NRB_HALF + jj) * args.nb_d1 + (uint64_t) ra * sizeof(float)))[col4] = args.scale * acc1[r];
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_impl<float>) kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_t;
+template [[host_name("kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_f32")]] kernel kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_t kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_impl<float>;
+template [[host_name("kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_f16")]] kernel kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_t kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_impl<half>;
+
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>
 kernel void kernel_mul_mm_tensor_direct(
@@ -665,7 +825,76 @@ inline void mul_mm_id_tensor_body(
     auto cT2 = mm.get_destination_cooperative_tensor<decltype(tB2), decltype(tA), float>();
     auto cT3 = mm.get_destination_cooperative_tensor<decltype(tB3), decltype(tA), float>();
 
-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+    if (FC_mul_mm_id_dbuf && !use_lut && !FC_mul_mm_bc_inp && NR1 == 64) {
+        // Double-buffered sa+sb in 16 KB (exact same budget as sc): 1 barrier/K-step, overlaps NAX with dequant + src1 gather
+        constexpr size_t SA_BYTES = NR0 * NK * sizeof(S0);
+        constexpr size_t SB_BYTES = 64  * NK * sizeof(S1);
+        threadgroup S0 * sa1 = (threadgroup S0 *)(shmem + SA_BYTES + SB_BYTES);
+        threadgroup S1 * sb1 = (threadgroup S1 *)(shmem + 2*SA_BYTES + SB_BYTES);
+
+        auto tA1   = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa1,               dextents<int32_t, 2>(NK, NR0));
+        auto tB0_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1,               dextents<int32_t, 2>(NK, NR1H));
+        auto tB1_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 +   NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+        auto tB2_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 + 2*NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+        auto tB3_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 + 3*NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+
+        const short sx = (tiitg % NL1);
+        const short sy = (tiitg / NL1) / 8;
+        const short ly = (tiitg / NL1) % 8;
+        const int sa_off  = (tiitg / NL0) * NK + 16 * il0;
+        const int sb_off0 = NK * (8 * sy + ly) + 8 * sx;
+        const int sb_off1 = NK * (32 + 8 * sy + ly) + 8 * sx;
+
+        auto load_tile = [&](threadgroup S0 * dst_sa, threadgroup S1 * dst_sb) {
+            S0_4x4 temp_a;
+            mul_mm_tensor_dequant<S0, block_q, nl, dequantize_func, T0, T1>::apply(x, il, temp_a, lut);
+            const S1_2x4 temp_b0 = (S1_2x4)(*((device const T1_2x4 *) y));
+            const S1_2x4 temp_b1 = has_q2 ? (S1_2x4)(*((device const T1_2x4 *) y_b)) : S1_2x4(0);
+
+            threadgroup vec<S0, 4> * sa4 = (threadgroup vec<S0, 4> *) (dst_sa + sa_off);
+            sa4[0] = temp_a[0];
+            sa4[1] = temp_a[1];
+            sa4[2] = temp_a[2];
+            sa4[3] = temp_a[3];
+
+            *(threadgroup S1_2x4 *)(dst_sb + sb_off0) = temp_b0;
+            if (has_q2) {
+                *(threadgroup S1_2x4 *)(dst_sb + sb_off1) = temp_b1;
+            }
+
+            il = (il + 2 < nl) ? il + 2 : il % 2;
+            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+            y   += NK;
+            y_b += NK;
+        };
+
+        load_tile(sa, sb);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int buf = 0;
+        for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+            if (buf == 0) {
+                auto sA  = tA.slice(0, 0);
+                auto sB0 = tB0.slice(0, 0);
+                mm.run(sB0, sA, cT0);
+                if (has_hi) { auto sB1 = tB1.slice(0, 0); mm.run(sB1, sA, cT1); }
+                if (has_q2) { auto sB2 = tB2.slice(0, 0); mm.run(sB2, sA, cT2); }
+                if (has_q3) { auto sB3 = tB3.slice(0, 0); mm.run(sB3, sA, cT3); }
+            } else {
+                auto sA  = tA1.slice(0, 0);
+                auto sB0 = tB0_1.slice(0, 0);
+                mm.run(sB0, sA, cT0);
+                if (has_hi) { auto sB1 = tB1_1.slice(0, 0); mm.run(sB1, sA, cT1); }
+                if (has_q2) { auto sB2 = tB2_1.slice(0, 0); mm.run(sB2, sA, cT2); }
+                if (has_q3) { auto sB3 = tB3_1.slice(0, 0); mm.run(sB3, sA, cT3); }
+            }
+            if (loop_k + NK < args.ne00) {
+                load_tile(buf == 0 ? sa1 : sa, buf == 0 ? sb1 : sb);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            buf ^= 1;
+        }
+    } else for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -939,42 +1168,104 @@ kernel void kernel_mul_mm_id_tensor_swiglu(
     auto cT3 = mm.get_destination_cooperative_tensor<decltype(tB3), decltype(tA), float>();
 
     short il = il0;
-    threadgroup vec<S0, 4> * sa4 = (threadgroup vec<S0, 4> *) (sa + lr0_raw * NK + 16 * il0);
-    threadgroup S1_2x4     * sb8 = (threadgroup S1_2x4     *) (sb + row1 * NK + col1);
+    const int sa_off = lr0_raw * NK + 16 * il0;
+    const int sb_off = row1 * NK + col1;
 
-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
-        S0_4x4 temp_a;
-        dequantize_func(x, il, temp_a);
+    if (FC_mul_mm_id_dbuf && NR1 == 64) {
+        // Double-buffered sa+sb in 24 KB: 1 barrier/K-step, overlaps NAX with iq2 dequant + src1 gather
+        constexpr size_t SA_BYTES = NR0 * NK * sizeof(S0);
+        constexpr size_t SB_BYTES = 64  * NK * sizeof(S1);
+        threadgroup S0 * sa1 = (threadgroup S0 *)(shmem + SA_BYTES + SB_BYTES);
+        threadgroup S1 * sb1 = (threadgroup S1 *)(shmem + 2*SA_BYTES + SB_BYTES);
 
+        auto tA1   = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa1,               dextents<int32_t, 2>(NK, NR0));
+        auto tB0_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1,               dextents<int32_t, 2>(NK, NR1H));
+        auto tB1_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 +   NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+        auto tB2_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 + 2*NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+        auto tB3_1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb1 + 3*NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+
+        auto load_tile = [&](threadgroup S0 * dst_sa, threadgroup S1 * dst_sb) {
+            S0_4x4 temp_a;
+            dequantize_func(x, il, temp_a);
+            const S1_2x4 temp_b = valid1 ? (S1_2x4)(*((device const T1_2x4 *) y)) : S1_2x4(0);
+
+            threadgroup vec<S0, 4> * sa4 = (threadgroup vec<S0, 4> *) (dst_sa + sa_off);
+            sa4[0] = temp_a[0];
+            sa4[1] = temp_a[1];
+            sa4[2] = temp_a[2];
+            sa4[3] = temp_a[3];
+            *(threadgroup S1_2x4 *) (dst_sb + sb_off) = temp_b;
+
+            il = (il + 2 < nl) ? il + 2 : il % 2;
+            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+            y += NK;
+        };
+
+        load_tile(sa, sb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        sa4[0] = temp_a[0];
-        sa4[1] = temp_a[1];
-        sa4[2] = temp_a[2];
-        sa4[3] = temp_a[3];
-
-        *sb8 = valid1 ? (S1_2x4)(*((device const T1_2x4 *) y)) : S1_2x4(0);
-
-        il = (il + 2 < nl) ? il + 2 : il % 2;
-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
-        y += NK;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto sA  = tA.slice(0, 0);
-        auto sB0 = tB0.slice(0, 0);
-        mm.run(sB0, sA, cT0);
-        if (has_hi) {
-            auto sB1 = tB1.slice(0, 0);
-            mm.run(sB1, sA, cT1);
+        int buf = 0;
+        for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+            if (buf == 0) {
+                auto sA  = tA.slice(0, 0);
+                auto sB0 = tB0.slice(0, 0);
+                mm.run(sB0, sA, cT0);
+                if (has_hi) { auto sB1 = tB1.slice(0, 0); mm.run(sB1, sA, cT1); }
+                if (has_q2) { auto sB2 = tB2.slice(0, 0); mm.run(sB2, sA, cT2); }
+                if (has_q3) { auto sB3 = tB3.slice(0, 0); mm.run(sB3, sA, cT3); }
+            } else {
+                auto sA  = tA1.slice(0, 0);
+                auto sB0 = tB0_1.slice(0, 0);
+                mm.run(sB0, sA, cT0);
+                if (has_hi) { auto sB1 = tB1_1.slice(0, 0); mm.run(sB1, sA, cT1); }
+                if (has_q2) { auto sB2 = tB2_1.slice(0, 0); mm.run(sB2, sA, cT2); }
+                if (has_q3) { auto sB3 = tB3_1.slice(0, 0); mm.run(sB3, sA, cT3); }
+            }
+            if (loop_k + NK < args.ne00) {
+                load_tile(buf == 0 ? sa1 : sa, buf == 0 ? sb1 : sb);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            buf ^= 1;
         }
-        if (has_q2) {
-            auto sB2 = tB2.slice(0, 0);
-            mm.run(sB2, sA, cT2);
-        }
-        if (has_q3) {
-            auto sB3 = tB3.slice(0, 0);
-            mm.run(sB3, sA, cT3);
+    } else {
+        threadgroup vec<S0, 4> * sa4 = (threadgroup vec<S0, 4> *) (sa + sa_off);
+        threadgroup S1_2x4     * sb8 = (threadgroup S1_2x4     *) (sb + sb_off);
+
+        for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+            S0_4x4 temp_a;
+            dequantize_func(x, il, temp_a);
+            // Hoist scattered src1 gather before barrier 1 to overlap DRAM latency with dequant & previous NAX
+            const S1_2x4 temp_b = valid1 ? (S1_2x4)(*((device const T1_2x4 *) y)) : S1_2x4(0);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            sa4[0] = temp_a[0];
+            sa4[1] = temp_a[1];
+            sa4[2] = temp_a[2];
+            sa4[3] = temp_a[3];
+            *sb8 = temp_b;
+
+            il = (il + 2 < nl) ? il + 2 : il % 2;
+            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+            y += NK;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto sA  = tA.slice(0, 0);
+            auto sB0 = tB0.slice(0, 0);
+            mm.run(sB0, sA, cT0);
+            if (has_hi) {
+                auto sB1 = tB1.slice(0, 0);
+                mm.run(sB1, sA, cT1);
+            }
+            if (has_q2) {
+                auto sB2 = tB2.slice(0, 0);
+                mm.run(sB2, sA, cT2);
+            }
+            if (has_q3) {
+                auto sB3 = tB3.slice(0, 0);
+                mm.run(sB3, sA, cT3);
+            }
         }
     }
 
@@ -1105,6 +1396,7 @@ kernel void kernel_mul_mm_id_tensor_w2(
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         S0_4x4 temp_a;
         dequantize_func(x, il, temp_a);
+        const S1_2x4 temp_b = valid1 ? (S1_2x4)(*((device const T1_2x4 *) y)) : S1_2x4(0);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1112,8 +1404,7 @@ kernel void kernel_mul_mm_id_tensor_w2(
         sa4[1] = temp_a[1];
         sa4[2] = temp_a[2];
         sa4[3] = temp_a[3];
-
-        *sb8 = valid1 ? (S1_2x4)(*((device const T1_2x4 *) y)) : S1_2x4(0);
+        *sb8 = temp_b;
 
         il = (il + 2 < nl) ? il + 2 : il % 2;
         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;

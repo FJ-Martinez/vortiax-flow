@@ -974,12 +974,14 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
                 }
             }
 
+            const int32_t dil = ggml_get_op_params_i32(conv, 0) > 0 ? ggml_get_op_params_i32(conv, 0) : 1;
             ggml_metal_kargs_ssm_conv_direct args = {
                 /*.channels   =*/ (int32_t) x->ne[0],
                 /*.channels_4 =*/ (int32_t) (x->ne[0] / 4),
                 /*.n_tokens   =*/ (int32_t) x->ne[1],
                 /*.n_seqs     =*/ (int32_t) x->ne[2],
                 /*.state_cols =*/ (int32_t) st->ne[0],
+                /*.dil        =*/ dil,
                 /*.nb_s1      =*/ st->nb[1],
                 /*.nb_s2      =*/ st->nb[2],
                 /*.nb_x1      =*/ x->nb[1],
@@ -2548,6 +2550,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    const int32_t dil = ggml_get_op_params_i32(op, 0) > 0 ? ggml_get_op_params_i32(op, 0) : 1;
+
     ggml_metal_kargs_ssm_conv args = {
         /*.ne00 =*/ ne00,
         /*.ne01 =*/ ne01,
@@ -2564,6 +2568,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         /*.nb0  =*/ nb0,
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
+        /*.dil  =*/ dil,
     };
 
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : op);
@@ -2571,10 +2576,10 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
     const bool use_batched = (ne1 > 1);
 
-    // strided window (transposed view, VX_CONV_VIEW): one thread per (row, token); GGML_METAL_SSM_CONV_SMALL=1 also takes
-    //   it for contiguous batches of 2-4 tokens (the batched kernel runs 2-thread threadgroups there)
+    // strided window (transposed view, VX_CONV_VIEW) or dilated conv (dil > 1): one thread per (row, token);
+    //   GGML_METAL_SSM_CONV_SMALL=1 also takes it for contiguous batches of 2-4 tokens
     static const bool small_strided = getenv("GGML_METAL_SSM_CONV_SMALL") != nullptr && atoi(getenv("GGML_METAL_SSM_CONV_SMALL")) != 0;
-    const bool strided = nb00 != sizeof(float) || nb01 != (uint64_t) ne00*sizeof(float) || (small_strided && ne1 >= 2 && ne1 <= 4);
+    const bool strided = dil > 1 || nb00 != sizeof(float) || nb01 != (uint64_t) ne00*sizeof(float) || (small_strided && ne1 >= 2 && ne1 <= 4);
 
     if (strided) {
         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_strided(lib, op, (int32_t) ne10, use_silu);
@@ -3829,7 +3834,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                     /*.scale  =*/ ggml_get_op_params_f32(pre, 0),
                 };
 
-                auto pipeline = ggml_metal_library_get_pipeline_fused_hc_up_pre(lib, x->type == GGML_TYPE_F16);
+                const char * e_n2 = getenv("GGML_METAL_HC_UP_PRE_N2");
+                const bool use_n2 = (e_n2 == nullptr || atoi(e_n2) != 0) && (ne00 % 64 == 0) && (ne1 >= 64);
+                auto pipeline = ggml_metal_library_get_pipeline_fused_hc_up_pre(lib, x->type == GGML_TYPE_F16, use_n2);
                 ggml_metal_encoder_set_pipeline(enc, pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
@@ -3837,7 +3844,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),          3);
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre),        4);
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
-                ggml_metal_encoder_dispatch_threadgroups(enc, (ne1 + 63)/64, (int) (x->ne[0] / 64), 1, 32, 4, 1);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne1 + pipeline.nr1 - 1)/pipeline.nr1, (int) (x->ne[0] / 64), 1, 32, pipeline.nsg, 1);
 
                 return n_hc;
             }

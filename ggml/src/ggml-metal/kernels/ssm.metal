@@ -93,10 +93,12 @@ kernel void kernel_ssm_conv_f32_f32_strided(
     device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
     device       float * x = (device       float *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
 
+    const uint64_t step = (uint64_t) args.dil * args.nb00;
+
     float sumf = 0.0f;
 
     FOR_UNROLL (int64_t i0 = 0; i0 < nc; ++i0) {
-        sumf += *((device const float *) (s + i0*args.nb00)) * c[i0];
+        sumf += *((device const float *) (s + i0*step)) * c[i0];
     }
 
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
@@ -126,13 +128,15 @@ kernel void kernel_ssm_conv_f32_f32_strided_4(
     device const float4 * c = (device const float4 *) ((device const char *) src1 + ir*args.nb11);
     device       float  * x = (device       float  *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
 
+    const uint64_t step = (uint64_t) args.dil * args.nb00;
+
     float sumf = 0.0f;
 
     FOR_UNROLL (int64_t i0 = 0; i0 < nc/4; ++i0) {
-        const float4 s4 = float4(*((device const float *) (s + (4*i0 + 0)*args.nb00)),
-                                 *((device const float *) (s + (4*i0 + 1)*args.nb00)),
-                                 *((device const float *) (s + (4*i0 + 2)*args.nb00)),
-                                 *((device const float *) (s + (4*i0 + 3)*args.nb00)));
+        const float4 s4 = float4(*((device const float *) (s + (4*i0 + 0)*step)),
+                                 *((device const float *) (s + (4*i0 + 1)*step)),
+                                 *((device const float *) (s + (4*i0 + 2)*step)),
+                                 *((device const float *) (s + (4*i0 + 3)*step)));
         sumf += dot(s4, c[i0]);
     }
 
@@ -277,7 +281,7 @@ kernel void kernel_ssm_conv_direct_silu_f32_4(
         if (t >= 0) {
             return ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
         }
-        const int col = t + 3; // 0, 1, 2
+        const int col = t + args.state_cols;
         const float v0 = ((device const float *) (s_seq + (uint64_t)(c0 + 0) * args.nb_s1))[col];
         const float v1 = ((device const float *) (s_seq + (uint64_t)(c0 + 1) * args.nb_s1))[col];
         const float v2 = ((device const float *) (s_seq + (uint64_t)(c0 + 2) * args.nb_s1))[col];
@@ -285,18 +289,31 @@ kernel void kernel_ssm_conv_direct_silu_f32_4(
         return float4(v0, v1, v2, v3);
     };
 
-    float4 h0 = load_tok(t0 - 3);
-    float4 h1 = load_tok(t0 - 2);
-    float4 h2 = load_tok(t0 - 1);
+    if (args.dil == 1) {
+        float4 h0 = load_tok(t0 - 3);
+        float4 h1 = load_tok(t0 - 2);
+        float4 h2 = load_tok(t0 - 1);
 
-    for (int t = t0; t < t1; ++t) {
-        const float4 x3 = ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
-        const float4 sum4 = ((h0 * w0 + h1 * w1) + h2 * w2) + x3 * w3;
-        const float4 out4 = sum4 / (1.0f + exp(-sum4));
-        ((device float4 *) (d_seq + (uint64_t) t * args.nb_d1))[c4] = out4;
-        h0 = h1;
-        h1 = h2;
-        h2 = x3;
+        for (int t = t0; t < t1; ++t) {
+            const float4 x3 = ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
+            const float4 sum4 = ((h0 * w0 + h1 * w1) + h2 * w2) + x3 * w3;
+            const float4 out4 = sum4 / (1.0f + exp(-sum4));
+            ((device float4 *) (d_seq + (uint64_t) t * args.nb_d1))[c4] = out4;
+            h0 = h1;
+            h1 = h2;
+            h2 = x3;
+        }
+    } else {
+        const int d = args.dil;
+        for (int t = t0; t < t1; ++t) {
+            const float4 h0 = load_tok(t - 3 * d);
+            const float4 h1 = load_tok(t - 2 * d);
+            const float4 h2 = load_tok(t -     d);
+            const float4 x3 = ((device const float4 *) (x_seq + (uint64_t) t * args.nb_x1))[c4];
+            const float4 sum4 = ((h0 * w0 + h1 * w1) + h2 * w2) + x3 * w3;
+            const float4 out4 = sum4 / (1.0f + exp(-sum4));
+            ((device float4 *) (d_seq + (uint64_t) t * args.nb_d1))[c4] = out4;
+        }
     }
 }
 

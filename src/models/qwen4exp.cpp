@@ -559,8 +559,34 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
+    // VX_NEXTN_TAIL=N: when the caller only needs the last N hidden states for MTP prefill (prefillTail),
+    // crop the last layer's FFN and t_h_nextn to the last N tokens (saving ~110 ms compute and ~124 MiB RAM).
+    const int64_t nextn_tail_env = [] {
+        const char * v = getenv("VX_NEXTN_TAIL");
+        return v != nullptr ? (int64_t) std::max(0, atoi(v)) : 0;
+    }();
+    static const bool trace_last_cfg = getenv("LLAMA_MOE_TRACE_LAST_LAYER") != nullptr;
+    int64_t nextn_tail_start = 0;
+    if (nextn_tail_env > 0 && !trace_last_cfg &&
+            cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && !cparams.embeddings_nextn_dev &&
+            ubatch.n_seqs == 1 && n_tokens > nextn_tail_env && n_outputs > 0 && n_outputs <= nextn_tail_env) {
+        bool all_in_tail = true;
+        const int64_t cand = n_tokens - nextn_tail_env;
+        if (ubatch.output != nullptr) {
+            for (int64_t i = 0; i < cand; ++i) {
+                if (ubatch.output[i]) {
+                    all_in_tail = false;
+                    break;
+                }
+            }
+        }
+        if (all_in_tail) {
+            nextn_tail_start = cand;
+        }
+    }
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = build_inp_out_ids(nextn_tail_start);
 
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
@@ -609,6 +635,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
             res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        } else if (il == n_layer - 1 && nextn_tail_start > 0) {
+            // everything below is per token: keep only the tail rows needed for MTP prefill + final logits
+            const int64_t tail_len = n_tokens - nextn_tail_start;
+            cur = ggml_view_2d(ctx0, cur, cur->ne[0], tail_len, cur->nb[1], (size_t) nextn_tail_start * cur->nb[1]);
+            attn_mix.inject = ggml_view_2d(ctx0, attn_mix.inject, attn_mix.inject->ne[0], tail_len,
+                    attn_mix.inject->nb[1], (size_t) nextn_tail_start * attn_mix.inject->nb[1]);
+            res_hc = ggml_view_3d(ctx0, res_hc, n_embd, hc, tail_len,
+                    res_hc->nb[1], res_hc->nb[2], (size_t) nextn_tail_start * res_hc->nb[2]);
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
@@ -1293,10 +1327,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // VX_CONV_DIRECT (default 1): store the recurrent conv state from the tiny tail of qkv_mixed so the full
     // CONCAT has a single consumer (SSM_CONV+SILU) and can be fused into a direct coalesced kernel on Metal.
     // The state store is emitted AFTER expanding conv_output_silu so build_rs reads the prior state first.
-    static const bool conv_direct = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
+    const bool conv_direct = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * conv_tail_t = nullptr;
+    std::pair<ggml_tensor *, ggml_tensor *> conv_replay_store = { nullptr, nullptr };
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, llm_conv_view(), conv_direct ? &conv_tail_t : nullptr);
+            conv_kernel_size - 1, conv_channels, il, llm_conv_view(),
+            conv_direct ? &conv_tail_t : nullptr,
+            conv_direct ? &conv_replay_store : nullptr);
 
     // single-token decode with the sequence state already in its own cell: hand the gated delta net op a view of the
     //   cache instead of a gathered copy (~3 MB per layer and token here), as in qwen35moe. The decode kernel loads each
@@ -1330,6 +1367,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     if (conv_tail_t != nullptr) {
         ggml_build_forward_expand(gf, conv_output_silu);
         build_conv_state_store(inp, conv_states_all, conv_tail_t, conv_kernel_size - 1, 0);
+    } else if (conv_replay_store.first != nullptr) {
+        ggml_build_forward_expand(gf, conv_output_silu);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_replay_store.first, conv_replay_store.second));
     }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
@@ -1705,12 +1745,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              channels,
         int                  il,
         bool                 conv_view,
-        ggml_tensor **       out_direct_tail) {
+        ggml_tensor **       out_direct_tail,
+        std::pair<ggml_tensor *, ggml_tensor *> * out_replay_store) {
     if (out_direct_tail != nullptr) {
         *out_direct_tail = nullptr;
     }
+    if (out_replay_store != nullptr) {
+        *out_replay_store = { nullptr, nullptr };
+    }
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, conv_view);
+        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, conv_view, out_replay_store);
     }
 
     const int64_t n_seqs    = ubatch.n_seqs;
@@ -1873,22 +1917,54 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
-
+    // VX_PLE_CONV_DIRECT (default 1): run PLE dilated depthwise conv1d+SiLU via ggml_ssm_conv_dilated
+    // instead of im2col (512 MiB peak buffer at ubatch=4096) + mul_mat + cont(permute) + silu;
+    // on Metal prefill it fuses directly into kernel_ssm_conv_direct_silu_f32_4 (~48 ms faster, -512 MiB RAM).
+    const bool ple_conv_direct = [] { const char * v = getenv("VX_PLE_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
+    const bool conv_direct_ple = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    ggml_tensor * conv_out = nullptr;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    if (ple_conv_direct) {
+        // Expand weight cast BEFORE CONCAT so CONCAT -> SSM_CONV -> SILU are adjacent in gf->nodes and fuse!
+        ggml_tensor * w_f32 = ggml_reshape_2d(ctx0,
+                w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32),
+                kern, hc_dim);
+        ggml_build_forward_expand(gf, w_f32);
 
-    conv_out = ggml_silu(ctx0, conv_out);
+        ggml_tensor * ple_tail_t = nullptr;
+        std::pair<ggml_tensor *, ggml_tensor *> ple_replay_store = { nullptr, nullptr };
+        ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                hist, hc_dim, il, llm_conv_view(),
+                conv_direct_ple ? &ple_tail_t : nullptr,
+                conv_direct_ple ? &ple_replay_store : nullptr);
+
+        conv_out = ggml_silu(ctx0, ggml_ssm_conv_dilated(ctx0, padded, w_f32, (int32_t) dil));
+
+        if (ple_tail_t != nullptr) {
+            ggml_build_forward_expand(gf, conv_out);
+            build_conv_state_store(inp, inp->mctx->get_p_l(il), ple_tail_t, hist, 0);
+        } else if (ple_replay_store.first != nullptr) {
+            ggml_build_forward_expand(gf, conv_out);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ple_replay_store.first, ple_replay_store.second));
+        }
+    } else {
+        // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+        ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                hist, hc_dim, il);
+
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+        conv_out = ggml_silu(ctx0, conv_out);
+    }
+
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

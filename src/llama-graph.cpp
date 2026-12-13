@@ -388,7 +388,8 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
 
     for (int i = 0; i < n_tokens; ++i) {
         if (ubatch->output[i]) {
-            data[n_outputs++] = i;
+            GGML_ASSERT(i >= row_offset);
+            data[n_outputs++] = (int32_t) (i - row_offset);
         }
     }
 }
@@ -397,6 +398,19 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= n_outputs == params.n_outputs;
+    if (res && row_offset > 0) {
+        if (params.ubatch.output == nullptr) {
+            res = false;
+        } else {
+            const int64_t lim = std::min<int64_t>(row_offset, params.ubatch.n_tokens);
+            for (int64_t i = 0; i < lim; ++i) {
+                if (params.ubatch.output[i]) {
+                    res = false;
+                    break;
+                }
+            }
+        }
+    }
 
     return res;
 }
@@ -2668,9 +2682,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // whole-layer prefill (VX_PF_FULL, see llama_moe_stream::pf_full): the expert GEMMs read every expert of the layer from
     //   the staging buffer at the router ids, behind one host op that waits for the layer's read; the layer is then not
-    //   streamed for this graph (no waves, no remap)
+    //   streamed for this graph (no waves, no remap). Check ubatch.n_tokens too so a tail-cropped last layer (e.g. vbase
+    //   n_tokens=1 or VX_NEXTN_TAIL) cleanly finishes and uses the already-prefetched staging buffer without racing pf_worker.
     ggml_tensor * pf_full_ids = nullptr;
-    if (msl && msl->mgr->pf_full_for(*msl, n_tokens)) {
+    if (msl && msl->mgr->pf_full_for(*msl, std::max<int64_t>(n_tokens, (int64_t) ubatch.n_tokens))) {
         auto full_of = [&](ggml_tensor * t) -> ggml_tensor * {
             if (t == nullptr) { return nullptr; }
             for (const auto & w : msl->weights) { if (w.cache == t) { return w.full; } }
@@ -3389,7 +3404,7 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
     return cur;
 }
 
-ggml_tensor * llm_graph_context::build_inp_out_ids() const {
+ggml_tensor * llm_graph_context::build_inp_out_ids(int64_t row_offset) const {
     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
     //       but this would make the graph topology depend on the number of output tokens, which can interfere with
     //       features that require constant topology such as pipeline parallelism
@@ -3398,7 +3413,7 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     //    return nullptr;
     //}
 
-    auto inp = std::make_unique<llm_graph_input_out_ids>(hparams, cparams, n_outputs);
+    auto inp = std::make_unique<llm_graph_input_out_ids>(hparams, cparams, n_outputs, row_offset);
 
     auto & cur = inp->out_ids;
 

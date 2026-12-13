@@ -1749,10 +1749,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         return res;
     }
 
+    const char * e_dbuf = getenv("GGML_METAL_MMID_DBUF");
+    const int dbuf_mode = e_dbuf ? atoi(e_dbuf) : 0;
+    const bool dbuf = use_tensor && dbuf_mode >= 1 && ntile == 64 && !bc_inp && !prec_f32 && tsrc0 != GGML_TYPE_F8_E4M3;
+
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_bci=%d_nt=%d_sw=%d", base, bc_inp, ntile, (int) swizzle);
+    snprintf(name, 256, "%s_bci=%d_nt=%d_sw=%d_db=%d", base, bc_inp, ntile, (int) swizzle, (int) dbuf);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1762,6 +1766,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         if (use_tensor) {
             ggml_metal_cv_set_int16(cv, ntile, FC_MUL_MM + 8);
             ggml_metal_cv_set_bool(cv, swizzle, FC_MUL_MM + 10);
+            ggml_metal_cv_set_bool(cv, dbuf, FC_MUL_MM + 11);
         }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
@@ -1787,24 +1792,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_swiglu
     const int ntile = ggml_metal_library_mul_mm_id_ntile(lib, op);
     const char * e_sw = getenv("GGML_METAL_MMID_SWIZZLE");
     const bool swizzle = e_sw && atoi(e_sw) != 0;
+    const char * e_dbuf = getenv("GGML_METAL_MMID_DBUF");
+    const bool dbuf = e_dbuf && atoi(e_dbuf) >= 2 && ntile == 64;
 
     snprintf(base, 256, "kernel_mul_mm_id_tensor_swiglu_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_nt=%d_sw=%d", base, ntile, (int) swizzle);
+    snprintf(name, 256, "%s_nt=%d_sw=%d_db=%d", base, ntile, (int) swizzle, (int) dbuf);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
         ggml_metal_cv_set_int16(cv, ntile, FC_MUL_MM + 8);
         ggml_metal_cv_set_bool(cv, swizzle, FC_MUL_MM + 10);
+        ggml_metal_cv_set_bool(cv, dbuf, FC_MUL_MM + 11);
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }
 
-    // 8 KB sa (64 gate + 64 up) + 4 KB sb in loop, 8 KB sc in epilogue -> 12 KB max, 8 simdgroups
+    // 8 KB sa (64 gate + 64 up) + 4 KB sb in loop (24 KB if double-buffered), 8 KB sc in epilogue, 8 simdgroups
     res.nr0  = 64;
     res.nr1  = swizzle ? 1 : 0;
     res.nsg  = 8;
-    res.smem = 12288;
+    res.smem = dbuf ? 24576 : 12288;
     return res;
 }
 
@@ -1818,9 +1826,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_reduce
     const int ntile = ggml_metal_library_mul_mm_id_ntile(lib, op);
     const char * e_sw = getenv("GGML_METAL_MMID_SWIZZLE");
     const bool swizzle = e_sw && atoi(e_sw) != 0;
+    const char * e_dbuf = getenv("GGML_METAL_MMID_DBUF");
+    const bool dbuf = e_dbuf && atoi(e_dbuf) >= 1 && ntile == 64 && !bc_inp;
 
     snprintf(base, 256, "kernel_mul_mm_id_tensor_reduce_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d_nt=%d_sw=%d", base, bc_inp, ntile, (int) swizzle);
+    snprintf(name, 256, "%s_bci=%d_nt=%d_sw=%d_db=%d", base, bc_inp, ntile, (int) swizzle, (int) dbuf);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1828,6 +1838,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_reduce
         ggml_metal_cv_set_bool(cv, bc_inp,   FC_MUL_MM + 0);
         ggml_metal_cv_set_int16(cv, ntile,   FC_MUL_MM + 8);
         ggml_metal_cv_set_bool(cv, swizzle,  FC_MUL_MM + 10);
+        ggml_metal_cv_set_bool(cv, dbuf,     FC_MUL_MM + 11);
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }
@@ -2934,13 +2945,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_no
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_up_pre(ggml_metal_library_t lib, bool x_f16) {
-    const char * name = x_f16 ? "kernel_mul_mm_tensor_hc_up_pre_q4_K_f16" : "kernel_mul_mm_tensor_hc_up_pre_q4_K_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_up_pre(ggml_metal_library_t lib, bool x_f16, bool n2) {
+    const char * name = n2
+        ? (x_f16 ? "kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_f16" : "kernel_mul_mm_tensor_hc_up_pre_n2_q4_K_f32")
+        : (x_f16 ? "kernel_mul_mm_tensor_hc_up_pre_q4_K_f16"    : "kernel_mul_mm_tensor_hc_up_pre_q4_K_f32");
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
-    res.smem = 64 * 64 * sizeof(float); // 16 KB (aliased with 4 KB sa)
+    res.nr0  = 64;
+    res.nr1  = n2 ? 128 : 64;
+    res.nsg  = n2 ? 8 : 4;
+    res.smem = 64 * 64 * sizeof(float); // 16 KB (aliased with 2x8 KB double-buffered sa for n2, or 4 KB sa)
     return res;
 }
 

@@ -5819,16 +5819,25 @@ struct ggml_tensor * ggml_ssm_conv(
         struct ggml_context * ctx,
         struct ggml_tensor  * sx,
         struct ggml_tensor  * c) {
+    return ggml_ssm_conv_dilated(ctx, sx, c, 1);
+}
+
+struct ggml_tensor * ggml_ssm_conv_dilated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c,
+        int32_t               dil) {
     GGML_ASSERT(ggml_is_3d(sx));
     GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(dil >= 1);
 
     const int64_t d_conv  = c->ne[0];
     const int64_t d_inner = c->ne[1];
-    const int64_t n_t     = sx->ne[0] - d_conv + 1; // tokens per sequence
+    const int64_t hist    = (d_conv - 1) * dil;
+    const int64_t n_t     = sx->ne[0] - hist; // tokens per sequence
     const int64_t n_s     = sx->ne[2];
 
-    // TODO: maybe support other strides than 1?
-    GGML_ASSERT(sx->ne[0] == d_conv - 1 + n_t);
+    GGML_ASSERT(sx->ne[0] == hist + n_t);
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(n_t >= 0);
 
@@ -5837,6 +5846,9 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+    if (dil > 1) {
+        ggml_set_op_params_i32(result, 0, dil);
+    }
 
     return result;
 }

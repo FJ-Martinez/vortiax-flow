@@ -1625,7 +1625,8 @@ static bool ggml_metal_fusion_check_concat_ssm_conv_silu(
     if (!st || !xt || !w || st->type != GGML_TYPE_F32 || xt->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
         return false;
     }
-    if (st->ne[0] != 3 || w->ne[0] != 4 || st->ne[3] != 1 || xt->ne[3] != 1 || un->ne[3] != 1) {
+    const int32_t dil = ggml_get_op_params_i32(conv, 0) > 0 ? ggml_get_op_params_i32(conv, 0) : 1;
+    if (w->ne[0] != 4 || st->ne[0] != 3 * dil || st->ne[3] != 1 || xt->ne[3] != 1 || un->ne[3] != 1) {
         return false;
     }
     if (xt->op != GGML_OP_TRANSPOSE || xt->src[0] == nullptr || xt->view_offs != (xt->src[0]->view_src ? xt->src[0]->view_offs : 0)) {

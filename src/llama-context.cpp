@@ -2681,10 +2681,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+                // when VX_NEXTN_TAIL crops the last layer to the tail of the ubatch, t_h_nextn holds the last n_copy rows
+                const int64_t n_copy   = (!masked && t_h_nextn->ne[1] < n_rows) ? t_h_nextn->ne[1] : n_rows;
+                const int64_t dst_row  = offset + (n_rows - n_copy);
+                float * embd_nextn_out = embd_nextn.data + dst_row*n_embd;
 
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                GGML_ASSERT((dst_row + n_copy)*n_embd <= (int64_t) embd_nextn.size);
+                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_copy*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }

@@ -1011,6 +1011,7 @@ typedef struct {
     uint64_t nb0;
     uint64_t nb1;
     uint64_t nb2;
+    int32_t  dil;
 } ggml_metal_kargs_ssm_conv;
 
 typedef struct {
@@ -1613,6 +1614,7 @@ typedef struct {
     int32_t  n_tokens;
     int32_t  n_seqs;
     int32_t  state_cols;
+    int32_t  dil;
     uint64_t nb_s1;
     uint64_t nb_s2;
     uint64_t nb_x1;

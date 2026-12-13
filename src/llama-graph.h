@@ -253,7 +253,8 @@ public:
     llm_graph_input_out_ids(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            uint32_t n_outputs) : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
+            uint32_t n_outputs,
+            int64_t  row_offset = 0) : hparams(hparams), cparams(cparams), n_outputs(n_outputs), row_offset(row_offset) {}
     virtual ~llm_graph_input_out_ids() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -266,6 +267,7 @@ public:
     const llama_cparams cparams;
 
     const uint32_t n_outputs;
+    const int64_t  row_offset;
 };
 
 // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
@@ -1402,7 +1404,7 @@ struct llm_graph_context {
     // same, for the lightning indexer
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
-    ggml_tensor * build_inp_out_ids() const;
+    ggml_tensor * build_inp_out_ids(int64_t row_offset = 0) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;

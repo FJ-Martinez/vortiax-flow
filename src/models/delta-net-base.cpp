@@ -169,7 +169,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         int                  il,
         ggml_tensor *        hist_rows,
         int64_t              blk,
-        bool                 conv_view) {
+        bool                 conv_view,
+        std::pair<ggml_tensor *, ggml_tensor *> * out_direct_store) {
+    if (out_direct_store != nullptr) {
+        *out_direct_store = { nullptr, nullptr };
+    }
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -202,6 +206,24 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
+
+    // Direct-conv fast path for long prefills under rs_replay: transpose only the tiny n_conv-column window
+    // and return CONCAT(st_t, transpose(x), dim=0) so Metal fuses CONCAT+SSM_CONV+SILU without copying x.
+    // The caller defers ggml_cpy(tail, hist_dst) until after expanding conv_output_silu so st_win reads old state first.
+    if (out_direct_store != nullptr && !rs_replay_keep(cparams, n_seq_tokens) && n_conv > 0 && n_seq_tokens >= n_conv) {
+        ggml_tensor * st_win = ggml_get_rows(ctx0, hist, win_cols); // [channels, n_conv, n_seqs]
+        ggml_tensor * st_t   = ggml_cont(ctx0, ggml_transpose(ctx0, st_win)); // [n_conv, channels, n_seqs]
+        ggml_tensor * conv_input = ggml_concat(ctx0, st_t, ggml_transpose(ctx0, x), 0);
+        cb(conv_input, "conv_input", il);
+
+        ggml_tensor * tail = ggml_view_3d(ctx0, x, channels, n_conv, n_seqs, x->nb[1], x->nb[2],
+                (size_t) (n_seq_tokens - n_conv) * x->nb[1]);
+        ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+        ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_conv, n_seqs, hist_all->nb[1], hist_all->nb[2],
+                kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+        *out_direct_store = { tail, hist_dst };
+        return conv_input;
+    }
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
