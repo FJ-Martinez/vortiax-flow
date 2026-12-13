@@ -2674,9 +2674,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //   token). hc is a power of two, so every value keeps its bits (checked: same text); hc not a power of two = off
     if (arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc) {
         static const bool prescale = [] { const char * v = getenv("VX_HC_PRESCALE"); return v == nullptr || atoi(v) != 0; }();
+        static const bool ple_f32  = [] { const char * v = getenv("VX_PLE_CONV_F32"); return v == nullptr || atoi(v) != 0; }();
         const int64_t hc = hparams.dsv4_hc_mult;
         if (prescale && hc > 1 && (hc & (hc - 1)) == 0) {
-            ggml_init_params ip = { ggml_tensor_overhead() * (2*layers.size() + 1), nullptr, true };
+            ggml_init_params ip = { ggml_tensor_overhead() * (3*layers.size() + 1), nullptr, true };
             ggml_context * nctx = ggml_init(ip);
             ggml_backend_dev_t dev = nullptr;
             int n_pre = 0;
@@ -2692,13 +2693,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     ggml_format_name(l.hc_ffn_norm_s, "blk.%d.hc_ffn_norm_s", il);
                     dev = dev ? dev : dev_layer(il);
                 }
+                if (ple_f32 && l.ple_conv1d && l.ple_conv1d->type != GGML_TYPE_F32 &&
+                        ggml_get_type_traits(l.ple_conv1d->type)->to_float != nullptr) {
+                    l.ple_conv1d_f32 = ggml_new_tensor_3d(nctx, GGML_TYPE_F32,
+                            l.ple_conv1d->ne[0], l.ple_conv1d->ne[1], l.ple_conv1d->ne[2]);
+                    ggml_format_name(l.ple_conv1d_f32, "blk.%d.ple_conv1d_f32", il);
+                    dev = dev ? dev : dev_layer(il);
+                }
             }
             ggml_backend_buffer_t nbuf = dev ? ggml_backend_alloc_ctx_tensors_from_buft(nctx, ggml_backend_dev_buffer_type(dev)) : nullptr;
             if (nbuf == nullptr) {
-                for (auto & l : layers) { l.hc_attn_norm_s = nullptr; l.hc_ffn_norm_s = nullptr; }
+                for (auto & l : layers) { l.hc_attn_norm_s = nullptr; l.hc_ffn_norm_s = nullptr; l.ple_conv1d_f32 = nullptr; }
                 ggml_free(nctx);
             } else {
                 std::vector<float> v;
+                std::vector<uint8_t> raw;
                 for (auto & l : layers) {
                     for (auto [src, dst] : { std::make_pair(l.hc_attn_norm, l.hc_attn_norm_s), std::make_pair(l.hc_ffn_norm, l.hc_ffn_norm_s) }) {
                         if (dst == nullptr) { continue; }
@@ -2708,10 +2717,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         ggml_backend_tensor_set(dst, v.data(), 0, ggml_nbytes(dst));
                         n_pre++;
                     }
+                    if (l.ple_conv1d_f32 != nullptr) {
+                        const int64_t ne = ggml_nelements(l.ple_conv1d);
+                        raw.resize(ggml_nbytes(l.ple_conv1d));
+                        v.resize(ne);
+                        ggml_backend_tensor_get(l.ple_conv1d, raw.data(), 0, raw.size());
+                        ggml_get_type_traits(l.ple_conv1d->type)->to_float(raw.data(), v.data(), ne);
+                        ggml_backend_tensor_set(l.ple_conv1d_f32, v.data(), 0, ggml_nbytes(l.ple_conv1d_f32));
+                        n_pre++;
+                    }
                 }
                 pimpl->hc_prescale_ctx.reset(nctx);
                 pimpl->hc_prescale_buf.reset(nbuf);
-                LLAMA_LOG_INFO("%s: hyper-connection norms prescaled by 1/%d: %d (%.1f KiB)\n", __func__, (int) hc, n_pre,
+                LLAMA_LOG_INFO("%s: hyper-connection norms prescaled by 1/%d (+ ple_conv1d f32): %d (%.1f KiB)\n", __func__, (int) hc, n_pre,
                         ggml_backend_buffer_get_size(nbuf) / 1024.0);
             }
         }

@@ -1073,9 +1073,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
 
     // the specialized kernels unroll over a compile-time row length
-    const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
+    const bool fast = ggml_metal_mul_mv_mma_is_fast(tsrc0);
+    const int  ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
-    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
+    snprintf(base, 256, "kernel_mul_mv_mma_%s%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), fast ? "_fast" : "", ggml_type_name(tsrc1), nt, rt);
     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1707,6 +1708,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_zero_f32_4(ggml_
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_head_shortlist_s1_q1_0(ggml_metal_library_t lib, int nt_col) {
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_head_shortlist_stage1_q1_0_f32_t%d", nt_col);
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.nsg = 4;
+    res.nr0 = 16; // 4 SGs x 4 rows
+    res.smem = 0;
     return res;
 }
 
@@ -3037,6 +3051,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_no
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
     res.smem = 32 * sizeof(float);
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_up_pre_small(ggml_metal_library_t lib) {
+    const char * name = "kernel_hc_up_pre_q4_K_f32_small";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.nsg  = 4;
+    res.smem = 0;
     return res;
 }
 

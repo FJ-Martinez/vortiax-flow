@@ -1578,7 +1578,10 @@ static bool ggml_metal_fusion_check_hc_up_pre(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!ggml_metal_op_mul_mat_use_mm(mm, true) || (env_val != 2 && mm->ne[1] < 64)) {
+        const bool small_ok = (env_val == 2) && mm->src[0]->ne[0] == 256 &&
+                              mm->ne[1] >= 1 && mm->ne[1] <= 8 && x->type == GGML_TYPE_F32;
+        const bool big_ok   = ggml_metal_op_mul_mat_use_mm(mm, true) && mm->ne[1] >= 64;
+        if (!small_ok && !big_ok) {
             return false;
         }
         if (!mm->src[0]->data || !mm->src[1]->data || !x->data || !pre->data) {

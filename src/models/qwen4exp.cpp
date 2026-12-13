@@ -1176,10 +1176,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
-    // single-token decode with Q (and its gate), K and V back to back in the file: the loader's alias over the same bytes
-    //   (wqkv), one matmul and three row views; row by row the same result
+    // single-token decode (or small verify batch when VX_WQKV_BATCH=1) with Q (and its gate), K and V back to back
+    //   in the file: the loader's alias over the same bytes (wqkv), one matmul and three strided row views
+    const char * e_wqkv_b = getenv("VX_WQKV_BATCH");
+    const bool wqkv_ok = n_tokens == 1 || (e_wqkv_b != nullptr && atoi(e_wqkv_b) != 0 && n_tokens <= qwen4exp_small_merge_max());
     const auto & ly = model.layers[il];
-    ggml_tensor * qkv = n_tokens == 1 && ly.wqkv != nullptr && ly.wq != nullptr && ly.wk != nullptr && ly.wv != nullptr &&
+    ggml_tensor * qkv = wqkv_ok && ly.wqkv != nullptr && ly.wq != nullptr && ly.wk != nullptr && ly.wv != nullptr &&
                         !get_weight_scale(ly.wq) && !get_weight_scale(ly.wk) && !get_weight_scale(ly.wv) &&
                         !get_input_scale(ly.wq) && !get_input_scale(ly.wk) && !get_input_scale(ly.wv) && ly.wqkv->ne[1] == ly.wq->ne[1] + ly.wk->ne[1] + ly.wv->ne[1]
                         ? build_lora_mm(ly.wqkv, cur) : nullptr;
@@ -1187,7 +1189,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cb(qkv, "qkv_merged", il);
     }
     auto qkv_rows = [&](int64_t off, int64_t n) {
-        return ggml_view_2d(ctx0, qkv, n, 1, qkv->nb[1], ggml_row_size(qkv->type, off));
+        return ggml_view_2d(ctx0, qkv, n, n_tokens, qkv->nb[1], ggml_row_size(qkv->type, off));
     };
     ggml_tensor * Qcur_full = qkv ? qkv_rows(0, ly.wq->ne[1])
                                   : build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1195,7 +1197,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
+        Qcur_full->nb[1], 0);
     cb(Qcur, "Qcur_reshaped", il);
 
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -1208,7 +1210,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                              : build_lora_mm(model.layers[il].wv, cur);
     cb(Vcur, "Vcur", il);
 
-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = (qkv && n_tokens > 1)
+        ? ggml_view_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens, ggml_element_size(Kcur) * n_embd_head, Kcur->nb[1], 0)
+        : ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
@@ -1217,14 +1221,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     static const bool qsa_no_cont = [] { const char * v = getenv("VX_QSA_NO_CONT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+        Qcur_full->nb[1],
         ggml_element_size(Qcur_full) * n_embd_head);
     if (!qsa_no_cont) {
         gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     }
     cb(gate, "gate_reshaped", il);
 
-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+    Vcur = (qkv && n_tokens > 1)
+        ? ggml_view_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens, ggml_element_size(Vcur) * n_embd_head, Vcur->nb[1], 0)
+        : ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
     Qcur = build_rope(Qcur, inp_pos, il);
@@ -1937,7 +1943,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     // on Metal prefill it fuses directly into kernel_ssm_conv_direct_silu_f32_4 (~48 ms faster, -512 MiB RAM).
     const bool ple_conv_direct = [] { const char * v = getenv("VX_PLE_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
     const bool conv_direct_ple = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
-    ggml_tensor * w = model.layers[il].ple_conv1d;
+    ggml_tensor * w = model.layers[il].ple_conv1d_f32 ? model.layers[il].ple_conv1d_f32 : model.layers[il].ple_conv1d;
     ggml_tensor * conv_out = nullptr;
 
     if (ple_conv_direct) {
@@ -1945,7 +1951,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         ggml_tensor * w_f32 = ggml_reshape_2d(ctx0,
                 w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32),
                 kern, hc_dim);
-        ggml_build_forward_expand(gf, w_f32);
+        if (w->type != GGML_TYPE_F32) {
+            ggml_build_forward_expand(gf, w_f32);
+        }
 
         ggml_tensor * ple_tail_t = nullptr;
         std::pair<ggml_tensor *, ggml_tensor *> ple_replay_store = { nullptr, nullptr };
