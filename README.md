@@ -4,8 +4,8 @@
 the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and it also works on the Mac with the usual llama.cpp
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
-Qwen4 35B-A3B (23.4 GB of files) generates **~31 tokens per second on an iPhone 18 Pro Max without speculative decoding, and
-up to 52 with the model's own multi-token prediction layer (MTP)**, fully offline.
+Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **up to ~865 tokens per second** and generates **~47 tokens per second on
+an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it**, fully offline.
 
 ## Speed on the iPhone 18 Pro Max
 
@@ -19,14 +19,17 @@ larger than what iOS lets the app keep in memory.
 | Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | 340 tok/s |
 | Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | 303 tok/s |
 | Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | 251 tok/s |
-| Qwen4 35B-A3B (UD-IQ2_XXS) | 11.9 + 11.5 GB | 31 tok/s | 345 tok/s |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**47 with MTP**) | **801 tok/s** (865 at 2,814 tokens) |
 | Flint 40B-A2.5B | 11.9 GB | 31 tok/s | 292 tok/s |
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | 124 tok/s |
-| Qwen3.8 Flash Next (~125B) | 66 GB | 14 tok/s | 64 tok/s |
+| Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | 69 tok/s |
 
-With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), Qwen4 with a 3-token draft (greedy, 300 tokens, cold): 49–52 tok/s on
-C code, 45–48 on an HTML Tetris game, 42 on technical prose. In a real chat (sampling at temperature 0.7) a 2-token draft is
-better outside code: 40–45 tok/s. Qwen3.6 ~44 tok/s in chat. The draft length is `--spec-draft-n-max` (3 by default):
+Qwen4 and Qwen3.8 were measured on 2026-12-13, the others on 2026-12-10.
+
+With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives 46.6 tok/s on a single
+question (mean of 4 seeds), 43.5 over a 3-message conversation and 49.9 writing code (one run). Qwen3.6 gives ~44 tok/s in chat.
+A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
+The draft length is `--spec-draft-n-max` (3 by default):
 
 ```bash
 build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf --moe-stream-cache 4 --spec-type draft-mtp --spec-draft-n-max 3
@@ -49,9 +52,16 @@ everything that every token needs in memory and reads the routed experts from th
 5. **MTP.** For models with a multi-token prediction layer, the draft is verified in one batch; the expert reads of the
    verification are merged.
 
-**Exactness.** Streaming, caching and prefetching never change the output: the engine gives the same tokens as with the whole
-model in memory, checked with a fingerprint of the greedy text on every change. Two things do change some tokens and are opt-in
-per device: the Metal 4 tensor API (faster prefill on the A20) and batched MTP verification.
+**Exactness.** Streaming, caching and prefetching never change the output: they decide what is read and when, not what is
+computed, and this is checked with a fingerprint of the greedy text. Some optional GPU kernels do round differently, so the text
+can differ from the plain path; they are off by default:
+
+- the Metal 4 tensor API (faster prefill on the A20) and batched MTP verification;
+- the Qwen4 prefill kernels that take it from ~345 to ~865 tok/s. Their KL divergence against the Q8_0 model is the same as
+  without them. One of them (`GGML_METAL_FUSED_MMID_REDUCE`) adds in a non-fixed order, so prompts of 64 tokens or more may
+  not give bit-identical text from run to run; leave it at `0` for reproducible output.
+
+The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
 ## Models
 

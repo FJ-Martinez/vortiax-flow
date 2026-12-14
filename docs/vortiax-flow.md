@@ -44,6 +44,16 @@ streamed).
 | `GGML_METAL_IQ2XXS_CONST_TABLES=1`, `GGML_METAL_IQ2XS_CONST_TABLES=1` | IQ2 kernels with their tables in constant memory (faster on the A20, same values) |
 | `GGML_METAL_TENSOR_ENABLE=1` | Metal 4 tensor API for the prefill (faster on the A20; **changes some tokens**) |
 
+### Fast prefill for Qwen4 (iPhone 18)
+
+| Variable | |
+|---|---|
+| `VX_PF_FULL=1` | batches of 1,024 tokens or more read every expert of a layer once, with large reads (use `n_ubatch` 4096) |
+| `GGML_METAL_FUSED_*`, `GGML_METAL_MM_*`, `GGML_METAL_GDN_CHUNK*`, `GGML_METAL_DEQUANT_F16`, `VX_HC_NORM_F16` | fused and half-precision prefill kernels (**change the rounding**; measured for Qwen4 only) |
+
+The full set is in [iphone-18-qwen4.env](iphone-18-qwen4.env). Experimental and off by default:
+`LLAMA_HEAD_SHORTLIST=q1_0:1024` (two-stage output head; it changes some tokens and its quality has not been measured).
+
 ## Predictors
 
 The predictors are small linear models trained on traces of the model. In the published GGUFs they are raw byte tensors
