@@ -4,8 +4,8 @@
 the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and it also works on the Mac with the usual llama.cpp
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
-Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **up to ~865 tokens per second** and generates **~47 tokens per second on
-an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it**, fully offline.
+Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~800 tokens per second** and generates **~45 tokens per second, with
+peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
 
 ## Speed on the iPhone 18 Pro Max
 
@@ -19,15 +19,17 @@ larger than what iOS lets the app keep in memory.
 | Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | 340 tok/s |
 | Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | 303 tok/s |
 | Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | 251 tok/s |
-| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**47 with MTP**) | **801 tok/s** (865 at 2,814 tokens) |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~45 with MTP, peaks of up to 52**) | **~800 tok/s** |
 | Flint 40B-A2.5B | 11.9 GB | 31 tok/s | 292 tok/s |
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | 124 tok/s |
 | Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | 69 tok/s |
 
 Qwen4 and Qwen3.8 were measured on 2026-12-13, the others on 2026-12-10.
 
-With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives 46.6 tok/s on a single
-question (mean of 4 seeds), 43.5 over a 3-message conversation and 49.9 writing code (one run). Qwen3.6 gives ~44 tok/s in chat.
+With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives ~45 tok/s on a
+single question of 300 tokens, with peaks of up to 52 (the fastest 128 consecutive tokens of a run). It depends on the text: the
+runs of 2026-12-13 and 14 went from 42 to 47 tok/s in prose (2-token draft) and from 43 to 51 writing code (3-token draft).
+Qwen3.6 gives ~44 tok/s in chat.
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
 The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
 with the draft), which is not part of this repository yet. `llama-server --spec-type draft-mtp` runs the same MTP layer with
