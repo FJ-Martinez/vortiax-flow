@@ -1077,6 +1077,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
     cur = build_lora_mm(head_w, cur);
+    // the pruned head gives one logit per kept row: back to token ids, unless the caller maps the rows itself
+    if (!params.vocab_compact && !layer.nextn.shared_head_head && mstream && mstream->vocab_head != nullptr &&
+            model.output == mstream->vocab_head) {
+        cur = build_pruned_head_full(cur);
+    }
     cb(cur, "result_output", -1);
 
     if (model.d2t) {

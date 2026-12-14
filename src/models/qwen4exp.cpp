@@ -819,6 +819,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         cur->src[4] = mstream->head_shortlist;
         cur->op_params[4] = mstream->head_shortlist_k;
     }
+    // the pruned head gives one logit per kept row: back to token ids, unless the caller maps the rows itself
+    if (!params.vocab_compact && mstream && mstream->vocab_head != nullptr && model.output == mstream->vocab_head) {
+        cur = build_pruned_head_full(cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
