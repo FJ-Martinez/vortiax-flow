@@ -632,8 +632,10 @@ struct llama_moe_stream {
     // prediction passes of a stop with nothing to wait for run on the pass thread after the GPU goes on
     //   (LLAMA_MOE_STREAM_DEFER, default on); the next stop waits for them first, so the decisions and their order are the same
     bool defer_passes = true;
-    // VX_MTP_DEFER_PASSES (default on): defer prediction passes to pass_thread also in small verification batches (n_tokens <= 4)
+    // VX_MTP_DEFER_PASSES (default on): defer prediction passes to pass_thread also in small verification batches (n_tokens <= mtp_batch_max)
     bool mtp_defer_passes = true;
+    // VX_MTP_BATCH_MAX (default 4, up to 8): max verification batch size treated as speculative decode for defer_passes / drop_passed / step_tokens
+    int  mtp_batch_max = 4;
     // VX_MTP_PREFETCH_UNION (default on): combine small-batch prediction columns with P_union = 1 - prod(1 - P_t) in one pass
     bool mtp_prefetch_union = true;
     // LLAMA_MOE_STREAM_TWO_BATCH=1 (2026-11-13, decode of one token): the stop does not wait for its loads; the expert GEMMs

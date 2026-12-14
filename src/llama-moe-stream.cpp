@@ -306,6 +306,10 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * md = std::getenv("VX_MTP_DEFER_PASSES")) {
         mtp_defer_passes = std::atoi(md) != 0;
     }
+    if (const char * mb = std::getenv("VX_MTP_BATCH_MAX")) {
+        const int v = std::atoi(mb);
+        if (v >= 1 && v <= 8) { mtp_batch_max = v; }
+    }
     if (const char * mu = std::getenv("VX_MTP_PREFETCH_UNION")) {
         mtp_prefetch_union = std::atoi(mu) != 0;
     }
@@ -2840,7 +2844,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the execution position of this application (looped models: app_order), used for deadlines, token counting and passes
     const int32_t app_pos = mgr->advance_app((int32_t) sl->il);
     const bool decode1 = a->ne[1] == 1;
-    if (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= 4)) {
+    if (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= mgr->mtp_batch_max)) {
         const bool new_tok = (mgr->loop_edf && !mgr->app_order.empty() && app_pos >= 0)
             ? (app_pos <= mgr->last_app_pos)
             : ((int32_t) sl->il <= mgr->last_il);
@@ -2985,7 +2989,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
         sat_inc(sl->route_hotness[e]);
         sl->last_use_step[e] = sl->step;
     }
-    const int64_t step_inc = mgr->step_tokens && a->ne[1] > 1 && a->ne[1] <= 4 ? a->ne[1] : 1;
+    const int64_t step_inc = mgr->step_tokens && a->ne[1] > 1 && a->ne[1] <= mgr->mtp_batch_max ? a->ne[1] : 1;
     sl->step += step_inc;
     if (decode1) { mgr->recall_remap_locked(*sl); }
     if (mgr->hot_decay_interval > 0 && mgr->stats.n_calls % mgr->hot_decay_interval == 0) {
@@ -3092,7 +3096,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // LLAMA_MOE_STREAM_DROP_PASSED: this layer is decided; what is still queued for it and was not selected only takes disk
     //   from the next layers (otherwise it stays at the back of the queue, for the next token)
     // also the small verification batches of MTP (touched = the experts of every column)
-    if (mgr->drop_passed && (decode1 || a->ne[1] <= 4)) {
+    if (mgr->drop_passed && (decode1 || a->ne[1] <= mgr->mtp_batch_max)) {
         for (uint32_t s = 0; s < sl->n_slots; s++) {
             if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl->slot_claimed[s] || !sl->slot_prefetched[s]) { continue; }
             const int32_t e = sl->slot_expert[s];
@@ -3109,7 +3113,7 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // the next layer's predicted experts load behind this layer's demand loads, while the GPU finishes
     //   this layer and runs the next layer's attention. A stop that waits does them now (hidden by the wait); one that does
     //   not hands copies of the inputs to the pass thread and lets the GPU go on (defer_passes)
-    if (mgr->defer_passes && (!waited || tb) && (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= 4))) {
+    if (mgr->defer_passes && (!waited || tb) && (decode1 || (mgr->mtp_defer_passes && a->ne[1] <= mgr->mtp_batch_max))) {
         llama_moe_stream::deferred_passes d;
         d.sl = sl; d.decode1 = decode1; d.a_ne1 = a->ne[1]; d.app_pos = app_pos;
         const ggml_tensor * src[5] = { pred, pred_p, pred2, pred2_p, xtok };
