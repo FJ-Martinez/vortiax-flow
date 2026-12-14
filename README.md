@@ -7,6 +7,8 @@ tools (`llama-cli`, `llama-server`, `llama-bench`).
 Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~800 tokens per second** and generates **~47 tokens per second, with
 peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
 
+[Website](https://vortiax.es) · [Models on Hugging Face](https://huggingface.co/FJ-Martinez) · [LinkedIn](https://www.linkedin.com/in/fj-martinez) · [X](https://x.com/vortiax)
+
 ## Speed on the iPhone 18 Pro Max
 
 iPhone 18 Pro Max (A20 Pro, 12 GB of RAM, 6.1 GB per app with the increased memory limit entitlement). Greedy decoding with
