@@ -1180,11 +1180,8 @@ static bool ggml_metal_fusion_check_mmid_swiglu(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(nodes);
-    const char * env_mm  = getenv("GGML_METAL_FUSED_MMID_GLU");
-    const char * env_grp = getenv("GGML_METAL_MV_ID_GRP_GLU");
-    const bool en_mm  = env_mm  != nullptr && atoi(env_mm)  != 0;
-    const bool en_grp = env_grp != nullptr && atoi(env_grp) != 0;
-    if (!ggml_metal_extra_fusion_enabled() || (!en_mm && !en_grp)) {
+    const char * env = getenv("GGML_METAL_FUSED_MMID_GLU");
+    if (!ggml_metal_extra_fusion_enabled() || env == nullptr || atoi(env) == 0) {
         return false;
     }
 
@@ -1254,16 +1251,14 @@ static bool ggml_metal_fusion_check_mmid_swiglu(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        const bool use_mm  = ggml_metal_op_mul_mat_id_use_mm(mmid, true);
-        const bool use_grp = !use_mm && ggml_metal_op_mul_mat_id_use_mv_grp(mmid, 1);
-        if (!((use_mm && en_mm) || (use_grp && en_grp))) {
+        if (!ggml_metal_op_mul_mat_id_use_mm(mmid, true)) {
             return false;
         }
         if (!mmid->data || !glu->data || !mmid->buffer || !glu->buffer) {
             return false;
         }
-        // ensure glu does not overlap mmid's full allocation (including extra_tpe + extra_ids tail) when using mm_id
-        if (use_mm && mmid->buffer == glu->buffer) {
+        // ensure glu does not overlap mmid's full allocation (including extra_tpe + extra_ids tail)
+        if (mmid->buffer == glu->buffer) {
             const int64_t m_start = (int64_t) mmid->data;
             const int64_t m_end   = m_start + ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
             const int64_t g_start = (int64_t) glu->data;
@@ -1296,11 +1291,9 @@ static bool ggml_metal_fusion_check_mmid_reduce(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(nodes);
-    const char * env_mm  = getenv("GGML_METAL_FUSED_MMID_REDUCE");
-    const char * env_grp = getenv("GGML_METAL_MV_ID_GRP_REDUCE");
-    const int env_val = env_mm ? atoi(env_mm) : 0;
-    const bool en_grp = env_grp != nullptr && atoi(env_grp) != 0;
-    if (!ggml_metal_extra_fusion_enabled() || (env_val == 0 && !en_grp)) {
+    const char * env = getenv("GGML_METAL_FUSED_MMID_REDUCE");
+    const int env_val = env ? atoi(env) : 0;
+    if (!ggml_metal_extra_fusion_enabled() || env_val == 0) {
         return false;
     }
 
@@ -1358,11 +1351,7 @@ static bool ggml_metal_fusion_check_mmid_reduce(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        const bool use_mm  = ggml_metal_op_mul_mat_id_use_mm(mmid, true);
-        const bool use_grp = !use_mm && ggml_metal_op_mul_mat_id_use_mv_grp(mmid, 2);
-        const bool ok_mm   = use_mm && env_val != 0 && (env_val == 2 || mmid->ne[2] >= 64);
-        const bool ok_grp  = use_grp && en_grp;
-        if (!ok_mm && !ok_grp) {
+        if (!ggml_metal_op_mul_mat_id_use_mm(mmid, true) || (env_val != 2 && mmid->ne[2] < 64)) {
             return false;
         }
         if (!mmid->data || !mmid->buffer || !mmid->src[0]->data || !mmid->src[1]->data ||
@@ -1373,8 +1362,8 @@ static bool ggml_metal_fusion_check_mmid_reduce(
         if (!bd || ggml_metal_buffer_get_id((ggml_metal_buffer_t) bd->context, match.dst).offs % 16 != 0) {
             return false;
         }
-        // dst may alias mmid's elided body, but must NOT overlap mmid's extra_tpe + extra_ids tail when using mm_id
-        if (ok_mm && mmid->buffer == match.dst->buffer) {
+        // dst may alias mmid's elided body, but must NOT overlap mmid's extra_tpe + extra_ids tail
+        if (mmid->buffer == match.dst->buffer) {
             const int64_t t_start = (int64_t) mmid->data + (int64_t) ggml_nbytes(mmid);
             const int64_t t_end   = (int64_t) mmid->data + (int64_t) ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
             const int64_t d_start = (int64_t) match.dst->data;
@@ -1578,10 +1567,7 @@ static bool ggml_metal_fusion_check_hc_up_pre(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        const bool small_ok = (env_val == 2) && mm->src[0]->ne[0] == 256 &&
-                              mm->ne[1] >= 1 && mm->ne[1] <= 8 && x->type == GGML_TYPE_F32;
-        const bool big_ok   = ggml_metal_op_mul_mat_use_mm(mm, true) && mm->ne[1] >= 64;
-        if (!small_ok && !big_ok) {
+        if (!ggml_metal_op_mul_mat_use_mm(mm, true) || (env_val != 2 && mm->ne[1] < 64)) {
             return false;
         }
         if (!mm->src[0]->data || !mm->src[1]->data || !x->data || !pre->data) {
@@ -1676,6 +1662,22 @@ static bool ggml_metal_fusion_check_concat_ssm_conv_silu(
             return b && (ggml_metal_buffer_get_id((ggml_metal_buffer_t) b->context, t).offs % 16 == 0);
         };
         if (!aligned16(x) || !aligned16(w) || !aligned16(un)) {
+            return false;
+        }
+        // direct conv+silu reads neighboring tokens x[t - k*dil], so output must not overlap x or st (even in-place)
+        auto overlaps_any = [](const ggml_tensor * a, const ggml_tensor * b) {
+            while (a && a->view_src) { a = a->view_src; }
+            while (b && b->view_src) { b = b->view_src; }
+            if (!a || !b || !a->buffer || !b->buffer || a->buffer != b->buffer || !a->data || !b->data) {
+                return false;
+            }
+            const int64_t a0 = (int64_t) a->data;
+            const int64_t a1 = a0 + (int64_t) ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+            const int64_t b0 = (int64_t) b->data;
+            const int64_t b1 = b0 + (int64_t) ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+            return a0 < b1 && b0 < a1;
+        };
+        if (overlaps_any(un, x) || overlaps_any(un, st)) {
             return false;
         }
     }
@@ -2076,6 +2078,12 @@ static bool ggml_metal_fusion_check_memory_ranges(
     };
 
     auto nodes_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        while (a && a->view_src) {
+            a = a->view_src;
+        }
+        while (b && b->view_src) {
+            b = b->view_src;
+        }
         if (!a || !b || !a->data || !b->data || !a->buffer || !b->buffer) {
             return false;
         }

@@ -636,7 +636,6 @@ struct llama_layer {
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
     struct ggml_tensor * ple_conv1d     = nullptr;
-    struct ggml_tensor * ple_conv1d_f32 = nullptr; // ple_conv1d pre-cast to F32 at load (VX_PLE_CONV_F32)
 
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;

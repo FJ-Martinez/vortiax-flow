@@ -1073,10 +1073,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
 
     // the specialized kernels unroll over a compile-time row length
-    const bool fast = ggml_metal_mul_mv_mma_is_fast(tsrc0);
-    const int  ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
+    const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
-    snprintf(base, 256, "kernel_mul_mv_mma_%s%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), fast ? "_fast" : "", ggml_type_name(tsrc1), nt, rt);
+    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -2170,59 +2169,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, int mode) {
-    char base[256];
-    char name[256];
-
-    const ggml_type tsrc0 = op->src[0]->type;
-    const int ne00 = (int) op->src[0]->ne[0];
-    const int ne21 = (int) op->src[2]->ne[1];
-    const int nb32 = ne00 / 32;
-    const bool split = (nb32 < 32 && (32 % nb32) == 0);
-    const int ntx  = split ? nb32 : 32;
-    const int nrep = 32 / ntx;
-    const int nr0  = nrep;
-    static const int env_nsg = getenv("GGML_METAL_MV_ID_GRP_NSG") ? atoi(getenv("GGML_METAL_MV_ID_GRP_NSG")) : 0;
-    const int nsg  = (env_nsg == 1 || env_nsg == 2 || env_nsg == 4) ? env_nsg : 4;
-    const char * env_mmax_s = getenv("GGML_METAL_MV_ID_GRP_MMAX");
-    const int env_mmax = env_mmax_s ? atoi(env_mmax_s) : 0;
-    int mmax = ne21 < 4 ? ne21 : 4;
-    if (env_mmax >= 1 && env_mmax <= 4 && env_mmax < mmax) {
-        mmax = env_mmax;
-    }
-    size_t smem = 0;
-    if (tsrc0 == GGML_TYPE_IQ2_S) {
-        smem = 1024 * sizeof(uint64_t);
-    } else if (tsrc0 == GGML_TYPE_IQ3_XXS) {
-        smem = 256 * sizeof(uint32_t) + 128;
-    }
-
-    static const int noneg_mode = getenv("GGML_METAL_MV_ID_NONEG") ? atoi(getenv("GGML_METAL_MV_ID_NONEG")) : 1;
-    const bool id_neg = !(noneg_mode == 2 || (noneg_mode == 1 && op->op_params[0] == 1));
-
-    const char * mstr = (mode == 1) ? "swiglu" : (mode == 2 ? "reduce" : "plain");
-    snprintf(base, sizeof(base), "kernel_mul_mv_id_grp_%s_%s_f32", mstr, ggml_type_name(tsrc0));
-    snprintf(name, sizeof(name), "%s_nsg=%d_split=%d_neg=%d_m=%d", base, nsg, (int) split, (int) id_neg, mmax);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_int16(cv, nsg,    FC_MUL_MV + 0);
-        ggml_metal_cv_set_bool (cv, split,  FC_MUL_MV + 5);
-        ggml_metal_cv_set_bool (cv, id_neg, FC_MUL_MV + 8);
-        ggml_metal_cv_set_int16(cv, mmax,   FC_MUL_MV + 9);
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-        ggml_metal_cv_free(cv);
-    }
-
-    res.nr0  = nr0;
-    res.nr1  = 1;
-    res.nsg  = nsg;
-    res.smem = smem;
-
-    return res;
-}
-
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
@@ -3051,17 +2997,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_no
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
     res.smem = 32 * sizeof(float);
-    return res;
-}
-
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_up_pre_small(ggml_metal_library_t lib) {
-    const char * name = "kernel_hc_up_pre_q4_K_f32_small";
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-    }
-    res.nsg  = 4;
-    res.smem = 0;
     return res;
 }
 

@@ -62,27 +62,11 @@ static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 // weights per K step of the q5_K and generic few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
 
-// GGML_METAL_MMA_FAST=1 (or list of q4_K, q6_K): use specialized half8x8 x float8x8
-//   few-row MMA kernels for q4_K and q6_K (default 0 = off, preserving existing models bit-for-bit).
-bool ggml_metal_mul_mv_mma_is_fast(enum ggml_type type) {
-    const char * v = getenv("GGML_METAL_MMA_FAST");
-    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
-        return false;
-    }
-    const bool all = (v[0] == '1' && v[1] == '\0');
-    if (type == GGML_TYPE_Q4_K) { return all || strstr(v, "q4_K") != nullptr; }
-    if (type == GGML_TYPE_Q6_K) { return all || strstr(v, "q6_K") != nullptr; }
-    return false;
-}
-
 enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    if (type == GGML_TYPE_Q5_K || ggml_metal_mul_mv_mma_is_fast(type)) {
-        return GGML_METAL_MMA_KIND_Q5_K;
-    }
-    return GGML_METAL_MMA_KIND_GEN;
+    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
@@ -131,9 +115,6 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     }
     if (type == GGML_TYPE_F8_E4M3) {
         return 32;
-    }
-    if (ggml_metal_mul_mv_mma_is_fast(type) && type == GGML_TYPE_Q6_K) {
-        return 128;
     }
     return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
 }
