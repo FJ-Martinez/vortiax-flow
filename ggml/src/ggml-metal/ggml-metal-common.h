@@ -31,6 +31,7 @@ enum ggml_mem_range_type {
 typedef struct ggml_mem_ranges * ggml_mem_ranges_t;
 
 ggml_mem_ranges_t ggml_mem_ranges_init(int debug);
+void ggml_mem_ranges_set_align(ggml_mem_ranges_t mrs, uint64_t align);
 void ggml_mem_ranges_free(ggml_mem_ranges_t mrs);
 
 // remove all ranges from the set

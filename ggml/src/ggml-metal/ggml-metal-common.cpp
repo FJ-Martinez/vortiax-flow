@@ -221,6 +221,7 @@ struct ggml_mem_ranges {
     std::vector<ggml_mem_range> ranges;
 
     int debug = 0;
+    uint64_t align = 1;
 };
 
 ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
@@ -228,8 +229,15 @@ ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
 
     res->ranges.reserve(256);
     res->debug = debug;
+    res->align = 1;
 
     return res;
+}
+
+void ggml_mem_ranges_set_align(ggml_mem_ranges_t mrs, uint64_t align) {
+    if (mrs && align > 0 && (align & (align - 1)) == 0) {
+        mrs->align = align;
+    }
 }
 
 void ggml_mem_ranges_free(ggml_mem_ranges_t mrs) {
@@ -241,6 +249,11 @@ void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs) {
 }
 
 static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+    if (mrs->align > 1) {
+        const uint64_t mask = mrs->align - 1;
+        mr.p0 = mr.p0 & ~mask;
+        mr.p1 = (mr.p1 + mask) & ~mask;
+    }
     mrs->ranges.push_back(mr);
 
     return true;
@@ -323,6 +336,11 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
 }
 
 static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+    if (mrs->align > 1) {
+        const uint64_t mask = mrs->align - 1;
+        mr.p0 = mr.p0 & ~mask;
+        mr.p1 = (mr.p1 + mask) & ~mask;
+    }
     for (size_t i = 0; i < mrs->ranges.size(); i++) {
         const auto & cmp = mrs->ranges[i];
 
@@ -336,7 +354,11 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        const bool overlap = mrs->align > 1
+            ? (mr.p0 < cmp.p1 && mr.p1 > cmp.p0)
+            : (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0);
+
+        if (overlap) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,

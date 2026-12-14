@@ -91,6 +91,13 @@ struct ggml_metal_op {
             if (m > 0.0f) { host_spin_rpu = m; }
         }
         host_ranges  = host_overlap ? ggml_mem_ranges_init(0) : nullptr;
+        if (host_ranges) {
+            const char * ha = getenv("GGML_METAL_HOST_ALIGN");
+            uint64_t align = (ha && atoi(ha) >= 1) ? (uint64_t) atoi(ha) : 256;
+            if ((align & (align - 1)) == 0 && align > 1) {
+                ggml_mem_ranges_set_align(host_ranges, align);
+            }
+        }
 
         // per-op GPU timing, read for every graph so it can be switched on for a few tokens
         const char * prof = getenv("GGML_METAL_PROFILE_OPS");

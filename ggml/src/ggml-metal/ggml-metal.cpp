@@ -349,7 +349,21 @@ static ggml_backend_buffer_t ggml_backend_metal_buffer_type_shared_alloc_buffer(
 }
 
 static size_t ggml_backend_metal_buffer_type_shared_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    // Apple Silicon CPU/GPU cache lines are 128 B (SLC/GPU sectors up to 256 B).
+    // With GGML_METAL_HOST_OPS_OVERLAP=1, the CPU writes host-op outputs into the same
+    // shared compute buffer concurrently with GPU writes to adjacent tensors; 32 B
+    // alignment caused cache-line false sharing and non-deterministic output corruption.
+    static const size_t align = [] {
+        const char * v = getenv("GGML_METAL_SHARED_ALIGN");
+        if (v && atoi(v) >= 32) {
+            size_t a = (size_t) atoi(v);
+            if ((a & (a - 1)) == 0) {
+                return a;
+            }
+        }
+        return (size_t) 256;
+    }();
+    return align;
 
     GGML_UNUSED(buft);
 }
