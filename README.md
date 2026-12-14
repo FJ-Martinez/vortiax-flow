@@ -93,7 +93,16 @@ build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gg
 | `--moe-stream-io-threads <n>` | read threads |
 | `--moe-stream-direct` | `O_DIRECT` reads (bypass the page cache) |
 
-On a MacBook Pro M1 Pro (16 GB), Qwen4 35B-A3B with `--moe-stream-cache 4` generates 23-28 tok/s.
+Qwen4 35B-A3B on a MacBook Pro M1 Pro (16 GB), 2,048-token prompt, without MTP:
+
+| `--moe-stream-cache` | Prefill | Generation |
+|---|---|---|
+| 6 | 320 tok/s | 27 tok/s |
+| 8 | 354 tok/s | 29 tok/s |
+| 10 | 340 tok/s | 33 tok/s |
+
+Measured with `-b 512 -ub 512`. A large cache together with a large batch can exceed the GPU memory limit (12.7 GB on this Mac)
+and fail: lower one of the two.
 
 With `--moe-stream` the tools apply the recommended settings that keep the output exact (polling for the stops, the n-1
 predictor and the reuse predictor from the GGUF or from files next to it, the standard per-layer cache split, and a prefetch
