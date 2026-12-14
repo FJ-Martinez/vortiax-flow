@@ -783,7 +783,7 @@ void llama_moe_stream::pf_alloc() {
     pf_ctx.reset(ggml_init(params));
     // the staging memory is the decode cache of the last layers, lent while a prefill runs (as Anemll Forge does): no memory of
     //   its own. Those layers' caches are emptied when a prefill starts and refill on demand in the decode. VX_PF_BORROW=0: own
-    //   buffers. The region is the contiguous tail of the cache buffer, whole layers only
+    //   buffers. The region is the last contiguous run of layers of the cache buffer, whole layers only
     ggml_backend_buffer_t borrow_buf = nullptr;
     uint8_t * borrow_lo = nullptr;
     {
@@ -795,6 +795,9 @@ void llama_moe_stream::pf_alloc() {
             for (int32_t il = (int32_t) n_pf_layers - 1; il >= 0 && (size_t) (hi - lo) < want; il--) {
                 const auto & sl = layers[il];
                 if (!sl) { continue; }
+                // a layer that holds all its experts may run without a stop (static_ids: slot e = expert e) and nothing would
+                //   load them again after the loan: never lent, the region starts over below it
+                if (sl->n_slots >= sl->n_expert) { lo = hi = nullptr; borrow_buf = nullptr; took.clear(); continue; }
                 uint8_t * a = nullptr; uint8_t * b = nullptr; ggml_backend_buffer_t buf = nullptr; bool ok = true;
                 for (const auto & w : sl->weights) {
                     uint8_t * d = (uint8_t *) w.cache->data;
