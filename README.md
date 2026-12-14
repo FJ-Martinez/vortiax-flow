@@ -29,10 +29,19 @@ Qwen4 and Qwen3.8 were measured on 2026-12-13, the others on 2026-12-10.
 With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives 46.6 tok/s on a single
 question (mean of 4 seeds), 43.5 over a 3-message conversation and 49.9 writing code (one run). Qwen3.6 gives ~44 tok/s in chat.
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
-These MTP figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
+The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
 with the draft), which is not part of this repository yet. `llama-server --spec-type draft-mtp` runs the same MTP layer with
-llama.cpp's own loop, and for Qwen4 with streaming it does not pay off yet: on a MacBook Pro M1 Pro it gives 14-20 tok/s, against
-23-28 without MTP. Leave it off there.
+llama.cpp's own loop. Its best draft length depends on the text: long drafts pay off in code, not in prose. Qwen4 on a
+MacBook Pro M1 Pro (16 GB), `--moe-stream-cache 8`, greedy, 400 tokens, second run:
+
+| `--spec-draft-n-max` | Code (Tetris in HTML) | Prose |
+|---|---|---|
+| no MTP | 29.5 tok/s | 29.5 tok/s |
+| 2 | 37.7 tok/s | 29.1 tok/s |
+| 3 | 43.8 tok/s | 27.8 tok/s |
+| 5 | **46.2 tok/s** | 22.7 tok/s |
+
+With Qwen3.6 on the same Mac, drafts of 1 and 2 tokens were slower than no MTP (28 against 37 tok/s over four short texts).
 
 ## How it works
 
