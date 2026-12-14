@@ -29,11 +29,10 @@ Qwen4 and Qwen3.8 were measured on 2026-12-13, the others on 2026-12-10.
 With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives 46.6 tok/s on a single
 question (mean of 4 seeds), 43.5 over a 3-message conversation and 49.9 writing code (one run). Qwen3.6 gives ~44 tok/s in chat.
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
-The draft length is `--spec-draft-n-max` (3 by default):
-
-```bash
-build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf --moe-stream-cache 4 --spec-type draft-mtp --spec-draft-n-max 3
-```
+These MTP figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
+with the draft), which is not part of this repository yet. `llama-server --spec-type draft-mtp` runs the same MTP layer with
+llama.cpp's own loop, and for Qwen4 with streaming it does not pay off yet: on a MacBook Pro M1 Pro it gives 14-20 tok/s, against
+23-28 without MTP. Leave it off there.
 
 ## How it works
 
@@ -74,10 +73,10 @@ A GGUF that is not reordered still loads, but `--moe-stream` needs the reordered
 ## Use on the Mac
 
 Build as llama.cpp (see [docs/build.md](docs/build.md)). `llama-server` downloads its web UI by version number; use the
-llama.cpp version this fork is based on:
+closest llama.cpp version to the one this fork is based on:
 
 ```bash
-HF_UI_VERSION=b12361 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=ON -DLLAMA_BUILD_UI=OFF
+HF_UI_VERSION=b13146 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=ON -DLLAMA_BUILD_UI=OFF
 cmake --build build -j --target llama-cli llama-server llama-bench
 ```
 
@@ -93,6 +92,8 @@ build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gg
 | `--moe-stream-cache <NG\|Ns>` | expert cache: GiB (`4`) or slots per layer (`64s`); implies `--moe-stream` |
 | `--moe-stream-io-threads <n>` | read threads |
 | `--moe-stream-direct` | `O_DIRECT` reads (bypass the page cache) |
+
+On a MacBook Pro M1 Pro (16 GB), Qwen4 35B-A3B with `--moe-stream-cache 4` generates 23-28 tok/s.
 
 With `--moe-stream` the tools apply the recommended settings that keep the output exact (polling for the stops, the n-1
 predictor and the reuse predictor from the GGUF or from files next to it, the standard per-layer cache split, and a prefetch
