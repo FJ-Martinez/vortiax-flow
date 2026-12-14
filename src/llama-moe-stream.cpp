@@ -779,6 +779,23 @@ void llama_moe_stream::pf_alloc() {
         for (const auto & w : sl->weights) { b += pad(w.nb_expert * sl->n_expert); n_t++; }
         need[sl->il & 1] = std::max(need[sl->il & 1], b);
     }
+    // VX_PF_KEEP=n: up to n layers applied more than once keep their experts during the whole batch, if the borrowed cache has room
+    pf_region.assign(n_pf_layers, 0);
+    for (uint32_t il = 0; il < n_pf_layers; il++) { pf_region[il] = (int32_t) (il & 1); }
+    std::vector<std::pair<int32_t, size_t>> keep;   // layer, bytes
+    size_t keep_bytes = 0;
+    {
+        const char * kv = std::getenv("VX_PF_KEEP");
+        const int n_keep = kv ? std::atoi(kv) : 0;
+        for (uint32_t il = 0; il < n_pf_layers && (int) keep.size() < n_keep; il++) {
+            if (!layers[il] || std::count(app_order.begin(), app_order.end(), (int32_t) il) < 2) { continue; }
+            size_t b = 0;
+            for (const auto & w : layers[il]->weights) { b += pad(w.nb_expert * layers[il]->n_expert); }
+            keep.push_back({ (int32_t) il, b });
+            keep_bytes += b;
+        }
+    }
+    std::vector<size_t> region_off = { 0, pad(need[0]) };
     ggml_init_params params = { ggml_tensor_overhead() * (n_t + 1), nullptr, true };
     pf_ctx.reset(ggml_init(params));
     // the staging memory is the decode cache of the last layers, lent while a prefill runs (as Anemll Forge does): no memory of
@@ -792,12 +809,12 @@ void llama_moe_stream::pf_alloc() {
         if ((bv == nullptr || std::atoi(bv) != 0) && !dyn_enabled()) {
             uint8_t * lo = nullptr; uint8_t * hi = nullptr;
             std::vector<int32_t> took;
-            for (int32_t il = (int32_t) n_pf_layers - 1; il >= 0 && (size_t) (hi - lo) < want; il--) {
+            for (int32_t il = (int32_t) n_pf_layers - 1; il >= 0 && (size_t) (hi - lo) < want + keep_bytes; il--) {
                 const auto & sl = layers[il];
                 if (!sl) { continue; }
                 // a layer that holds all its experts may run without a stop (static_ids: slot e = expert e) and nothing would
-                //   load them again after the loan: never lent, the region starts over below it
-                if (sl->n_slots >= sl->n_expert) { lo = hi = nullptr; borrow_buf = nullptr; took.clear(); continue; }
+                //   load them again after the loan: never lent, the region starts over below it (or ends here, if it is enough)
+                if (sl->n_slots >= sl->n_expert) { if (lo && (size_t) (hi - lo) >= want + align) { break; } lo = hi = nullptr; borrow_buf = nullptr; took.clear(); continue; }
                 uint8_t * a = nullptr; uint8_t * b = nullptr; ggml_backend_buffer_t buf = nullptr; bool ok = true;
                 for (const auto & w : sl->weights) {
                     uint8_t * d = (uint8_t *) w.cache->data;
@@ -819,6 +836,18 @@ void llama_moe_stream::pf_alloc() {
                 pf_bufs = { borrow_buf, borrow_buf };
                 LLAMA_LOG_INFO("%s: whole-layer prefill: staging lent by the decode cache of %zu layers (%d-%d)\n",
                         __func__, took.size(), took.back(), took.front());
+                size_t off = want;
+                for (const auto & k : keep) {
+                    if (off + k.second > (size_t) (hi - borrow_lo)) { break; }
+                    pf_region[k.first] = (int32_t) region_off.size();
+                    region_off.push_back(off);
+                    off += k.second;
+                    pf_kept++;
+                }
+                if (pf_kept > 0) {
+                    LLAMA_LOG_INFO("%s: whole-layer prefill: %d repeated layers read once per batch (%d-%d), %.1f MiB borrowed\n",
+                            __func__, pf_kept, keep.front().first, keep[pf_kept - 1].first, (hi - borrow_lo) / 1048576.0);
+                }
             }
         }
     }
@@ -839,7 +868,7 @@ void llama_moe_stream::pf_alloc() {
         auto & sl = layers[il];
         if (!sl) { continue; }
         ggml_backend_buffer_t b = pf_bufs[sl->il & 1];
-        uint8_t * base = pf_borrow ? borrow_lo + ((sl->il & 1) ? pad(need[0]) : 0) : (uint8_t *) ggml_backend_buffer_get_base(b);
+        uint8_t * base = pf_borrow ? borrow_lo + region_off[pf_region[sl->il]] : (uint8_t *) ggml_backend_buffer_get_base(b);
         size_t off = 0;
         for (auto & w : sl->weights) {
             ggml_tensor * t = ggml_new_tensor_3d(pf_ctx.get(), w.cache->type, w.cache->ne[0], w.cache->ne[1], sl->n_expert);
@@ -852,6 +881,9 @@ void llama_moe_stream::pf_alloc() {
     }
     // own descriptors without the page cache (F_NOCACHE, no read-ahead): 9 GB per prompt through the page cache pushed the
     //   iPhone into memory warnings and halved the read speed (Anemll Forge does the same: 8 threads, F_NOCACHE)
+    pf_loaded.assign(region_off.size(), -1);
+    pf_loading.assign(region_off.size(), -1);
+    pf_pending.assign(region_off.size(), 0);
     pf_full = true;
     int nt = 8;
     if (const char * t = std::getenv("VX_PF_FULL_THREADS")) { nt = std::max(1, std::atoi(t)); }
@@ -861,7 +893,7 @@ void llama_moe_stream::pf_alloc() {
 }
 
 void llama_moe_stream::pf_request_locked(int32_t il) {
-    const int p = il & 1;
+    const int p = pf_region[il];
     if (pf_loaded[p] == il || pf_loading[p] == il) { return; }
     GGML_ASSERT(pf_pending[p] == 0 && "whole-layer prefill: the staging buffer is still being read");
     auto & sl = *layers[il];
@@ -904,12 +936,45 @@ void llama_moe_stream::pf_borrow_begin() {
         }
         return true;
     });
+    lk.unlock();
+    // what the decode wrote over the staging since the last prefill is not there any more
+    std::unique_lock<std::mutex> lkp(pf_mtx);
+    pf_cv.wait(lkp, [&] { for (int32_t n : pf_pending) { if (n != 0) { return false; } } return true; });
+    std::fill(pf_loaded.begin(), pf_loaded.end(), -1);
+}
+
+void llama_moe_stream::pf_prefetch_next(int32_t il) {
+    std::lock_guard<std::mutex> lk(pf_mtx);
+    const int32_t n_pf_layers = (int32_t) pf_region.size();
+    const bool looped = !app_order.empty();
+    const int32_t n_app = looped ? (int32_t) app_order.size() : n_pf_layers;
+    if (looped) {
+        // the host op only knows its layer: follow the execution order, from the start with the first layer
+        int32_t p = pf_pos + 1;
+        if (p >= n_app || app_order[p] != il) {
+            p = (int32_t) (std::find(app_order.begin(), app_order.end(), il) - app_order.begin());
+        }
+        pf_pos = p;
+    } else {
+        pf_pos = il;
+    }
+    // the first application ahead whose layer is not in memory; its region must be free: not used by this layer (its GPU work
+    //   starts now) nor by the ones in between
+    std::vector<int32_t> used = { pf_region[il] };
+    for (int32_t k = pf_pos + 1; k < n_app; k++) {
+        const int32_t j = looped ? app_order[k] : k;
+        if (j < 0 || j >= n_pf_layers || !layers[j]) { continue; }
+        const int32_t r = pf_region[j];
+        if (pf_loaded[r] == j || pf_loading[r] == j) { used.push_back(r); continue; }
+        if (std::find(used.begin(), used.end(), r) == used.end() && pf_pending[r] == 0) { pf_request_locked(j); }
+        break;
+    }
 }
 
 void llama_moe_stream::pf_wait(int32_t il) {
     if (pf_borrow && !pf_borrow_active.load()) { pf_borrow_begin(); }
     std::unique_lock<std::mutex> lk(pf_mtx);
-    const int p = il & 1;
+    const int p = pf_region[il];
     if (pf_loaded[p] != il && pf_loading[p] != il) {
         pf_cv.wait(lk, [&] { return pf_pending[p] == 0; });   // a read of another layer still in flight in this buffer
         pf_request_locked(il);
@@ -937,8 +1002,8 @@ void llama_moe_stream::pf_worker() {
             done += (size_t) r;
         }
         std::lock_guard<std::mutex> lk(pf_mtx);
-        if (--pf_pending[c.parity] == 0) {
-            pf_loaded[c.parity] = pf_loading[c.parity]; pf_loading[c.parity] = -1;
+        if (--pf_pending[c.region] == 0) {
+            pf_loaded[c.region] = pf_loading[c.region]; pf_loading[c.region] = -1;
             pf_cv.notify_all();
         }
     }
@@ -986,16 +1051,9 @@ void llama_moe_stream_pf_full(ggml_tensor * dst, int ith, int nth, void * userda
     auto * sl  = (llama_moe_stream_layer *) userdata;
     auto * mgr = sl->mgr;
     mgr->pf_wait(sl->il);
-    // the next streamed layer goes into the other buffer, last used by layer il-1 (done: this host op runs after it)
-    const int32_t n_pf_layers = (int32_t) std::min<size_t>(mgr->n_layer_trunk, mgr->layers.size());
-    for (int32_t j = sl->il + 1; j < n_pf_layers; j++) {
-        if (!mgr->layers[j]) { continue; }
-        if ((j & 1) != (sl->il & 1)) {
-            std::lock_guard<std::mutex> lk(mgr->pf_mtx);
-            if (mgr->pf_pending[j & 1] == 0) { mgr->pf_request_locked(j); }
-        }
-        break;
-    }
+    // the next layer to read goes into a region that nobody uses any more (the layers before this one are done: this host op
+    //   runs after them)
+    mgr->pf_prefetch_next(sl->il);
     const ggml_tensor * a = dst->src[0];
     GGML_ASSERT(ggml_is_contiguous(a) && ggml_nbytes(a) == ggml_nbytes(dst));
     memcpy(dst->data, a->data, ggml_nbytes(dst));
