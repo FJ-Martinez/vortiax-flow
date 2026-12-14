@@ -73,6 +73,10 @@ can differ from the plain path; they are off by default:
 
 The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
+**Known issue in v0.1.** On the iPhone, Kolibri 1.1 gives a different greedy text than the one recorded in early December. The cause is
+not known yet. Qwen3.6, Qwen3.8, Gemma 4, Flint and Inkling 2 give the same text as before; LFM2.5 24B was not re-checked on the
+iPhone with this version.
+
 ## Models
 
 Prepared GGUF files (reordered, with the predictors inside as `vx.pred.*` tensors) are on Hugging Face:
@@ -139,4 +143,6 @@ nemotron-h. Other MoE architectures load as in llama.cpp, without streaming.
 
 Vortiax Flow is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and the ggml authors, and keeps
 its MIT license ([LICENSE](LICENSE)). The original README is in [docs/README-llama.cpp.md](docs/README-llama.cpp.md).
+The expert streaming started from the work of Junchao Lyu in
+[llama.cpp PR #25294](https://github.com/ggml-org/llama.cpp/pull/25294). Kolibri 1.1 support is by Steffen Hirschmann (Aleph Alpha).
 Vortiax Flow changes: FJ Martínez ([@vortiax](https://x.com/vortiax)).
