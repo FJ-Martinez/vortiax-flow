@@ -324,10 +324,18 @@ llama_context::llama_context(
     n_ubatch_max     = cparams.n_ubatch;
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
-    // LLAMA_N_OUTPUTS_MAX for the command-line tools (a GGUF with a pruned head needs one output per ubatch)
-    if (params.n_outputs_max == 0) {
+    // LLAMA_N_OUTPUTS_MAX overrides the default (0 = one output per token of the batch, as upstream)
+    // pruned LM head (output.kept, the Vortiax Flow GGUFs): reserving one output per token of a 4096-token batch takes
+    //   several GB of compute buffer (9.5 GB with MedGemma), so the default there is 32 outputs per batch: enough for
+    //   generation, several sequences and speculative drafts. Asking for more fails in decode with a message
+    if (params.n_outputs_max == 0 && !llama_model_has_encoder(&model)) {
         if (const char * no = getenv("LLAMA_N_OUTPUTS_MAX")) {
-            cparams.n_outputs_max = std::max<uint32_t>(1, (uint32_t) atoi(no));
+            const int v = atoi(no);
+            cparams.n_outputs_max = v > 0 ? (uint32_t) v : cparams.n_batch;
+        } else if (model.moe_stream() && model.moe_stream()->vocab_head != nullptr) {
+            cparams.n_outputs_max = std::min<uint32_t>(cparams.n_batch, std::max<uint32_t>(32, params.n_seq_max));
+            LLAMA_LOG_INFO("%s: pruned LM head: at most %u outputs per batch (LLAMA_N_OUTPUTS_MAX=0 for all)\n",
+                    __func__, cparams.n_outputs_max);
         }
     }
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -2458,6 +2466,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         break;
+    }
+
+    if ((uint32_t) n_outputs_all > cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: the batch asks for %d outputs, the context reserves %u (set LLAMA_N_OUTPUTS_MAX=0 or a larger "
+                "n_outputs_max)\n", __func__, n_outputs_all, cparams.n_outputs_max);
+        return -1;
     }
 
     // reserve output buffer

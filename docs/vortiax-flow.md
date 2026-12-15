@@ -31,6 +31,11 @@ With `--moe-stream`, `common_moe_stream_defaults` sets these variables when they
 Layers whose cache holds all their experts are loaded whole and lose their stop (`LLAMA_MOE_STREAM_FULL_STATIC=0` keeps them
 streamed).
 
+The Vortiax Flow GGUFs carry a pruned LM head (`output.kept`). With it the context reserves at most 32 outputs per batch
+(enough for generation, several sequences and speculative drafts) instead of one per token: with a 4096-token batch the
+compute buffer goes from 9.5 GB to 1.3 GB (MedGemma). A batch that asks for more outputs fails with a message;
+`LLAMA_N_OUTPUTS_MAX=N` sets another limit and `LLAMA_N_OUTPUTS_MAX=0` restores one output per token.
+
 ## Main variables
 
 | Variable | |
