@@ -1,0 +1,19 @@
+name: Model or feature request
+description: A model you would like to stream, or something the engine should do.
+title: "Request: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+      description: For a model, a link to it. For a feature, what it should do.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you would use it for, and on which device.
+    validations:
+      required: false

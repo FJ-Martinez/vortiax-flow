@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Got an idea?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/ideas
-    about: Pop it there. It may then become an enhancement ticket.
-  - name: Got a question?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/q-a
-    about: Ask a question there!
-  - name: Want to contribute?
-    url: https://github.com/ggml-org/llama.cpp/wiki/contribute
-    about: Head to the contribution guide page of the wiki for areas you can help with
+  - name: Question
+    url: https://github.com/FJ-Martinez/vortiax-flow/discussions/categories/q-a
+    about: How to run a model, which settings to use, what to expect on your device.
+  - name: Idea
+    url: https://github.com/FJ-Martinez/vortiax-flow/discussions/categories/ideas
+    about: Something you would like to see, before it becomes a request.
+  - name: Bug that also happens without --moe-stream
+    url: https://github.com/ggml-org/llama.cpp/issues
+    about: If the problem is the same with plain llama.cpp, report it upstream.

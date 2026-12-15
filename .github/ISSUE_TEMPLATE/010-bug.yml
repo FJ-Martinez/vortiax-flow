@@ -1,0 +1,69 @@
+name: Bug
+description: A crash, a wrong answer or a load failure with expert streaming.
+title: "Bug: "
+labels: ["bug-unconfirmed"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting it. If the same happens without `--moe-stream`, it is probably a llama.cpp bug:
+        please check upstream first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `llama-cli --version`, or the commit you built.
+      placeholder: "version: 1 (f8dd36871)"
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - iPhone / iPad (iOS app)
+        - Mac (Apple silicon)
+        - Linux
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Device and memory
+      placeholder: "e.g. iPhone 18 Pro Max (12 GB), MacBook Pro M1 Pro (16 GB)"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Link to the GGUF you used. Streaming needs a reordered GGUF.
+      placeholder: "https://huggingface.co/FJ-Martinez/Qwen4-35B-A3B-VortiaxFlow-GGUF"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and settings
+      description: The exact command, and any `LLAMA_MOE_*`, `VX_*` or `GGML_*` variables you set.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what you got, and whether it happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: The full output, including the load lines. Attach a file if it is long.
+      render: text
+    validations:
+      required: false

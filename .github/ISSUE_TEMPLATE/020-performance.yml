@@ -1,0 +1,51 @@
+name: Performance
+description: Slower than expected, or a big drop during a conversation.
+title: "Performance: "
+labels: ["performance"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `llama-cli --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Device, memory and free disk
+      placeholder: "e.g. iPhone 18 Pro Max (12 GB), 80 GB free"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Link to the GGUF you used.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and settings
+      description: The exact command, the expert cache size and any variables you set.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers
+      description: >
+        Prompt and generation speed you got, and what you expected. Say whether it was the first run or a later one,
+        and whether the device was cool: heat alone can cut the speed by a third.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: The full output; with `LLAMA_MOE_STREAM_PRINT_STATS=1` it also prints the streaming stats.
+      render: text
+    validations:
+      required: false
