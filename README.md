@@ -4,7 +4,7 @@
 the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and it also works on the Mac with the usual llama.cpp
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
-Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~800 tokens per second** and generates **~47 tokens per second, with
+Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~860 tokens per second** and generates **~47 tokens per second, with
 peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
 
 [Website](https://vortiax.es) · [Models on Hugging Face](https://huggingface.co/FJ-Martinez) · [LinkedIn](https://www.linkedin.com/in/fj-martinez) · [X](https://x.com/vortiax)
@@ -12,21 +12,22 @@ peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction lay
 ## Speed on the iPhone 18 Pro Max
 
 iPhone 18 Pro Max (A20 Pro, 12 GB of RAM, 6.1 GB per app with the increased memory limit entitlement). Greedy decoding with
-the engine's default settings for each model, measured over tokens 10-149 of the answer with the phone cold. Every file is
-larger than what iOS lets the app keep in memory.
+the engine's default settings for each model. Every file is larger than what iOS lets the app keep in memory.
 
-| Model | Files | Generation | Prefill (~2,000-2,400 tokens) |
-|---|---|---|---|
-| LFM2.5 24B-A2B | 7.5 GB | 58 tok/s | 623 tok/s |
-| Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | 340 tok/s |
-| Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | 303 tok/s |
-| Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | 251 tok/s |
-| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~47 with MTP, peaks of up to 52**) | **~800 tok/s** |
-| Flint 40B-A2.5B | 11.9 GB | 31 tok/s | 292 tok/s |
-| Inkling 2 Mini | 9.1 GB | 19 tok/s | 124 tok/s |
-| Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | 69 tok/s |
+| Model | Files | Generation | Prefill v0.2 | Prefill v0.1 |
+|---|---|---|---|---|
+| LFM2.5 24B-A2B | 7.5 GB | 58 tok/s | **1,120 tok/s** | 623 tok/s |
+| Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | **943 tok/s** | 340 tok/s |
+| Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | **747 tok/s** | 303 tok/s |
+| Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | **573 tok/s** | 251 tok/s |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~47 with MTP, peaks of up to 52**) | **864 tok/s** | ~860 tok/s |
+| Flint 40B-A2.5B | 11.9 GB | 31 tok/s | **825 tok/s** | 292 tok/s |
+| Inkling 2 Mini | 9.1 GB | 19 tok/s | **291 tok/s** | 124 tok/s |
+| Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | **137 tok/s** | 69 tok/s |
 
-Qwen4 and Qwen3.8 were measured on 2026-12-13, the others on 2026-12-10.
+Generation: tokens 10-149 of the answer with the phone cold (Qwen4 and Qwen3.8 on 2026-12-13, the others on 2026-12-10).
+Prefill v0.2: a prompt of 2,500-3,200 tokens, best of two runs on 2026-12-15, with whole-layer prefill (batches of 4,096
+tokens; 2,048 for Inkling and Qwen3.8, and Inkling with `VX_PF_KEEP`). Prefill v0.1: 2,000-2,400 tokens in batches of 512.
 
 With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives ~47 tok/s on a
 single question of 300 tokens (mean of 4 runs, 2026-12-13), with peaks of up to 52 (the fastest 128 consecutive tokens of a run). It depends on the text: the
@@ -75,9 +76,24 @@ can differ from the plain path; they are off by default:
 
 The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
-**Known issue in v0.1.** On the iPhone, Kolibri 1.1 gives a different greedy text than the one recorded in early December. The cause is
-not known yet. Qwen3.6, Qwen3.8, Gemma 4, Flint and Inkling 2 give the same text as before; LFM2.5 24B was not re-checked on the
-iPhone with this version.
+## What is new in v0.2
+
+**Whole-layer prefill for every streamed model.** In v0.1 only Qwen4 had it. With batches of 1,024 tokens or more, each layer
+reads all of its experts once per batch with large sequential reads, instead of the experts each group of 512 tokens asks
+for; the staging memory is borrowed from the decode cache of the last layers, so it costs no extra memory. The prefill is
+2-3 times faster on the iPhone and the generation does not change. The output is the same as the usual prefill with the same
+batch size (a larger batch rounds some sums differently, as in llama.cpp).
+
+- Inkling 2 Mini: fixed garbled output with whole-layer prefill (its NVFP4 expert scales were missing), the relative position
+  bias is no longer computed twice (2.3 GB less compute memory), and the attention runs in blocks of queries
+  (`VX_REL_BLOCK`, 512 by default).
+- Looped models (Inkling applies 12 of its layers three times): the prefill follows the execution order, and `VX_PF_KEEP=n`
+  keeps up to `n` repeated layers in memory for the whole batch, so they are read once instead of three times
+  (8-9 of 12 fit on the iPhone: +10 % prefill, same text).
+- A layer that holds all its experts is never lent as staging memory.
+
+**Known issue.** On the iPhone, Kolibri 1.1 gives a different greedy text than the one recorded in early December. The cause is
+not known yet; it gives the same text from run to run.
 
 ## Models
 
@@ -120,6 +136,19 @@ Qwen4 35B-A3B on a MacBook Pro M1 Pro (16 GB), 2,048-token prompt, without MTP:
 
 Measured with `-b 512 -ub 512`. A large cache together with a large batch can exceed the GPU memory limit (12.7 GB on this Mac)
 and fail: lower one of the two.
+
+Whole-layer prefill is enabled with `VX_PF_FULL=1` and a batch of 2,048 or 4,096 tokens (`-b 4096 -ub 4096`). Same Mac,
+`--moe-stream-cache 4`, a prompt of 3,500-4,100 tokens:
+
+| Model | `-ub 512` | Whole-layer prefill |
+|---|---|---|
+| LFM2.5 24B-A2B | 355 tok/s | 627 tok/s |
+| Flint 40B-A2.5B | 173 tok/s | ~500 tok/s |
+| Qwen3.6 35B-A3B | 221 tok/s | 398 tok/s |
+| Gemma 4 26B-A4B | 190 tok/s | 351 tok/s |
+| Kolibri 1.1 | 132 tok/s | 350 tok/s |
+| Qwen3.8 Flash Next | 57 tok/s | 159 tok/s (`-ub 2048`) |
+| Inkling 2 Mini | 79 tok/s | 154 tok/s (`-ub 2048`) |
 
 With `--moe-stream` the tools apply the recommended settings that keep the output exact (polling for the stops, the n-1
 predictor and the reuse predictor from the GGUF or from files next to it, the standard per-layer cache split, and a prefetch

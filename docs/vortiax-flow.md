@@ -44,11 +44,14 @@ streamed).
 | `GGML_METAL_IQ2XXS_CONST_TABLES=1`, `GGML_METAL_IQ2XS_CONST_TABLES=1` | IQ2 kernels with their tables in constant memory (faster on the A20, same values) |
 | `GGML_METAL_TENSOR_ENABLE=1` | Metal 4 tensor API for the prefill (faster on the A20; **changes some tokens**) |
 
-### Fast prefill for Qwen4 (iPhone 18)
+### Fast prefill
 
 | Variable | |
 |---|---|
-| `VX_PF_FULL=1` | batches of 1,024 tokens or more read every expert of a layer once, with large reads (use `n_ubatch` 4096) |
+| `VX_PF_FULL=1` | whole-layer prefill: batches of 1,024 tokens or more (`VX_PF_FULL_MIN`) read every expert of a layer once, with large reads; use `n_ubatch` 4096 (2048 for Inkling and Qwen3.8, whose compute buffers are larger) |
+| `VX_PF_KEEP=n` | looped models: keep up to `n` layers that run more than once in memory for the whole batch, if the borrowed cache has room |
+| `VX_PF_BORROW=0` | own staging buffers instead of borrowing the decode cache of the last layers |
+| `VX_REL_BLOCK=n` | Inkling: attention in blocks of `n` queries (512; `0` = in one go) |
 | `GGML_METAL_FUSED_*`, `GGML_METAL_MM_*`, `GGML_METAL_GDN_CHUNK*`, `GGML_METAL_DEQUANT_F16`, `VX_HC_NORM_F16` | fused and half-precision prefill kernels (**change the rounding**; measured for Qwen4 only) |
 
 The full set is in [iphone-18-qwen4.env](iphone-18-qwen4.env). Experimental and off by default:
