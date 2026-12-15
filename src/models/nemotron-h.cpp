@@ -247,6 +247,19 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
             if (nx.ffn_exp_probs_b) {
                 pl = ggml_add(ctx0, pl, nx.ffn_exp_probs_b);
             }
+            // second row (LLAMA_MOE_STREAM_AHEAD2=K with LLAMA_MOE_PRED_ROUTER2_FILE): the MoE layer after il + 1, predicted
+            //   from this same stop, 3 to 5 layers ahead instead of 1; the host op sends row r to the (r+1)-th streamed layer
+            //   ahead, with the two-ahead limits (AHEAD2_LAYERS sets K and tau per target layer)
+            int32_t t2 = il + 2;
+            while (t2 < n_layer && model.layers[t2].ffn_gate_inp == nullptr) { t2++; }
+            if (mstream->ahead2_k > 0 && t2 < n_layer && mstream->layer(t2) != nullptr && mstream->pred_router2_for(t2) != nullptr) {
+                const auto & n2 = model.layers[t2];
+                ggml_tensor * pl2 = ggml_sigmoid(ctx0, build_lora_mm(mstream->pred_router2_for(t2), cur));
+                if (n2.ffn_exp_probs_b) {
+                    pl2 = ggml_add(ctx0, pl2, n2.ffn_exp_probs_b);
+                }
+                pl = ggml_concat(ctx0, pl, pl2, 0);
+            }
             cb(pl, "ffn_moe_pred_dense", il);
             // input and output stay allocated (output flag): the CPU reads them in the host op while the GPU goes on
             ggml_set_output(pl);
