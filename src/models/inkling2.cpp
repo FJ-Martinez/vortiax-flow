@@ -490,7 +490,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         bias = ggml_sub(ctx0, bias, sinks);
 
         // before the KV stores, so the attention stays with its KV cache under partial offload
-        ggml_build_forward_expand(gf, bias);
+        // (not with the fused mask: build_attn rebuilds the bias without the PAD and the SUB, and this one would be computed
+        //   for nothing and, with no reader, its memory never freed: 48 MiB per layer with 512 tokens)
+        if (!(rel_bias_fused() && cparams.flash_attn)) {
+            ggml_build_forward_expand(gf, bias);
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];

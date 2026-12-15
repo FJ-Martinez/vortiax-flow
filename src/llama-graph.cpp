@@ -1920,6 +1920,13 @@ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
     if (s == nullptr && cparams.ctx_other) {
         s = llama_get_model(cparams.ctx_other)->w_scales.get(w);
     }
+    // whole-layer prefill: the staging copy of an expert tensor (NVFP4: Inkling) has the scales of the streamed one
+    if (s == nullptr && w_scales && mstream && mstream->pf_full) {
+        for (const auto & sl : mstream->layers) {
+            if (!sl) { continue; }
+            for (const auto & sw : sl->weights) { if (sw.full == w) { return w_scales->get(sw.cache); } }
+        }
+    }
     return s;
 }
 
@@ -4152,7 +4159,9 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias = nullptr,
-        ggml_tensor * bias_idxs = nullptr) {
+        ggml_tensor * bias_idxs = nullptr,
+            int64_t   q_block = 0,   // > 0: attention in blocks of this many queries, each with the mask mask_of(first, n)
+        const std::function<ggml_tensor * (int64_t, int64_t)> & mask_of = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -4218,8 +4227,21 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * cur = nullptr;
+    if (q_block > 0 && mask_of) {
+        const int64_t n_q = q->ne[2];
+        for (int64_t i0 = 0; i0 < n_q; i0 += q_block) {
+            const int64_t n = std::min(q_block, n_q - i0);
+            ggml_tensor * q_b = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n, q->nb[1], q->nb[2], i0*q->nb[2]);
+            ggml_tensor * out = gctx.build_attn_mha(q_b, k, v, mask_of(i0, n), kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+                    mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            cur = cur ? ggml_concat(ctx0, cur, out, 1) : out;
+            ggml_build_forward_expand(gf, cur);   // each block in order, so its mask is freed before the next one
+        }
+    } else {
+        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    }
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4936,6 +4958,29 @@ ggml_tensor * llm_graph_context::build_attn(
             if (pad && pad->op == GGML_OP_PAD && pp[0] == 0 && pp[1] == 0 && pp[2] == 0 && pp[3] == 1 && pp[8] == 0 &&
                     pad->ne[0] == pad->src[0]->ne[0] && pad->ne[2] == pad->src[0]->ne[2] && pad->ne[3] == pad->src[0]->ne[3]) {
                 table = ggml_mul_mat(ctx0, pad->src[0], table->src[1]);
+            }
+            // one mask per head: with a large batch the attention goes in blocks of queries, so only one block of masks exists
+            //   at a time (whole-layer prefill with 4096 tokens: 2738 MiB of compute otherwise). VX_REL_BLOCK=0: in one go
+            static const int64_t q_block = [] { const char * v = getenv("VX_REL_BLOCK"); return v ? (int64_t) atoi(v) : (int64_t) 512; }();
+            if (q_block > 0 && n_tokens > q_block && kq_mask->ne[3] == 1) {
+                ggml_build_forward_expand(gf, table);
+                // one view of each input per block for the whole graph: the scheduler copies every input view to the GPU
+                auto input_block = [&](ggml_tensor * t, int64_t i0, int64_t n) {
+                    ggml_tensor *& b = inp->blocks[{ t, i0 }];
+                    if (b == nullptr) { b = ggml_view_2d(ctx0, t, t->ne[0], n, t->nb[1], i0*t->nb[1]); }
+                    return b;
+                };
+                auto mask_of = [&](int64_t i0, int64_t n) {
+                    ggml_tensor * t = ggml_view_3d(ctx0, table, table->ne[0], table->ne[1], n, table->nb[1], table->nb[2], i0*table->nb[2]);
+                    ggml_tensor * r = input_block(bias_idxs, i0, n);
+                    ggml_tensor * m = input_block(kq_mask, i0, n);
+                    ggml_tensor * z = ggml_view_3d(ctx0, sk, sk->ne[0], sk->ne[1], n, sk->nb[1], sk->nb[2], i0*sk->nb[2]);
+                    ggml_tensor * out = ggml_rel_bias_mask_sink(ctx0, t, r, m, z, GGML_TYPE_F16);
+                    cb(out, "kq_mask_rel_pos", il);
+                    return out;
+                };
+                return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, nullptr,
+                        sinks, nullptr, kq_scale, il, nullptr, nullptr, q_block, mask_of);
             }
             kq_mask = ggml_rel_bias_mask_sink(ctx0, table, bias_idxs, kq_mask, sk, GGML_TYPE_F16);
         } else {

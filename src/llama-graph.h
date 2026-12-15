@@ -846,6 +846,8 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    std::map<std::pair<ggml_tensor *, int64_t>, ggml_tensor *> blocks; // views of the inputs by block of queries (see build_attn)
+
     const uint32_t extent;
     const uint32_t extent_swa;
 

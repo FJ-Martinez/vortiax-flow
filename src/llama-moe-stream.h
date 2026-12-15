@@ -870,7 +870,7 @@ struct llama_moe_stream {
     //   read into the other buffer (the host op of layer l starts it: layer l-1, the last user of that buffer, is done)
     bool     pf_full     = false;
     uint32_t pf_full_min = 1024;
-    struct pf_chunk { int parity; int fd; uint8_t * dst; size_t len; size_t offs; };
+    struct pf_chunk { int region; int fd; uint8_t * dst; size_t len; size_t offs; };
     std::vector<std::string> pf_paths;     // the GGUF files, reopened with F_NOCACHE for the whole-layer reads
     std::vector<int>         pf_fds;
     std::mutex              pf_mtx;
@@ -878,9 +878,15 @@ struct llama_moe_stream {
     std::deque<pf_chunk>    pf_q;
     std::vector<std::thread> pf_threads;
     bool    pf_quit       = false;
-    int32_t pf_loaded[2]  = { -1, -1 };
-    int32_t pf_loading[2] = { -1, -1 };
-    int32_t pf_pending[2] = { 0, 0 };
+    // memory regions of the staging: 0 and 1 alternate (by layer parity); in looped models (app_order) the layers applied more
+    //   than once can have their own (VX_PF_KEEP), so each batch reads them once and not at every pass
+    std::vector<int32_t> pf_region;        // by layer
+    std::vector<int32_t> pf_loaded  = { -1, -1 };
+    std::vector<int32_t> pf_loading = { -1, -1 };
+    std::vector<int32_t> pf_pending = { 0, 0 };
+    int32_t pf_pos = -1;                   // position in app_order of the application being computed
+    int32_t pf_kept = 0;
+    void    pf_prefetch_next(int32_t il);  // start the read of the next layer that needs one
     int64_t pf_bytes = 0, pf_stall_us = 0, pf_reads = 0;
     std::vector<ggml_backend_buffer_t> pf_bufs;
     ggml_context_ptr pf_ctx;
