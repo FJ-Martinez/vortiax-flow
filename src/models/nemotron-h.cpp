@@ -263,7 +263,9 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
             cb(pl, "ffn_moe_pred_dense", il);
             // input and output stay allocated (output flag): the CPU reads them in the host op while the GPU goes on
             ggml_set_output(pl);
-            ggml_tensor * pf = ggml_map_custom1(ctx0, pl, llama_moe_stream_prefetch_only, 1, mstream->dense_stop_for(il));
+            auto * stop = mstream->dense_stop_for(il);
+            stop->next_streamed = true;
+            ggml_tensor * pf = ggml_map_custom1(ctx0, pl, llama_moe_stream_prefetch_only, 1, stop);
             ggml_set_output(pf);
             cb(pf, "ffn_moe_prefetch_dense", il);
             ggml_build_forward_expand(gf, pf);

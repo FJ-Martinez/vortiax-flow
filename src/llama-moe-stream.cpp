@@ -2785,6 +2785,12 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
     float   pr [llama_moe_stream::prob_candidates];
     for (int64_t r = 0; r < a->ne[0] / ne && r < 3; r++) {
         auto * tgt = mgr->ahead(ds->il, -1, 1 + (int32_t) r);
+        if (ds->next_streamed) {
+            tgt = nullptr;
+            for (int32_t j = ds->il + 1, n = 0; j < (int32_t) mgr->layers.size(); j++) {
+                if (mgr->layer(j) != nullptr && n++ == r) { tgt = mgr->layer(j); break; }
+            }
+        }
         if (tgt == nullptr || (r == 0 ? mgr->n_prefetch : mgr->ahead2_k) <= 0) { continue; }
         const float * l = (const float *) a->data + r * ne;
         // softmax and top-k as in llama_moe_stream_passes_locked

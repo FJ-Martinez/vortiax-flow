@@ -205,7 +205,9 @@ struct llama_moe_stream_work {
 // a prefetch-only stop at the end of a dense layer (lfm2moe layers 0-1 have no experts, so the
 //   prediction computed there for the next layers had no host op to consume it and layer 2 got no prefetch at all)
 struct llama_moe_stream;
-struct llama_moe_stream_dense_stop { llama_moe_stream * mgr; int32_t il; };
+// next_streamed: row r of the stop goes to the (r+1)-th STREAMED layer after il instead of layer il+1+r (nemotron_h, where
+//   Mamba and attention layers without experts lie between the MoE layers)
+struct llama_moe_stream_dense_stop { llama_moe_stream * mgr; int32_t il; bool next_streamed = false; };
 
 struct llama_moe_stream {
     uint32_t n_slots      = 0; // expert cache slots per streamed layer
