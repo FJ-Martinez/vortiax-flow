@@ -227,6 +227,35 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
+        // MoE expert streaming (2026-12-15): every MoE layer follows a Mamba or attention layer. That layer gets a
+        //   prefetch-only stop with the next MoE layer's selection scores (sigmoid + expert bias, as the model ranks them),
+        //   so the GPU runs the Mamba/attention layer while those experts are read. The scores come from a LEARNED
+        //   prediction router (LLAMA_MOE_PRED_ROUTER_FILE or the vx.pred tensors of the GGUF, layer index = target MoE layer)
+        //   on this layer's normed input (attn_norm); the plain router of the next layer on this input predicted poorly
+        //   (2026-11-26: 15 % of the prefetches used, slower), so without a learned file there is no stop. Decode only.
+        //   LLAMA_MOE_STREAM_NEMOTRON_PRED=0 turns it off
+        static const bool nemo_pred = [] {
+            const char * v = getenv("LLAMA_MOE_STREAM_NEMOTRON_PRED");
+            return (v == nullptr || atoi(v) != 0) && getenv("LLAMA_MOE_PRED_ROUTER_FILE") != nullptr;
+        }();
+        if (nemo_pred && mstream && mstream->n_prefetch > 0 && n_tokens == 1 && il + 1 < n_layer &&
+                model.layers[il].ffn_gate_inp == nullptr && model.layers[il + 1].ffn_gate_inp != nullptr &&
+                mstream->layer(il + 1) != nullptr && mstream->pred_router_for(il + 1) != nullptr) {
+            const auto & nx = model.layers[il + 1];
+            ggml_tensor * pl = build_lora_mm(mstream->pred_router_for(il + 1), cur);
+            pl = ggml_sigmoid(ctx0, pl);
+            if (nx.ffn_exp_probs_b) {
+                pl = ggml_add(ctx0, pl, nx.ffn_exp_probs_b);
+            }
+            cb(pl, "ffn_moe_pred_dense", il);
+            // input and output stay allocated (output flag): the CPU reads them in the host op while the GPU goes on
+            ggml_set_output(pl);
+            ggml_tensor * pf = ggml_map_custom1(ctx0, pl, llama_moe_stream_prefetch_only, 1, mstream->dense_stop_for(il));
+            ggml_set_output(pf);
+            cb(pf, "ffn_moe_prefetch_dense", il);
+            ggml_build_forward_expand(gf, pf);
+        }
+
         if (hparams.is_recr(il)) {
             // ssm layer //
             cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
