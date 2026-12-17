@@ -14,25 +14,29 @@ peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction lay
 iPhone 18 Pro Max (A20 Pro, 12 GB of RAM, 6.1 GB per app with the increased memory limit entitlement). Greedy decoding with
 the engine's default settings for each model. Every file is larger than what iOS lets the app keep in memory.
 
-| Model | Files | Generation | Prefill v0.2 | Prefill v0.1 |
+| Model | Files | Generation | Prefill | Prefill v0.1 |
 |---|---|---|---|---|
 | LFM2.5 24B-A2B | 7.5 GB | 58 tok/s | **1,120 tok/s** | 623 tok/s |
 | Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | **943 tok/s** | 340 tok/s |
 | Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | **747 tok/s** | 303 tok/s |
+| Nemotron 3.5 Lightning 30B-A3B (ternary) — *new in v0.3* | 9.8 GB | 37 tok/s | **502 tok/s** | – |
+| MedGemma 2 26B-A4B — *new in v0.3* | 10.2 GB | 32 tok/s | **745 tok/s** | – |
 | Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | **573 tok/s** | 251 tok/s |
 | Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~47 with MTP, peaks of up to 52**) | **864 tok/s** | ~860 tok/s |
 | Flint 40B-A2.5B | 11.9 GB | 31 tok/s | **825 tok/s** | 292 tok/s |
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | **291 tok/s** | 124 tok/s |
 | Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | **137 tok/s** | 69 tok/s |
 
-Generation: tokens 10-149 of the answer with the phone cold (Qwen4 and Qwen3.8 on 2026-12-13, the others on 2026-12-10).
-Prefill v0.2: a prompt of 2,500-3,200 tokens, best of two runs on 2026-12-15, with whole-layer prefill (batches of 4,096
+Generation: tokens 10-149 of the answer with the phone cold (Qwen4 and Qwen3.8 on 2026-12-13, MedGemma and Nemotron on
+2026-12-15, the others on 2026-12-10).
+Prefill: a prompt of 2,500-3,200 tokens, best of two runs on 2026-12-15, with whole-layer prefill (batches of 4,096
 tokens; 2,048 for Inkling and Qwen3.8, and Inkling with `VX_PF_KEEP`). Prefill v0.1: 2,000-2,400 tokens in batches of 512.
 
 With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives ~47 tok/s on a
 single question of 300 tokens (mean of 4 runs, 2026-12-13), with peaks of up to 52 (the fastest 128 consecutive tokens of a run). It depends on the text: the
 runs of 2026-12-13 and 14 went from 42 to 47 tok/s in prose (2-token draft) and from 43 to 51 writing code (3-token draft).
-Qwen3.6 gives ~44 tok/s in chat.
+Qwen3.6 gives ~44 tok/s in chat. Greedy, with a 3- or 4-token draft, Qwen4 writes a penguin in HTML and CSS at ~50 tok/s
+(2026-12-16, runs from 49.4 to 51.9 tok/s with the phone cold).
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
 The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
 with the draft), which is not part of this repository yet. `llama-server --spec-type draft-mtp` runs the same MTP layer with
@@ -76,7 +80,33 @@ can differ from the plain path; they are off by default:
 
 The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
-## What is new in v0.2
+## What is new in v0.3
+
+**Two new models**, both with expert streaming, learned predictors inside the GGUF and whole-layer prefill:
+
+| Model | iPhone 18 Pro Max | License |
+|---|---|---|
+| [MedGemma 2 26B-A4B](https://huggingface.co/FJ-Martinez/medgemma-2-26B-A4B-it-VortiaxFlow-GGUF) (Google) | 32.3 tok/s, prefill 745 tok/s | Health AI Developer Foundations terms (see the notice below) |
+| [Nemotron 3.5 Lightning 30B-A3B, ternary](https://huggingface.co/FJ-Martinez/Nemotron-3.5-Lightning-30B-A3B-Ternary-VortiaxFlow-GGUF) (NVIDIA, Nota AI) | 37.4 tok/s, prefill 502 tok/s | OpenMDW-1.1; commercial use permitted |
+
+> **MedGemma 2 is not for diagnosis or treatment.** Its output is general medical information, not medical advice, and must
+> not be used for clinical decisions. It is a research and development model from Google, subject to the
+> [Health AI Developer Foundations Terms of Use](https://developers.google.com/health-ai-developer-foundations/terms) and
+> [Prohibited Use Policy](https://developers.google.com/health-ai-developer-foundations/prohibited-use-policy). Google's
+> [MedGemma page](https://developers.google.com/health-ai-developer-foundations/medgemma) describes its intended use and
+> limitations; the original model is [google/medgemma-2-26B-A4B-it](https://huggingface.co/google/medgemma-2-26B-A4B-it).
+
+- **nemotron-h:** every MoE layer follows a Mamba or attention layer without experts. That layer is now a prefetch stop: it
+  predicts the experts of the next MoE layer (90.5 % of the top 6, against 77.4 % for that layer's router) and of the one after
+  it, 3 to 5 layers ahead (83.5 %), and reads them while the GPU runs. On the iPhone, 37.4 tok/s with both predictions and
+  34.5 with the next-layer one alone, same text; on the Mac, 17 → 25 tok/s with the predictor.
+- **Smaller compute buffer with a pruned output head:** a batch reserves at most 32 outputs by default instead of one per
+  token. MedGemma with batches of 4,096 needed 9.5 GB of compute buffer and now 1.3 GB, with the same text. A batch that asks
+  for more outputs fails with a message that gives the fix (`LLAMA_N_OUTPUTS_MAX=0`) instead of aborting.
+- **Prebuilt binaries** in the release: `llama.xcframework` (iOS, simulator and macOS; the same build measured on the iPhone)
+  and `llama-server`, `llama-cli` and `llama-bench` for macOS arm64.
+
+## What was new in v0.2
 
 **Whole-layer prefill for every streamed model.** In v0.1 only Qwen4 had it. With batches of 1,024 tokens or more, each layer
 reads all of its experts once per batch with large sequential reads, instead of the experts each group of 512 tokens asks
@@ -103,6 +133,10 @@ reference), speeds and license. The weights belong to their authors and keep the
 
 A GGUF that is not reordered still loads, but `--moe-stream` needs the reordered layout.
 
+MedGemma 2 is distributed under Google's Health AI Developer Foundations terms and is not for diagnosis or treatment (see
+[What is new in v0.3](#what-is-new-in-v03)); Nemotron 3.5 Lightning under the OpenMDW License 1.1. Their cards carry the full
+terms and notices.
+
 ## Use on the Mac
 
 Build as llama.cpp (see [docs/build.md](docs/build.md)). `llama-server` downloads its web UI by version number; use the
@@ -116,8 +150,11 @@ cmake --build build -j --target llama-cli llama-server llama-bench
 Then add `--moe-stream` (or `--moe-stream-cache`) to any llama.cpp tool:
 
 ```bash
-build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf --moe-stream-cache 4
+build/bin/llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS-VortiaxFlow-00001-of-00002.gguf -c 8192 --moe-stream-cache 4
 ```
+
+Set the context size with `-c`: by default llama.cpp takes the model's full context (262,144 tokens for Qwen4), and its KV
+cache leaves no memory for the expert cache on a 16 GB Mac.
 
 | Option | |
 |---|---|
@@ -160,7 +197,7 @@ threshold that follows the disk). `LLAMA_MOE_STREAM_DEFAULTS=0` turns them off. 
 
 ## Use on iOS
 
-`build-xcframework.sh` builds `llama.xcframework` as in llama.cpp. On iOS the app sets the streaming options before loading the
+Each release has a prebuilt `llama.xcframework`; `build-xcframework.sh` builds it as in llama.cpp. On iOS the app sets the streaming options before loading the
 model (the same `LLAMA_MOE_*` variables) and needs the `com.apple.developer.kernel.increased-memory-limit` entitlement. The
 engine was developed and measured on the iPhone 18 Pro Max (12 GB); models above ~10 GB need a 12 GB iPhone.
 
