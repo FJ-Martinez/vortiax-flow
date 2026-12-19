@@ -80,7 +80,18 @@ can differ from the plain path; they are off by default:
 
 The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
-## What is new in v0.3
+## What is new in v0.4
+
+**Based on llama.cpp v1.2.0** (16 December 2026, ggml 1.3.0). This version is an update of the llama.cpp base: no model or
+speed changes. All 10 streamed models give the same greedy text as v0.3 on the Mac, and the ones on the iPhone 18 Pro Max
+the same text and speed there too (Qwen4 with and without its MTP draft).
+
+- Upstream renamed Kolibri to Bienenelfe; GGUFs with the old architecture name still load.
+- Upstream's draft models can share the compute buffers of the main model. With expert streaming that is off by default
+  (the expert cache lives in those buffers); `LLAMA_SHARE_COMPUTE_BUFFERS=1` turns it on.
+- Prebuilt binaries for v0.4 in the release, as in v0.3.
+
+## What was new in v0.3
 
 **Two new models**, both with expert streaming, learned predictors inside the GGUF and whole-layer prefill:
 
@@ -134,7 +145,7 @@ reference), speeds and license. The weights belong to their authors and keep the
 A GGUF that is not reordered still loads, but `--moe-stream` needs the reordered layout.
 
 MedGemma 2 is distributed under Google's Health AI Developer Foundations terms and is not for diagnosis or treatment (see
-[What is new in v0.3](#what-is-new-in-v03)); Nemotron 3.5 Lightning under the OpenMDW License 1.1. Their cards carry the full
+[What was new in v0.3](#what-was-new-in-v03)); Nemotron 3.5 Lightning under the OpenMDW License 1.1. Their cards carry the full
 terms and notices.
 
 ## Use on the Mac
@@ -143,7 +154,7 @@ Build as llama.cpp (see [docs/build.md](docs/build.md)). `llama-server` download
 closest llama.cpp version to the one this fork is based on:
 
 ```bash
-HF_UI_VERSION=b13146 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=ON -DLLAMA_BUILD_UI=OFF
+HF_UI_VERSION=b13368 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=ON -DLLAMA_BUILD_UI=OFF
 cmake --build build -j --target llama-cli llama-server llama-bench
 ```
 
