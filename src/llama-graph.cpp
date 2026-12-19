@@ -75,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -112,7 +112,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -453,8 +453,17 @@ bool llm_graph_pools_spans(const llama_cparams & cparams) {
         cparams.pooling_type == LLAMA_POOLING_TYPE_LAST);
 }
 
+uint32_t llm_graph_n_spans_max(const llama_cparams & cparams) {
+    // without pooling, only decision heads read spans
+    return llm_graph_pools_spans(cparams) ? LLAMA_MAX_POOL_SPANS : LLAMA_MAX_DECISION_SPANS;
+}
+
+uint32_t llm_graph_n_spans(const llama_cparams & cparams, uint32_t n_tokens) {
+    return std::min(n_tokens, llm_graph_n_spans_max(cparams));
+}
+
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-    return llm_graph_pools_spans(cparams) ? std::max<int64_t>(LLAMA_MAX_POOL_SPANS, cparams.n_seq_max) : ubatch.n_seqs_unq;
+    return llm_graph_pools_spans(cparams) ? std::max<int64_t>(llm_graph_n_spans_max(cparams), cparams.n_seq_max) : ubatch.n_seqs_unq;
 }
 
 std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch) {
@@ -1836,6 +1845,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+
+        // the MoE cache banks in the compute buffer must be the first tensors of the graph
+        if (moe_cache) {
+            moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -2025,6 +2039,15 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const {
+    if (w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    }
+
+    // after the NVFP4 default, so that the policy can request a higher precision
+    prec_policy.apply(res, w);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -2057,12 +2080,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res->op_params[0] = 1;   // its ids are never -1 (see mm_id_no_neg)
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
-    }
+    set_prec_mm_id(res, w);
 
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
+    if (slots != nullptr && cached) {
+        moe_cache->set_matmul_backend(*this, res, w);
+    }
 
     if (streamed_slots && w_s) {
         GGML_ASSERT(ggml_n_dims(w_s) == 1); // [n_as]: a per-row scale is not handled on streamed layers
@@ -2828,7 +2850,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             static const bool keep_q4_inputs = [] { const char * v = getenv("VX_Q4_OVERLAP_KEEP"); return v == nullptr || atoi(v) != 0; }();
             // only for a host op: a static layer (static_bypass) leaves ids_gemm = ids_cont, and flagging its source (the
             //   argsort) as output broke the fused top-k of that layer (qwen4exp: the text changed)
-            if ((arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1 || (arch == LLM_ARCH_QWEN4EXP && keep_q4_inputs)) &&
+            if ((arch == LLM_ARCH_FLINT || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) || (arch == LLM_ARCH_QWEN4EXP && keep_q4_inputs)) &&
                     ids_gemm != ids_cont) {
                 // the host op inputs stay allocated (output flag): the overlapped nodes would else reuse their memory,
                 //   which the CPU still reads, and Metal would wait before the first of them
@@ -5134,7 +5156,9 @@ void llm_graph_context::build_pooling(
 
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
-    if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
+    // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
+    const bool has_dense = model.dense_2_out_layers || model.dense_2_out_layers_b || model.dense_3_out_layers;
+    if (cparams.embeddings && (pooling_type != LLAMA_POOLING_TYPE_NONE || has_dense)) {
         res->t_logits = nullptr;
     }
 

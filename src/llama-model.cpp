@@ -256,6 +256,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_t5(params);
         case LLM_ARCH_T5ENCODER:
             return new llama_model_t5encoder(params);
+        case LLM_ARCH_COHERE_ASR_V2:
+            return new llama_model_cohere_asr_v2(params);
         case LLM_ARCH_JAIS:
             return new llama_model_jais(params);
         case LLM_ARCH_JAIS2:
@@ -390,6 +392,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_clef(params);
         case LLM_ARCH_CLEF_OMNI:
             return new llama_model_clef_omni(params);
+        case LLM_ARCH_CLEF2:
+            return new llama_model_clef2(params);
         case LLM_ARCH_VLLM_DECISION2:
             return new llama_model_vllm_decision2(params);
         case LLM_ARCH_CLOVER_MOE:
@@ -421,7 +425,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
-            return new llama_model_kolibri1(params);
+        case LLM_ARCH_BIENENELFE1:
+            return new llama_model_bienenelfe1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
         default:
@@ -780,7 +785,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
         if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_ZONOS3) {
+                ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2 || ud->model->arch == LLM_ARCH_ZONOS3) {
 
             // fused full attention layers with Q gate tensors that need n_embd doubled:
             if (!hparams.is_recr(il) && (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias))) {
@@ -1014,7 +1019,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // some models have Q gate tensors, for those cases the granularity needs to be doubled:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                        ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
                     return {std::lcm(2*n_embd_q, blck_size_perf)};
                 }
                 return {granularity_q};
@@ -1048,7 +1053,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // fused full attention layers need Q gate tensors handled like above:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                        ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
                     return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
                 }
                 if (segments.size() == 3) {
@@ -3459,7 +3464,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         auto pnorm = [&](int t) -> const ggml_tensor * {
             // kolibri1: its attn_post_norm is the attention output norm, the router reads rms(h)*ffn_norm as flint
             const ggml_tensor * g = gemma4 ? layers[t].ffn_gate_inp_s
-                : arch == LLM_ARCH_KOLIBRI1 ? layers[t].ffn_norm
+                : (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) ? layers[t].ffn_norm
                 : layers[t].attn_post_norm ? layers[t].attn_post_norm
                 : (arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_FLINT ? layers[t].ffn_norm : nullptr);
             return g && g->type == GGML_TYPE_F32 ? g : nullptr;
@@ -3467,7 +3472,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const float pscale = gemma4 ? 1.0f / sqrtf((float) hparams.n_embd) : 1.0f;
         // flint: the router reads rms(h)*ffn_norm as lfm2moe; its expert bias is optional (none in the released model)
         // kolibri1: always an expert bias, added to the raw logits (the graph adds pred_fused_bias without the sigmoid)
-        const bool with_bias = arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_KOLIBRI1 ||
+        const bool with_bias = arch == LLM_ARCH_LFM2MOE || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) ||
                                (arch == LLM_ARCH_FLINT && n_l > 0 && layers[n_l - 1].ffn_exp_probs_b != nullptr);
         ms->pred_fused_bias.assign(n_l, nullptr);
         ms->pred_reuse_stacked.assign(n_l, 0);
@@ -3492,7 +3497,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
             three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
                         pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
-            const ggml_tensor * rx = reuse_stack && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1) ? ms->pred_reuse_for(il + 1) : nullptr;
+            const ggml_tensor * rx = reuse_stack && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1)) ? ms->pred_reuse_for(il + 1) : nullptr;
             ms->pred_reuse_stacked[il] = rx != nullptr && rx->ne[0] == r1->ne[0] && (size_t) (il + 1) < ms->pred_reuse_src.size() &&
                     (int64_t) ms->pred_reuse_src[il + 1].size() == rx->ne[0]*rx->ne[1] ? (int32_t) rx->ne[1] : 0;
             ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0],
@@ -3601,7 +3606,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             //   two/three-ahead copies (they are decode-only; the prefill reads only the one-ahead copy, which stays):
             //   their memory goes back to the budget (the expert cache)
             // flint too: its dense layers read the fused rows (the dense stop of layer 1); layer 0 predicts nothing
-            bool covered = arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_KOLIBRI1;
+            bool covered = arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1);
             for (int il = 0; covered && il + 1 < n_l; ++il) {
                 if (ms->layer(il + 1) != nullptr && ms->pred_fused[il] == nullptr) { covered = false; }
             }
@@ -3781,6 +3786,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -3792,7 +3798,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
         const auto is_foldable_weight = [](const std::string & name) {
             static const char * kinds[] = {
-                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
@@ -5005,6 +5011,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_RND1:
         case LLM_ARCH_CLEF:
         case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF2:
         case LLM_ARCH_KOKORO:
         case LLM_ARCH_TINY_VOCA:
             {
@@ -5491,14 +5498,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     llama_memory_i::layer_reuse_cb reuse = nullptr;
                     llama_kv_cache::layer_share_cb share = nullptr;
 
-                    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_KOLIBRI1) {
+                    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4 || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1)) {
                         reuse = [&](int32_t il) -> int32_t {
                             return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
                         };
                     }
 
                     // the Kolibri-1.1 sparse attention inputs hold the cells of a single stream
-                    if (arch == LLM_ARCH_KOLIBRI1 && hparams.indexer_top_k > 0 && !cparams.kv_unified && cparams.n_seq_max > 1) {
+                    if ((arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) && hparams.indexer_top_k > 0 && !cparams.kv_unified && cparams.n_seq_max > 1) {
                         throw std::runtime_error("Kolibri-1.1 sparse attention with several sequences requires a unified KV cache (--kv-unified)");
                     }
 
@@ -5936,8 +5943,10 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_HRM_TEXT:
         case LLM_ARCH_BEAM:
+        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_DOMYN_EDGE:
+        case LLM_ARCH_COHERE_ASR_V2:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:
@@ -5958,6 +5967,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLEF:
         case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF2:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN3TTS:
             return LLAMA_ROPE_TYPE_IMROPE;
@@ -6094,6 +6104,7 @@ bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_COHERE_ASR_V2:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_DFLASH:    return true;
         default:                 return false;
