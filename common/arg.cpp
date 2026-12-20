@@ -4350,10 +4350,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
-        {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        {"--spec-draft-p-min", "--draft-p-min"}, "P|auto|P0,P1,...",
+        string_format("minimum speculative decoding probability (greedy): a single value, 'auto' (adaptive per-step 0.40,0.20,0.75,0.80), or comma-separated per-step thresholds (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
-            params.speculative.draft.p_min = std::stof(value);
+            if (value == "auto") {
+                params.speculative.draft.p_min_steps = { 0.40f, 0.20f, 0.75f, 0.80f };
+                params.speculative.draft.p_min = 0.40f;
+            } else if (value.find(',') != std::string::npos) {
+                params.speculative.draft.p_min_steps.clear();
+                for (const auto & tok : string_split<std::string>(value, ',')) {
+                    if (!tok.empty()) {
+                        params.speculative.draft.p_min_steps.push_back(std::stof(tok));
+                    }
+                }
+                if (params.speculative.draft.p_min_steps.empty()) {
+                    throw std::invalid_argument("invalid --draft-p-min list: " + value);
+                }
+                params.speculative.draft.p_min = params.speculative.draft.p_min_steps.front();
+            } else {
+                params.speculative.draft.p_min_steps.clear();
+                params.speculative.draft.p_min = std::stof(value);
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(

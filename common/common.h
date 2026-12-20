@@ -353,6 +353,15 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    std::vector<float> p_min_steps; // optional per-step probability thresholds (--draft-p-min auto or p0,p1,...)
+
+    float p_min_for(int step) const {
+        if (p_min_steps.empty()) {
+            return p_min;
+        }
+        const size_t idx = step < 0 ? 0 : std::min<size_t>((size_t) step, p_min_steps.size() - 1);
+        return p_min_steps[idx];
+    }
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
