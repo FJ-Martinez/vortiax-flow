@@ -244,6 +244,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_mistral4(params);
         case LLM_ARCH_MISTRAL_LARGE4:
             return new llama_model_mistral_large4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -1698,10 +1700,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // models may route a different number of experts per layer, so validate the maximum
     uint32_t n_expert_used_max = hparams.n_expert_used_max();
 
-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+    if (hparams.n_expert > LLAMA_MAX_EXPERTS || n_expert_used_max > hparams.n_expert ||
+            (hparams.n_expert > 0 && n_expert_used_max == 0)) {
+        throw std::runtime_error(format("invalid expert count: %u experts, %u used", hparams.n_expert, n_expert_used_max));
+    }
     if (hparams.n_expert > 0) {
-        GGML_ASSERT(n_expert_used_max > 0);
         GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
         if (hparams.n_expert_groups > 1) {
             GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
@@ -1709,7 +1712,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
         }
     } else {
-        GGML_ASSERT(n_expert_used_max == 0);
         GGML_ASSERT(hparams.n_expert_groups == 0);
     }
 
@@ -3466,14 +3468,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * g = gemma4 ? layers[t].ffn_gate_inp_s
                 : (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) ? layers[t].ffn_norm
                 : layers[t].attn_post_norm ? layers[t].attn_post_norm
-                : (arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_FLINT ? layers[t].ffn_norm : nullptr);
+                : (arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MINICPM5_MOE ? layers[t].ffn_norm : nullptr);
             return g && g->type == GGML_TYPE_F32 ? g : nullptr;
         };
         const float pscale = gemma4 ? 1.0f / sqrtf((float) hparams.n_embd) : 1.0f;
         // flint: the router reads rms(h)*ffn_norm as lfm2moe; its expert bias is optional (none in the released model)
         // kolibri1: always an expert bias, added to the raw logits (the graph adds pred_fused_bias without the sigmoid)
         const bool with_bias = arch == LLM_ARCH_LFM2MOE || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1) ||
-                               (arch == LLM_ARCH_FLINT && n_l > 0 && layers[n_l - 1].ffn_exp_probs_b != nullptr);
+                               ((arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MINICPM5_MOE) && n_l > 0 && layers[n_l - 1].ffn_exp_probs_b != nullptr);
         ms->pred_fused_bias.assign(n_l, nullptr);
         ms->pred_reuse_stacked.assign(n_l, 0);
         // reuse prediction rows stacked after the prediction rows (qwen35moe; both read rms(residual) without weight)
@@ -3497,7 +3499,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const ggml_tensor * r3 = two[il] && t3 < n_l ? ms->pred_router3_for(t3) : nullptr;
             three[il] = r3 != nullptr && r3->type == r1->type && ggml_are_same_shape(r1, r3) && ms->ahead3_graph(t3) &&
                         pnorm(t3) != nullptr && (!with_bias || layers[t3].ffn_exp_probs_b != nullptr);
-            const ggml_tensor * rx = reuse_stack && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1)) ? ms->pred_reuse_for(il + 1) : nullptr;
+            const ggml_tensor * rx = reuse_stack && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MINICPM5_MOE || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1)) ? ms->pred_reuse_for(il + 1) : nullptr;
             ms->pred_reuse_stacked[il] = rx != nullptr && rx->ne[0] == r1->ne[0] && (size_t) (il + 1) < ms->pred_reuse_src.size() &&
                     (int64_t) ms->pred_reuse_src[il + 1].size() == rx->ne[0]*rx->ne[1] ? (int32_t) rx->ne[1] : 0;
             ms->pred_fused[il] = ggml_new_tensor_2d(pctx, llama_moe_pred_type("FUSED", r1->type), r1->ne[0],
@@ -3606,7 +3608,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             //   two/three-ahead copies (they are decode-only; the prefill reads only the one-ahead copy, which stays):
             //   their memory goes back to the budget (the expert cache)
             // flint too: its dense layers read the fused rows (the dense stop of layer 1); layer 0 predicts nothing
-            bool covered = arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1);
+            bool covered = arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MINICPM5_MOE || (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BIENENELFE1);
             for (int il = 0; covered && il + 1 < n_l; ++il) {
                 if (ms->layer(il + 1) != nullptr && ms->pred_fused[il] == nullptr) { covered = false; }
             }
@@ -5381,7 +5383,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31);
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                         // the KDA layers stay recurrent
@@ -5405,7 +5407,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
-                               arch == LLM_ARCH_ZONOS3) {
+                               arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_ZONOS3) {
                         filter_attn = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il);
                         };
@@ -5413,15 +5415,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return il < hparams.n_layer() && hparams.is_recr(il);
                         };
 
-                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
-                            };
+                        if (needs_mem_idx && hparams.indexer_head_size > 0) {
+                            filter_idx = filter_attn;
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
-                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        if (needs_mem_idx && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
@@ -5781,6 +5780,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:
