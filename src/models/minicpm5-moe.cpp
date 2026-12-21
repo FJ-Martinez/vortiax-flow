@@ -60,10 +60,13 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
 
-            // grouped expert weights
-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+            // grouped expert weights (supports fused ffn_gate_up_exps from gguf-merge-gate-up.py)
+            layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, n_ff_exp * 2, n_expert}, TENSOR_NOT_REQUIRED);
+            if (layer.ffn_gate_up_exps == nullptr) {
+                layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+            }
             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
 
             // shared expert
             if (n_expert_shared > 0) {
@@ -179,7 +182,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                         hparams.expert_weights_norm,
                         hparams.expert_weights_scale,
                         (llama_expert_gating_func_type) hparams.expert_gating_func,
-                        il);
+                        il, nullptr, model.layers[il].ffn_gate_up_exps);
                 cb(moe_out, "ffn_moe_out", il);
 
                 // shared expert
@@ -467,7 +470,7 @@ ggml_tensor * llama_model_minicpm5_moe::graph::build_stream_moe(ggml_tensor * cu
             LLM_FFN_SILU, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits, nullptr);
+            il, logits, layer.ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
     mstream_overlap = nullptr;
 
