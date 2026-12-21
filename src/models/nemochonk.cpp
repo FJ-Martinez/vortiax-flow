@@ -239,6 +239,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+
+        // NemoChonk shortcut: router input is ready BEFORE attention, so we can compute exact router logits and
+        //   trigger 100%-accurate expert prefetch to overlap with the entire Gated DeltaProduct / MQA attention block.
+        ggml_tensor * early_logits = nullptr;
+        static const bool early_pf = [] { const char * v = std::getenv("VX_NEMOCHONK_EARLY_PF"); return v == nullptr || atoi(v) != 0; }();
+        if (early_pf && shortcut != nullptr && mstream != nullptr && mstream->layer(il) != nullptr && n_tokens <= 8) {
+            ggml_tensor * r16 = n_tokens == 1 ? mstream->router_f16_for(il) : nullptr;
+            ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
+            early_logits = build_lora_mm(gi, shortcut);
+            cb(early_logits, "ffn_moe_logits", il);
+            ggml_tensor * scores = hparams.router_bias_on_logits
+                ? ggml_add(ctx0, early_logits, l.ffn_exp_probs_b)
+                : ggml_add(ctx0, ggml_sigmoid(ctx0, early_logits), l.ffn_exp_probs_b);
+            ggml_tensor * top_ids = ggml_argsort_top_k(ctx0, scores, hparams.n_expert_used(il));
+            ggml_set_output(top_ids);
+            ggml_tensor * pf = ggml_map_custom1(ctx0, top_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
+            ggml_set_output(pf);
+            cb(pf, "ffn_moe_prefetch_exact", il);
+            ggml_build_forward_expand(gf, pf);
+        }
+
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -248,7 +269,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                cur = build_moe(cur, shortcut, il, early_logits);
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
@@ -300,7 +321,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * logits_in) {
     const auto & l = model.layers[il];
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr,
@@ -310,10 +331,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
     cb(shared, "ffn_shexp", il);
 
-    ggml_tensor * r16 = (mstream != nullptr && n_tokens == 1) ? mstream->router_f16_for(il) : nullptr;
-    ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
-    auto * logits = build_lora_mm(gi, routed);
-    cb(logits, "ffn_moe_logits", il);
+    ggml_tensor * logits = logits_in;
+    if (logits == nullptr) {
+        ggml_tensor * r16 = (mstream != nullptr && n_tokens == 1) ? mstream->router_f16_for(il) : nullptr;
+        ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
+        logits = build_lora_mm(gi, routed);
+        cb(logits, "ffn_moe_logits", il);
+    }
 
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     const char * overlap_env = std::getenv("LLAMA_MOE_STREAM_OVERLAP");

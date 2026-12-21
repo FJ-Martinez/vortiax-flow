@@ -916,6 +916,9 @@ void llama_moe_stream_remap_prefetch(ggml_tensor * dst, int ith, int nth, void *
 // callback of the prefetch-only host op of a dense layer: src = the staircase scores of the next layers (same rows as
 //   the plain path of the remap), userdata = llama_moe_stream_dense_stop
 void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata);
+// Exact early prefetch for architectures whose router input is ready before attention (e.g. NemoChonk shortcut):
+//   `a` is an I32 tensor [k, n_tokens] of exact expert ids for layer `userdata` (llama_moe_stream_layer *).
+void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata);
 
 // callbacks of the multi-pass prefill custom ops inserted by build_moe_ffn when a ubatch touches
 // more experts than the cache holds; each src[0] is the contiguous selected ids

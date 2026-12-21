@@ -2808,6 +2808,23 @@ void llama_moe_stream_prefetch_only(ggml_tensor * dst, const ggml_tensor * a, in
     }
 }
 
+void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
+    GGML_UNUSED(dst); GGML_UNUSED(nth);
+    if (ith != 0 || a == nullptr || a->type != GGML_TYPE_I32 || a->ne[1] > 8) {
+        return;
+    }
+    auto * sl  = (llama_moe_stream_layer *) userdata;
+    auto * mgr = sl->mgr;
+    mgr->pf_borrow_active.store(false);
+    std::unique_lock<std::mutex> lk(mgr->mtx);
+    mgr->start_workers_locked();
+    mgr->cur_il = sl->il;
+    const int64_t k = a->ne[0];
+    for (int64_t t = 0; t < a->ne[1]; ++t) {
+        mgr->prefetch_locked(*sl, (const int32_t *) ((const char *) a->data + t * a->nb[1]), k);
+    }
+}
+
 void llama_moe_stream_remap_late(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
