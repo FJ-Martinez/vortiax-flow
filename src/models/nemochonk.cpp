@@ -269,7 +269,45 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
+                // Vortiax: n-1 prediction for the next streamed MoE block t (VX_NEMOCHONK_PRED=0 turns it off). Its router input
+                //   is read from the hyper-connection streams with t's own read weights and norm, here, after this block's
+                //   attention: the stop of this block issues the reads one block (or more, across the attention-only blocks)
+                //   before the exact pre-attention prefetch of t. The weights are the learned n-1 predictor of t
+                //   (LLAMA_MOE_PRED_ROUTER_FILE) or, without it, a copy of t's router. Only what is read changes, not the output.
+                //   VX_NEMOCHONK_PRED_CAPTURE=1 also builds the predictor input in batches (named ffn_moe_pred_inp-<il>), for the
+                //   capture of its training data; it does not predict there
+                static const bool pred_on = [] { const char * v = std::getenv("VX_NEMOCHONK_PRED"); return v == nullptr || atoi(v) != 0; }();
+                static const bool pred_capture = [] { const char * v = std::getenv("VX_NEMOCHONK_PRED_CAPTURE"); return v != nullptr && atoi(v) != 0; }();
+                mstream_pred = nullptr;
+                const bool want_pred = pred_on && mstream != nullptr && mstream->n_prefetch > 0 && mstream->layer(il) != nullptr && n_tokens == 1;
+                if (want_pred || pred_capture) {
+                    int t = il + 1;
+                    while (t < n_layer && (mstream == nullptr || mstream->layer(t) == nullptr || model.layers[t].hc_moe_read == nullptr)) {
+                        t++;
+                    }
+                    if (t < n_layer) {
+                        const auto & lt = model.layers[t];
+                        ggml_tensor * xt = read(lt.hc_moe_read, lt.ffn_pre_exp_norm, il);
+                        cb(xt, "ffn_moe_pred_inp", il);
+                        if (want_pred) {
+                            ggml_tensor * w = mstream->pred_router_for(t);
+                            if (w == nullptr) {
+                                ggml_tensor * r16 = mstream->router_f16_for(t);
+                                w = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : lt.ffn_gate_inp;
+                            }
+                            ggml_tensor * pl = build_lora_mm(w, xt);
+                            pl = hparams.router_bias_on_logits
+                                ? ggml_add(ctx0, pl, lt.ffn_exp_probs_b)
+                                : ggml_add(ctx0, ggml_sigmoid(ctx0, pl), lt.ffn_exp_probs_b);
+                            cb(pl, "ffn_moe_pred", il);
+                            mstream_pred = pl;
+                        } else {
+                            ggml_build_forward_expand(gf, xt);
+                        }
+                    }
+                }
                 cur = build_moe(cur, shortcut, il, early_logits);
+                mstream_pred = nullptr;
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
