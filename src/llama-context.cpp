@@ -682,6 +682,19 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        // Vortiax: LLAMA_UBATCH_INIT=n (n < n_ubatch) reserves the first compute buffers for ubatches of n tokens;
+        //   llama_set_n_ubatch can still grow them up to the n_ubatch of the params (n_ubatch_max). The memory is already
+        //   sized with that n_ubatch (the SWA cache keeps room for the largest ubatch). With MoE streaming a 4096-token
+        //   prompt ubatch needs 0.9-1.4 GB of compute buffer that only long prompts use: reserving it at load left the
+        //   iPhone below its free RAM margin, with the whole expert cache already allocated.
+        if (const char * ui = getenv("LLAMA_UBATCH_INIT")) {
+            const int v = atoi(ui);
+            if (v > 0 && (uint32_t) v < cparams.n_ubatch) {
+                LLAMA_LOG_INFO("%s: first reserve with n_ubatch = %d (max %u)\n", __func__, v, n_ubatch_max);
+                cparams.n_ubatch = (uint32_t) v;
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
