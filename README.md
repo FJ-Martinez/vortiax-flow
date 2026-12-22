@@ -4,8 +4,9 @@
 the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and it also works on the Mac with the usual llama.cpp
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
-Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~860 tokens per second** and generates **~47 tokens per second, with
-peaks of up to 52,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
+Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~860 tokens per second** and generates **~45 tokens per second in a
+chat, ~54 writing code,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
+NemoChonk Nano 95B-A7B, a 26.8 GB file, runs at 17 tokens per second on the same phone with 12 GB of RAM.
 
 [Website](https://vortiax.es) · [Models on Hugging Face](https://huggingface.co/FJ-Martinez) · [LinkedIn](https://www.linkedin.com/in/fj-martinez) · [X](https://x.com/vortiax)
 
@@ -19,27 +20,29 @@ the engine's default settings for each model. Every file is larger than what iOS
 | LFM2.5 24B-A2B | 7.5 GB | 58 tok/s | **1,120 tok/s** | 623 tok/s |
 | Qwen3.6 35B-A3B (UD-IQ2_XXS) | 10.8 GB | 42 tok/s | **943 tok/s** | 340 tok/s |
 | Gemma 4 26B-A4B | 9.9 GB | 35 tok/s | **747 tok/s** | 303 tok/s |
-| Nemotron 3.5 Lightning 30B-A3B (ternary) — *new in v0.3* | 9.8 GB | 37 tok/s | **502 tok/s** | – |
-| MedGemma 2 26B-A4B — *new in v0.3* | 10.2 GB | 32 tok/s | **745 tok/s** | – |
+| Nemotron 3.5 Lightning 30B-A3B (ternary) | 9.8 GB | 37 tok/s | **502 tok/s** | – |
+| MedGemma 2 26B-A4B | 10.2 GB | 32 tok/s | **745 tok/s** | – |
 | Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | **573 tok/s** | 251 tok/s |
-| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~47 with MTP, peaks of up to 52**) | **864 tok/s** | ~860 tok/s |
+| MiniCPM5 15B-A2.5B (Q4_K_M) — *new in v0.5* | 9.2 GB | 39.5 tok/s | **861 tok/s** | – |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~45 with MTP in chat, ~54 in code**) | **864 tok/s** | ~860 tok/s |
 | Flint 40B-A2.5B | 11.9 GB | 31 tok/s | **825 tok/s** | 292 tok/s |
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | **291 tok/s** | 124 tok/s |
+| NemoChonk Nano 95B-A7B Preview (UD-IQ2_XXS) — *new in v0.5* | 26.8 GB | 17.3 tok/s | **223 tok/s** | – |
 | Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | **137 tok/s** | 69 tok/s |
 
 Generation: tokens 10-149 of the answer with the phone cold (Qwen4 and Qwen3.8 on 2026-12-13, MedGemma and Nemotron on
-2026-12-15, the others on 2026-12-10).
-Prefill: a prompt of 2,500-3,200 tokens, best of two runs on 2026-12-15, with whole-layer prefill (batches of 4,096
-tokens; 2,048 for Inkling and Qwen3.8, and Inkling with `VX_PF_KEEP`). Prefill v0.1: 2,000-2,400 tokens in batches of 512.
+2026-12-15, MiniCPM5 on 2026-12-22, the others on 2026-12-10; NemoChonk: tokens 10-299 on 2026-12-22).
+Prefill: a prompt of 2,400-3,200 tokens, best of two runs on 2026-12-15 (one run for MiniCPM5 and NemoChonk, on
+2026-12-22), with whole-layer prefill (batches of 4,096 tokens; 2,048 for Inkling and Qwen3.8, and Inkling with
+`VX_PF_KEEP`). Prefill v0.1: 2,000-2,400 tokens in batches of 512.
 
-With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), chat sampling and a 2-token draft, Qwen4 gives ~47 tok/s on a
-single question of 300 tokens (mean of 4 runs, 2026-12-13), with peaks of up to 52 (the fastest 128 consecutive tokens of a run). It depends on the text: the
-runs of 2026-12-13 and 14 went from 42 to 47 tok/s in prose (2-token draft) and from 43 to 51 writing code (3-token draft).
-Qwen3.6 gives ~44 tok/s in chat. Greedy, with a 3- or 4-token draft, Qwen4 writes a penguin in HTML and CSS at ~50 tok/s
-(2026-12-16, runs from 49.4 to 51.9 tok/s with the phone cold).
+With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), Qwen4 with the MTP layer of v0.5 and a draft of up to 4 tokens
+gives 45.2 tok/s in chat (chat sampling, mean of 3 long answers), 53.6 tok/s writing an HTML+CSS page of 3,000-4,000
+tokens and 46.1 tok/s with thinking on (2026-12-21, phone cold). Qwen3.6 gives ~44 tok/s in chat.
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
-The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, catch-up of the MTP layer merged
-with the draft), which is not part of this repository yet. `llama-server --spec-type draft-mtp` runs the same MTP layer with
+The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, a cut on the cumulative
+probability of the chain, catch-up of the MTP layer merged with the draft), which is not part of this repository yet; the
+per-step thresholds are, as `--spec-draft-p-min auto`. `llama-server --spec-type draft-mtp` runs the same MTP layer with
 llama.cpp's own loop. Its best draft length depends on the text: long drafts pay off in code, not in prose. Qwen4 on a
 MacBook Pro M1 Pro (16 GB), `--moe-stream-cache 8`, greedy, 400 tokens, second run:
 
@@ -80,7 +83,28 @@ can differ from the plain path; they are off by default:
 
 The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
 
-## What is new in v0.4
+## What is new in v0.5
+
+**Two new models and a new MTP layer for Qwen4.** Based on llama.cpp v1.2.0, as v0.4.
+
+| Model | iPhone 18 Pro Max | License |
+|---|---|---|
+| [MiniCPM5 15B-A2.5B](https://huggingface.co/FJ-Martinez/MiniCPM5-15B-A2.5B-VortiaxFlow-GGUF) (OpenBMB), Q4_K_M, 9.2 GB | 39.5 tok/s, prefill 861 tok/s | Apache 2.0 |
+| [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/FJ-Martinez/NemoChonk-Nano-95B-A7B-Preview-VortiaxFlow-GGUF) (Mistral AI, NVIDIA), UD-IQ2_XXS, 26.8 GB | 17.3 tok/s, prefill 223 tok/s | Mistral 5 Ecosystem Open-Weight License |
+
+- **Qwen4 35B-A3B:** part of its MTP layer was retrained again on this quantization, with the 4 draft steps chained as in
+  inference, and drafts and verification read the Q5_K output head through a 1-bit shortlist of 1,024 tokens
+  (`LLAMA_HEAD_SHORTLIST=q1_0:1024`). 45.2 tok/s in chat, 53.6 writing code, 46.1 with thinking on.
+- Expert streaming for `minicpm5_moe`, with the shared expert overlapped with the reads and fused gate/up expert tensors.
+- NemoChonk (`nemochonk`), ported from [ggml-org/llama.cpp#35028](https://github.com/ggml-org/llama.cpp/pull/35028), with
+  expert streaming. Its router runs on the pre-attention shortcut, so the experts of each MoE block are read while attention
+  runs (`VX_NEMOCHONK_EARLY_PF`), and a learned n-1 predictor inside the GGUF issues the reads of the next MoE block one
+  block earlier (`VX_NEMOCHONK_PRED=0` turns it off). Both give the same output.
+- `LLAMA_UBATCH_INIT=n` reserves the first compute buffers for ubatches of `n` tokens; they still grow up to `n_ubatch`
+  for long prompts.
+- `--spec-draft-p-min` takes `auto` (per-step curve 0.40, 0.20, 0.75, 0.80) or a list of per-step thresholds.
+
+## What was new in v0.4
 
 **Based on llama.cpp v1.2.0** (16 December 2026, ggml 1.3.0). This version is an update of the llama.cpp base: no model or
 speed changes. All 10 streamed models give the same greedy text as v0.3 on the Mac, and the ones on the iPhone 18 Pro Max
@@ -145,7 +169,9 @@ reference), speeds and license. The weights belong to their authors and keep the
 A GGUF that is not reordered still loads, but `--moe-stream` needs the reordered layout.
 
 MedGemma 2 is distributed under Google's Health AI Developer Foundations terms and is not for diagnosis or treatment (see
-[What was new in v0.3](#what-was-new-in-v03)); Nemotron 3.5 Lightning under the OpenMDW License 1.1. Their cards carry the full
+[What was new in v0.3](#what-was-new-in-v03)); Nemotron 3.5 Lightning under the OpenMDW License 1.1; NemoChonk Nano under
+the Mistral 5 Ecosystem Open-Weight License, which needs a commercial license from Mistral AI to offer the model as a
+service or above USD 1B of yearly revenue. Their cards carry the full
 terms and notices.
 
 ## Use on the Mac
@@ -215,8 +241,8 @@ engine was developed and measured on the iPhone 18 Pro Max (12 GB); models above
 ## Status
 
 Research code. Tested on the iPhone 18 Pro Max (A20 Pro) and on a MacBook Pro M1 Pro. The MoE streaming is Metal-only.
-Architectures with expert streaming: qwen35moe (Qwen3.6, Qwen3.8), qwen4exp, gemma4, lfm2 (MoE), flint, kolibri1, inkling2 and
-nemotron-h. Other MoE architectures load as in llama.cpp, without streaming.
+Architectures with expert streaming: qwen35moe (Qwen3.6, Qwen3.8), qwen4exp, gemma4, lfm2 (MoE), flint, kolibri1, inkling2,
+nemotron-h, minicpm5_moe and nemochonk. Other MoE architectures load as in llama.cpp, without streaming.
 
 ## Credits and license
 
@@ -224,4 +250,5 @@ Vortiax Flow is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) by 
 its MIT license ([LICENSE](LICENSE)). The original README is in [docs/README-llama.cpp.md](docs/README-llama.cpp.md).
 The expert streaming started from the work of Junchao Lyu in
 [llama.cpp PR #25294](https://github.com/ggml-org/llama.cpp/pull/25294). Kolibri 1.1 support is by Steffen Hirschmann (Aleph Alpha).
+NemoChonk support comes from Xuan-Son Nguyen's [llama.cpp PR #35028](https://github.com/ggml-org/llama.cpp/pull/35028).
 Vortiax Flow changes: FJ Martínez ([@vortiax](https://x.com/vortiax)).
