@@ -374,11 +374,35 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     e = build_norm(e, l.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
+    // Vortiax (2026-12-23): the routed input of the MTP layer comes from x, before the attention: with the pre-expert norm
+    //   the router runs first and the stop reads the experts while the attention computes (as VX_NEMOCHONK_EARLY_PF in the
+    //   trunk; same logits, same text). VX_NEMOCHONK_MTP_EARLY_PF=0 keeps the router after the attention
+    static const bool mtp_early_pf = [] { const char * v = std::getenv("VX_NEMOCHONK_MTP_EARLY_PF"); return v == nullptr || atoi(v) != 0; }();
+    ggml_tensor * routed = nullptr;
+    ggml_tensor * early_logits = nullptr;
+    if (mtp_early_pf && l.ffn_pre_exp_norm && mstream != nullptr && mstream->layer(il) != nullptr && n_tokens <= 8) {
+        routed = build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * r16 = n_tokens == 1 ? mstream->router_f16_for(il) : nullptr;
+        ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
+        early_logits = build_lora_mm(gi, routed);
+        cb(early_logits, "ffn_moe_logits", il);
+        ggml_tensor * scores = hparams.router_bias_on_logits
+            ? ggml_add(ctx0, early_logits, l.ffn_exp_probs_b)
+            : ggml_add(ctx0, ggml_sigmoid(ctx0, early_logits), l.ffn_exp_probs_b);
+        ggml_tensor * top_ids = ggml_argsort_top_k(ctx0, scores, hparams.n_expert_used(il));
+        ggml_set_output(top_ids);
+        ggml_tensor * pf = ggml_map_custom1(ctx0, top_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
+        ggml_set_output(pf);
+        cb(pf, "ffn_moe_prefetch_exact", il);
+        ggml_build_forward_expand(gf, pf);
+    }
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
-    auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
-    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+    if (routed == nullptr) {
+        routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
+    }
+    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il, early_logits));
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
