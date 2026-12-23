@@ -226,11 +226,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     if (mstream && mstream->vocab_head != nullptr && (x->ne[1] == 1 || params.vocab_compact || kept_only)) {
         ggml_tensor * lk = build_lora_mm(mstream->vocab_head, x);
         // Vortiax (2026-12-23): two-stage shortlist (LLAMA_HEAD_SHORTLIST=q1_0:1024, built at load from the pruned q5_K
-        //   head, as in qwen4exp) only in the MTP draft step: a q1_0 copy picks 1,024 candidate rows and the q5_K head is
-        //   evaluated on those only. In the trunk it is not exact for this model (the q1_0 stage misses the winner: the text
-        //   changes from the first token on the Mac); in the draft it only changes what is proposed, the verification keeps
-        //   the exact head
-        if (draft && lk->op == GGML_OP_MUL_MAT && lk->src[0] == mstream->vocab_head && lk->src[2] == nullptr && lk->src[3] == nullptr &&
+        //   head, as in qwen4exp): a q1_0 copy picks 1,024 candidate rows and the q5_K head is evaluated on those only, in the
+        //   trunk (decode and verification batches) and in the MTP draft step. Mac: same 200 tokens as the full head with the
+        //   chat template (1,024 and 2,048 candidates); a raw prompt whose first token is almost a tie flips it (1,024 and,
+        //   on a digit, 2,048). VX_NEMOCHONK_SHORTLIST_TRUNK=0 keeps it in the draft step only, which never changes the text
+        static const bool sl_trunk = [] { const char * v = std::getenv("VX_NEMOCHONK_SHORTLIST_TRUNK"); return v == nullptr || atoi(v) != 0; }();
+        if ((draft || sl_trunk) && lk->op == GGML_OP_MUL_MAT && lk->src[0] == mstream->vocab_head && lk->src[2] == nullptr && lk->src[3] == nullptr &&
                 mstream->head_shortlist != nullptr && mstream->head_shortlist_k > 0 && x->ne[1] >= 1 && x->ne[1] <= 8) {
             lk->src[4] = mstream->head_shortlist;
             lk->op_params[4] = mstream->head_shortlist_k;
