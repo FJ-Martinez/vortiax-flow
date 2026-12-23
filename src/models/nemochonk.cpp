@@ -90,7 +90,19 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+    // pruned head stored in the GGUF by the repacker (output.kept + vortiax.out_kept_ids, 2026-12-23), as in inkling2: with
+    //   expert streaming only those rows are resident (es+en: 147,996 of 262,144, 528 -> 298 MiB) and the full head is
+    //   never loaded; LLAMA_VOCAB_FULL_HEAD keeps the full one
+    const auto * w_kept = ml.get_weight("output.kept");
+    if (w_kept != nullptr && moe_stream() != nullptr && !llama_vocab_full_head()) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, 0);
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_SKIP);
+    } else {
+        if (w_kept != nullptr) {
+            create_tensor(tn(LLM_TENSOR_OUTPUT, "kept"), {n_embd, w_kept->tensor->ne[1]}, TENSOR_SKIP);
+        }
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+    }
     // the MTP layer (blk.n_layer) comes in its own draft GGUF (MTP only) or inside the model GGUF (trunk + MTP, loaded
     //   only with load_mtp; 2026-12-22, so that its routed experts are streamed with the others)
     const auto nf = nextn_flags(ml, LLM_TENSOR_ATTN_NORM);
@@ -213,6 +225,16 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     const bool kept_only = mstream && mstream->vocab_head != nullptr && mstream->vocab_head == model.output;
     if (mstream && mstream->vocab_head != nullptr && (x->ne[1] == 1 || params.vocab_compact || kept_only)) {
         ggml_tensor * lk = build_lora_mm(mstream->vocab_head, x);
+        // Vortiax (2026-12-23): two-stage shortlist (LLAMA_HEAD_SHORTLIST=q1_0:1024, built at load from the pruned q5_K
+        //   head, as in qwen4exp) only in the MTP draft step: a q1_0 copy picks 1,024 candidate rows and the q5_K head is
+        //   evaluated on those only. In the trunk it is not exact for this model (the q1_0 stage misses the winner: the text
+        //   changes from the first token on the Mac); in the draft it only changes what is proposed, the verification keeps
+        //   the exact head
+        if (draft && lk->op == GGML_OP_MUL_MAT && lk->src[0] == mstream->vocab_head && lk->src[2] == nullptr && lk->src[3] == nullptr &&
+                mstream->head_shortlist != nullptr && mstream->head_shortlist_k > 0 && x->ne[1] >= 1 && x->ne[1] <= 8) {
+            lk->src[4] = mstream->head_shortlist;
+            lk->op_params[4] = mstream->head_shortlist_k;
+        }
         res->t_logits = params.vocab_compact ? lk : build_pruned_head_full(lk);
     } else {
         res->t_logits = build_lora_mm(model.output, x);
@@ -281,7 +303,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 static const bool pred_on = [] { const char * v = std::getenv("VX_NEMOCHONK_PRED"); return v == nullptr || atoi(v) != 0; }();
                 static const bool pred_capture = [] { const char * v = std::getenv("VX_NEMOCHONK_PRED_CAPTURE"); return v != nullptr && atoi(v) != 0; }();
                 mstream_pred = nullptr;
-                const bool want_pred = pred_on && mstream != nullptr && mstream->n_prefetch > 0 && mstream->layer(il) != nullptr && n_tokens == 1;
+                // Vortiax (2026-12-23): also in the small verification batches of the MTP (LLAMA_MOE_PRED_BATCH_MAX=N, as in
+                //   qwen35moe; default 1): the stop combines the columns (P_union, VX_MTP_PREFETCH_UNION)
+                static const int64_t pred_batch_max = [] {
+                    const char * v = std::getenv("LLAMA_MOE_PRED_BATCH_MAX");
+                    const int x = v != nullptr ? atoi(v) : 0;
+                    return (int64_t) (x >= 1 && x <= 8 ? x : 1);
+                }();
+                const bool want_pred = pred_on && mstream != nullptr && mstream->n_prefetch > 0 && mstream->layer(il) != nullptr && n_tokens <= pred_batch_max;
                 if (want_pred || pred_capture) {
                     int t = il + 1;
                     while (t < n_layer && (mstream == nullptr || mstream->layer(t) == nullptr || model.layers[t].hc_moe_read == nullptr)) {
@@ -308,7 +337,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                             //   recurrent layers otherwise). Same score as the n-1; the stop sends it to the second streamed layer
                             //   (skip_gaps). Off by default (Mac: -27 % late reads but only +1 % tok/s); VX_NEMOCHONK_N2=1 turns it on
                             static const bool n2_on = [] { const char * v = std::getenv("VX_NEMOCHONK_N2"); return v != nullptr && atoi(v) != 0; }();
-                            if (n2_on && mstream->ahead2_k > 0 && mstream->skip_gaps) {
+                            if (n2_on && n_tokens == 1 && mstream->ahead2_k > 0 && mstream->skip_gaps) {
                                 int t2 = t + 1;
                                 while (t2 < n_layer && (mstream->layer(t2) == nullptr || model.layers[t2].hc_moe_read == nullptr)) {
                                     t2++;
@@ -327,10 +356,31 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                             //   rows of LLAMA_MOE_PRED_ROUTER0_FILE and LLAMA_MOE_PRED_TOKEN_FILE on the same input as the n-1): the
                             //   stop issues the first guess and keeps the token file's part for the hint of the sampled token
                             //   (llama_moe_stream_hint_token). The block 3 has no MoE block before it, so nothing else reads ahead for it
-                            if (il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+                            if (il == mstream->l0_from && mstream->pred_xtok != nullptr && n_tokens == 1) {
                                 mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, xt);
                                 cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
                             }
+                        } else {
+                            ggml_build_forward_expand(gf, xt);
+                        }
+                    } else if (mstream != nullptr && mstream->layer(n_layer) != nullptr &&
+                            (pred_capture || (want_pred && mstream->pred_mtp != nullptr))) {
+                        // Vortiax (2026-12-23): the last MoE block of the trunk predicts the routed experts of the MTP layer
+                        //   (blk.n_layer, LLAMA_MOE_PRED_MTP_FILE, VPR1 entry = that layer): input = the trunk's output read
+                        //   (head read + output norm) from the streams after this block's attention, the h that the MTP layer
+                        //   takes, up to the blocks left. In every row of a verification batch (each one may start the next
+                        //   draft); the stop of this block reads them into the MTP layer (skip_gaps: the next streamed layer),
+                        //   so the draft's pre-attention prefetch finds them. Without the file nothing is predicted
+                        ggml_tensor * xt = read(model.hc_head_read, model.output_norm, il);
+                        cb(xt, "ffn_moe_pred_inp", il);
+                        if (want_pred && mstream->pred_mtp != nullptr) {
+                            const auto & lm = model.layers[n_layer];
+                            ggml_tensor * pl = build_lora_mm(mstream->pred_mtp, xt);
+                            pl = hparams.router_bias_on_logits
+                                ? ggml_add(ctx0, pl, lm.ffn_exp_probs_b)
+                                : ggml_add(ctx0, ggml_sigmoid(ctx0, pl), lm.ffn_exp_probs_b);
+                            cb(pl, "ffn_moe_pred_mtp", il);
+                            mstream_pred = pl;
                         } else {
                             ggml_build_forward_expand(gf, xt);
                         }
