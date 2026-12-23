@@ -668,6 +668,13 @@ int llama_completion(int argc, char ** argv) {
 
             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
 
+            // Vortiax: the sampled token refines the prediction of the first MoE layers of the next token (models with a
+            //   token predictor, LLAMA_MOE_PRED_TOKEN_FILE; otherwise it returns at once), as the app does. VX_HINT_TOKEN=0 skips it
+            static const bool hint_token = getenv("VX_HINT_TOKEN") == nullptr || atoi(getenv("VX_HINT_TOKEN")) != 0;
+            if (hint_token) {
+                llama_moe_stream_hint_token(llama_get_model(ctx), id);
+            }
+
             // LOG_DBG("last: %s\n", string_from(ctx, smpl->prev.to_vector()).c_str());
 
             embd.push_back(id);

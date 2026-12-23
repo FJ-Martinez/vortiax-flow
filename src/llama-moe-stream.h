@@ -307,7 +307,16 @@ struct llama_moe_stream {
         return -1;
     }
     // the layer k applications after layer il (at position pos of app_order when looped)
+    // skip_gaps (2026-12-23, NemoChonk): the k-th STREAMED layer after il. Its graph predicts the next MoE block, which can be
+    //   two layers away (blocks 6, 11, 16, ... have no experts); layer(il + 1) was null there and the n-1 pass was dropped
+    bool skip_gaps = false;
     llama_moe_stream_layer * ahead(int32_t il, int32_t pos, int32_t k) const {
+        if (skip_gaps && (app_order.empty() || pos < 0)) {
+            for (int32_t j = il + 1; j < (int32_t) layers.size(); j++) {
+                if (layer(j) != nullptr && --k == 0) { return layer(j); }
+            }
+            return nullptr;
+        }
         if (app_order.empty() || pos < 0) { return layer(il + k); }
         const int32_t j = pos + k;
         return j < (int32_t) app_order.size() ? layer(app_order[j]) : nullptr;
@@ -844,7 +853,8 @@ struct llama_moe_stream {
     int32_t last_il     = 1 << 30;
 
     // queue loads for the predicted experts of the next streamed layer (under mtx)
-    void prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred);
+    // keep (optional, one byte per slot): slots that must not be the victims (the exact prefetch keeps its own list)
+    void prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep = nullptr);
 
     // wall-clock profile of the remap op: time inside it, and time between leaving one remap and
     //   entering the next (GPU work of one layer + the GPU<->CPU handshake)

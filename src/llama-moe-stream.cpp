@@ -1450,14 +1450,14 @@ static bool moe_cache_cpu_writable(const ggml_tensor * cache) {
 #endif
 }
 
-void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred) {
+void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep) {
     for (int64_t i = 0; i < n_pred; i++) {
         const int32_t e = pred[i];
         if (e < 0 || (uint32_t) e >= sl.n_expert || sl.expert_slot.count(e)) {
             continue; // already resident or loading
         }
-        // the victim must not be one this same prediction just reserved
-        const int32_t v = pick_victim_locked(sl, nullptr);
+        // the victim must not be one this same prediction just reserved (those are loading) nor one in keep
+        const int32_t v = pick_victim_locked(sl, keep);
         if (v < 0) {
             return;
         }
@@ -2606,7 +2606,8 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
         };
         const float * lg2 = (const float *) pred2->data;
         const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
-        if (auto * next2 = mgr->layer(tgt2)) {
+        // skip_gaps (NemoChonk): the second streamed layer, not il + 2 (blocks without experts in between)
+        if (auto * next2 = mgr->skip_gaps ? mgr->ahead((int32_t) sl->il, app_pos, 2) : mgr->layer(tgt2)) {
             topk2(lg2);
             mgr->note_pred_locked(*next2, llama_moe_stream::PK_N2, ids2, k2);
             mgr->prefetch_prob_locked(*next2, ids2, pr2, k2, true);
@@ -2820,8 +2821,27 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
     mgr->start_workers_locked();
     mgr->cur_il = sl->il;
     const int64_t k = a->ne[0];
+    // Vortiax (2026-12-23): the experts of the exact list already in the cache are kept while the missing ones pick their
+    //   victims. Without it, a missing expert could evict one this same token needs: an expert the n-1 has just prefetched
+    //   was never used, so the reuse rule (no heat, the largest recency) took it first, and it came back as a synchronous
+    //   miss at the stop (the n-1 doubled them, 0.75 -> 1.5 per token on the iPhone 18). Only what is read changes.
+    //   VX_NEMOCHONK_EXACT_KEEP=0 restores the old choice
+    static const bool keep_on = [] { const char * v = std::getenv("VX_NEMOCHONK_EXACT_KEEP"); return v == nullptr || atoi(v) != 0; }();
+    thread_local std::vector<uint8_t> keep;
+    if (keep_on) {
+        keep.assign(sl->n_slots, 0);
+        for (int64_t t = 0; t < a->ne[1]; ++t) {
+            const int32_t * ids = (const int32_t *) ((const char *) a->data + t * a->nb[1]);
+            for (int64_t i = 0; i < k; i++) {
+                const auto it = sl->expert_slot.find(ids[i]);
+                if (it != sl->expert_slot.end()) {
+                    keep[it->second] = 1;
+                }
+            }
+        }
+    }
     for (int64_t t = 0; t < a->ne[1]; ++t) {
-        mgr->prefetch_locked(*sl, (const int32_t *) ((const char *) a->data + t * a->nb[1]), k);
+        mgr->prefetch_locked(*sl, (const int32_t *) ((const char *) a->data + t * a->nb[1]), k, keep_on ? keep.data() : nullptr);
     }
 }
 

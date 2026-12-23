@@ -301,6 +301,34 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                                 : ggml_add(ctx0, ggml_sigmoid(ctx0, pl), lt.ffn_exp_probs_b);
                             cb(pl, "ffn_moe_pred", il);
                             mstream_pred = pl;
+                            // Vortiax (2026-12-23): n-2, the MoE block after t from the same input (LLAMA_MOE_PRED_ROUTER2_FILE,
+                            //   index = target block; the target must be listed in LLAMA_MOE_STREAM_AHEAD2_LAYERS, the loader skips
+                            //   recurrent layers otherwise). Same score as the n-1; the stop sends it to the second streamed layer
+                            //   (skip_gaps). Off by default (Mac: -27 % late reads but only +1 % tok/s); VX_NEMOCHONK_N2=1 turns it on
+                            static const bool n2_on = [] { const char * v = std::getenv("VX_NEMOCHONK_N2"); return v != nullptr && atoi(v) != 0; }();
+                            if (n2_on && mstream->ahead2_k > 0 && mstream->skip_gaps) {
+                                int t2 = t + 1;
+                                while (t2 < n_layer && (mstream->layer(t2) == nullptr || model.layers[t2].hc_moe_read == nullptr)) {
+                                    t2++;
+                                }
+                                ggml_tensor * w2 = t2 < n_layer && mstream->ahead2_on(t2) ? mstream->pred_router2_for(t2) : nullptr;
+                                if (w2 != nullptr) {
+                                    ggml_tensor * p2 = build_lora_mm(w2, xt);
+                                    p2 = hparams.router_bias_on_logits
+                                        ? ggml_add(ctx0, p2, model.layers[t2].ffn_exp_probs_b)
+                                        : ggml_add(ctx0, ggml_sigmoid(ctx0, p2), model.layers[t2].ffn_exp_probs_b);
+                                    cb(p2, "ffn_moe_pred2_logits", il);
+                                    mstream_pred2 = p2;
+                                }
+                            }
+                            // Vortiax (2026-12-23): the first MoE blocks of the NEXT token from this block (LLAMA_MOE_STREAM_L0_FROM,
+                            //   rows of LLAMA_MOE_PRED_ROUTER0_FILE and LLAMA_MOE_PRED_TOKEN_FILE on the same input as the n-1): the
+                            //   stop issues the first guess and keeps the token file's part for the hint of the sampled token
+                            //   (llama_moe_stream_hint_token). The block 3 has no MoE block before it, so nothing else reads ahead for it
+                            if (il == mstream->l0_from && mstream->pred_xtok != nullptr) {
+                                mstream_xtok_logits = build_lora_mm(mstream->pred_xtok, xt);
+                                cb(mstream_xtok_logits, "ffn_moe_pred_xtok_logits", il);
+                            }
                         } else {
                             ggml_build_forward_expand(gf, xt);
                         }
@@ -308,6 +336,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 }
                 cur = build_moe(cur, shortcut, il, early_logits);
                 mstream_pred = nullptr;
+                mstream_pred2 = nullptr;
+                mstream_xtok_logits = nullptr;
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,

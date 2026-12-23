@@ -2242,6 +2242,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 LLAMA_LOG_WARN("%s: tensor buffer overrides (-ot/--cpu-moe) do not apply to SSD-streamed expert tensors\n", __func__);
             }
             pimpl->moe_stream = std::make_unique<llama_moe_stream>(n_layer_all, n_slots, params.moe_stream_io_threads, params.moe_stream_direct);
+            // NemoChonk: the next MoE block can be two layers away (see llama_moe_stream::ahead); VX_NEMOCHONK_SKIP_GAPS=0 turns it off
+            if (arch == LLM_ARCH_NEMOCHONK) {
+                const char * v = getenv("VX_NEMOCHONK_SKIP_GAPS");
+                pimpl->moe_stream->skip_gaps = v == nullptr || atoi(v) != 0;
+            }
             pimpl->moe_stream->n_layer_trunk = hparams.n_layer();
             const char * lw   = getenv("LLAMA_MOE_STREAM_LAYER_WEIGHTS");
             const char * aut  = getenv("LLAMA_MOE_STREAM_AUTO");
