@@ -64,11 +64,11 @@ void    ggml_metal_kernel_choice_refresh(void);
 int64_t ggml_metal_mv_ext_kq_min(void);
 // 8 threads along the row (4 rows per simdgroup) for a batch of 2 in the few-column mat-vec kernels, instead of 16
 bool ggml_metal_mv_ext_nx8(enum ggml_type type);
-// expert-grouped multi-column MUL_MAT_ID for small speculative verification batches (GGML_METAL_MMID_GROUP=1: split8; =2: all)
+// expert-grouped multi-column MUL_MAT_ID for small speculative verification batches (=1: split8; =2: +iq1_s/iq2_s; =3: all)
 int ggml_metal_mmid_group(void);
 // vectorized IQ2/IQ1 MUL_MAT_ID (GGML_METAL_IQ2_FAST=1: split8 + iq1_s/iq2_s; =2: all)
 int ggml_metal_iq2_fast(void);
-// superblock-fused nxpsg=8 multi-column q5_K/q4_K mat-vec (GGML_METAL_KQ_R1=1: k=2..3; =2: k=2..4)
+// superblock-fused nxpsg=8 multi-column K-quant mat-vec (=1: q4_K/q5_K k=2..3; =2: k=2..4; =3: +q6_K k=2..4)
 int ggml_metal_kq_r1(void);
 // 4-bit LUT Stage-1 Q1_0 shortlist kernel for T=1..4 (GGML_METAL_SHORTLIST_LUT=1)
 bool ggml_metal_shortlist_lut(void);

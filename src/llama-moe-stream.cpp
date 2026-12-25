@@ -406,6 +406,12 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
             LLAMA_LOG_INFO("%s: MTP union prefetch tau floor = %.2f (k>=2)\n", __func__, mtp_union_tau);
         }
     }
+    if (const char * dp = std::getenv("VX_EXACT_DROP_PARTS")) {
+        exact_drop_parts = std::atoi(dp) != 0;
+        if (exact_drop_parts) {
+            LLAMA_LOG_INFO("%s: cancel unclaimed split parts of unwanted prefetches (VX_EXACT_DROP_PARTS=1)\n", __func__);
+        }
+    }
     // per-layer list parser: "layer:tau" or "layer:K:tau"
     auto parse_layers = [&](const char * src, std::vector<float> & taus, std::vector<int32_t> * ks, std::vector<uint8_t> * listed) {
         const char * p = src;
@@ -1385,7 +1391,7 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
         //   and are kept; "previous token" = last_use_step == step - 2
         float best = INFINITY;
         for (uint32_t s = 0; s < sl.n_slots; s++) {
-            if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { continue; }
+            if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING || sl.slot_writing[s] > 0) { continue; }
             if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { return s; }
             const int32_t e = sl.slot_expert[s];
             // evict_rec_off: the previous token at recency 0, as the training of the weights counts it (see evict_rec_off)
@@ -1400,7 +1406,7 @@ int32_t llama_moe_stream::pick_victim_locked(llama_moe_stream_layer & sl, const 
     }
 
     for (uint32_t s = 0; s < sl.n_slots; s++) {
-        if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
+        if ((keep && keep[s]) || sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING || sl.slot_writing[s] > 0) {
             continue;
         }
         if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) {
@@ -1534,7 +1540,8 @@ std::deque<llama_moe_stream_work>::iterator llama_moe_stream::prefetch_pick_lock
         }
         // the next layer to decide first (sure before doubtful), then the rest (sure before doubtful, nearer first)
         const int band = d == 0 ? 0 : 1;
-        const auto k = std::make_tuple(it->part >= 0 ? 0 : 1, band, d == 0 ? (it->low ? 1 : 0) : 0, it->low ? 1 : 0, d);
+        const int part_tier = (it->part >= 0 && (!exact_drop_parts || !it->low)) ? 0 : 1;
+        const auto k = std::make_tuple(part_tier, band, d == 0 ? (it->low ? 1 : 0) : 0, it->low ? 1 : 0, d);
         if (best == q_prefetch.end() || k < kbest) {
             best = it;
             kbest = k;
@@ -1952,8 +1959,8 @@ void llama_moe_stream::idle_promote_locked() {
     int32_t v = -1; float vv = INFINITY;
     for (uint32_t s = 0; s < sl.n_slots; s++) {
         float val;
-        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { val = -1.0f; }
-        else if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { continue; }
+        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING || sl.slot_writing[s] > 0) { continue; }
+        else if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { val = -1.0f; }
         else {
             const int32_t e = sl.slot_expert[s];
             const float rec = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
@@ -2022,8 +2029,8 @@ void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, c
     std::vector<float> & val = sl.prob_val;
     val.resize(sl.n_slots);
     for (uint32_t s = 0; s < sl.n_slots; s++) {
+        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING || sl.slot_writing[s] > 0) { val[s] = INFINITY; continue; }
         if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_EMPTY) { val[s] = -1.0f; continue; }
-        if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) { val[s] = INFINITY; continue; }
         const int32_t e = sl.slot_expert[s];
         float pnow = 0.0f;
         for (int32_t i = 0; i < nc; i++) {
@@ -2926,12 +2933,15 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
         }
         if (drop_on) {
             for (uint32_t s = 0; s < sl->n_slots; s++) {
-                if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl->slot_claimed[s] || !sl->slot_prefetched[s]) { continue; }
+                if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || !sl->slot_prefetched[s]) { continue; }
+                if (sl->slot_claimed[s] && !(mgr->exact_drop_parts && sl->slot_parts_left[s] > (uint8_t) sl->slot_writing[s])) { continue; }
                 const int32_t e = sl->slot_expert[s];
                 if (e < 0 || wanted[e]) { continue; }
                 sl->expert_slot.erase(e);
-                sl->slot_expert[s] = -1;
-                sl->slot_state[s]  = LLAMA_MOE_STREAM_SLOT_EMPTY;
+                sl->slot_expert[s]     = -1;
+                sl->slot_state[s]      = LLAMA_MOE_STREAM_SLOT_EMPTY;
+                sl->slot_claimed[s]    = 0;
+                sl->slot_parts_left[s] = 0;
                 sl->slot_prefetched[s] = 0;
                 sl->slot_gen[s]++;
                 sl->lst.dropped_passed++;
@@ -3326,12 +3336,15 @@ static void llama_moe_stream_remap_impl(ggml_tensor * dst, const ggml_tensor * a
     // also the small verification batches of MTP (touched = the experts of every column)
     if (mgr->drop_passed && (decode1 || a->ne[1] <= mgr->mtp_batch_max)) {
         for (uint32_t s = 0; s < sl->n_slots; s++) {
-            if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || sl->slot_claimed[s] || !sl->slot_prefetched[s]) { continue; }
+            if (sl->slot_state[s] != LLAMA_MOE_STREAM_SLOT_LOADING || !sl->slot_prefetched[s]) { continue; }
+            if (sl->slot_claimed[s] && !(mgr->exact_drop_parts && sl->slot_parts_left[s] > (uint8_t) sl->slot_writing[s])) { continue; }
             const int32_t e = sl->slot_expert[s];
-            if (sl->touched[e]) { continue; }
+            if (e < 0 || sl->touched[e]) { continue; }
             sl->expert_slot.erase(e);
-            sl->slot_expert[s] = -1;
-            sl->slot_state[s]  = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl->slot_expert[s]     = -1;
+            sl->slot_state[s]      = LLAMA_MOE_STREAM_SLOT_EMPTY;
+            sl->slot_claimed[s]    = 0;
+            sl->slot_parts_left[s] = 0;
             sl->slot_prefetched[s] = 0;
             sl->slot_gen[s]++;
             sl->lst.dropped_passed++;

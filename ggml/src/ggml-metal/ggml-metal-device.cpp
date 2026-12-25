@@ -2227,8 +2227,8 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     const int64_t ne21    = op->src[2]->ne[1];
     const int nb32        = (int) (ne00 / 32);
     const bool split8     = (nb32 < 32 && (nb32 % 8) == 0);
-    const int nsg         = split8 ? 4 : (grouped ? 16 : 2);
-    const int nr0         = split8 ? 16 : (grouped ? 1 : 4); // split8: 4x4 rows/SG; full+fast: 4 rows/SG reg-yl (0 smem); full+grouped: 1 row/SG
+    const int nsg         = split8 ? 4 : 2;
+    const int nr0         = split8 ? 16 : 4; // split8: 4x4 rows/SG (sh_y); full: 4 rows/SG zero-smem (reg-yl for NC=1, L1-stream for NC>=2)
     const int max_c       = grouped ? (int) std::min<int64_t>(4, std::max<int64_t>(2, ne21)) : 1;
 
     char base[256];
@@ -2251,12 +2251,11 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     res.nr0  = nr0;
     res.nr1  = 1;
     res.nsg  = nsg;
-    // Pad each 8-float4 sub-block to 9 float4s to avoid 32-way TG bank conflicts (128B stride)
-    if (!grouped && !split8) {
+    // Pad each 8-float4 sub-block to 9 float4s to avoid 32-way TG bank conflicts (128B stride); full-width uses zero smem
+    if (!split8) {
         res.smem = 0;
     } else {
-        const size_t sb_per_col = split8 ? (size_t) nb32 : 32u;
-        res.smem = sb_per_col * 9u * (size_t) max_c * 4u * sizeof(float);
+        res.smem = (size_t) nb32 * 9u * (size_t) max_c * 4u * sizeof(float);
     }
     return res;
 }

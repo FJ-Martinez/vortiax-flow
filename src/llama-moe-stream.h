@@ -748,6 +748,9 @@ struct llama_moe_stream {
     // VX_MTP_UNION_TAU (0 = off): minimum n-1 union probability threshold when verifying k>=2 tokens
     //   (prefetch_prob_union_locked). Raises selectivity for k=2/k=3 batches without changing k=1 prob_tau.
     float mtp_union_tau = 0.0f;
+    // VX_EXACT_DROP_PARTS (0 = off): also cancel unclaimed split parts (part >= 0) of unwanted prefetched
+    //   experts when exact_known/drop_passed runs, and do not let doubtful parts jump ahead of sure reads.
+    bool  exact_drop_parts = false;
     // LLAMA_MOE_STREAM_AUTO without LLAMA_MOE_STREAM_PROB_TAU: the threshold follows the disk every 32 decode tokens. Up a step
     //   when the I/O threads are mostly busy or few prefetches get used, down a step when tokens wait on the disk while it
     //   has room. Exact: the threshold only decides what is prefetched

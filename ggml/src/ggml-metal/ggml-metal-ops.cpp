@@ -3921,11 +3921,12 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    // Superblock-fused mul_mv_ext for q5_K and q4_K (k=2..4): loads d/dmin/scales/qh once per 256-weight
-    // superblock (pairing il and il+8) and defers dl*acc - ml*sumy -> half header loads, fewer FMAs.
-    // GGML_METAL_KQ_R1=1: k=2..3; =2: k=2..4
+    // Superblock-fused mul_mv_ext for q5_K, q4_K, and q6_K (k=2..4): loads d/dmin/scales/qh once per 256-weight
+    // superblock and defers dl*acc - ml*sumy -> half header/ql/qh loads, fewer FMAs.
+    // GGML_METAL_KQ_R1=1: q4_K/q5_K k=2..3; =2: q4_K/q5_K k=2..4; =3: also q6_K k=2..4
     if (const int kq_r1 = ggml_metal_kq_r1(); kq_r1 > 0 &&
-            (op->src[0]->type == GGML_TYPE_Q5_K || op->src[0]->type == GGML_TYPE_Q4_K) &&
+            (op->src[0]->type == GGML_TYPE_Q5_K || op->src[0]->type == GGML_TYPE_Q4_K ||
+             (kq_r1 >= 3 && op->src[0]->type == GGML_TYPE_Q6_K)) &&
             op->src[1]->type == GGML_TYPE_F32 && !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
             ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
             op->src[0]->ne[0] >= 256 && (op->src[0]->ne[0] % 256) == 0 &&
@@ -4566,7 +4567,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         const int grp_mode  = ggml_metal_mmid_group();
         const int fast_mode = ggml_metal_iq2_fast();
 
-        if (iq_vec_ok && (grp_mode >= 2 || (grp_mode == 1 && is_split8)) && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128) {
+        const bool grp_type_ok = (grp_mode >= 3) ||
+            (grp_mode == 2 && (is_split8 || t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S)) ||
+            (grp_mode == 1 && is_split8);
+        if (iq_vec_ok && grp_type_ok && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128) {
             ggml_metal_buffer_id bid_grp = bid_dst;
             bid_grp.offs += GGML_PAD(ggml_nbytes(op), 16);
 
