@@ -138,17 +138,38 @@ static int64_t g_mv_ext_kq_min = 4;
 
 int64_t ggml_metal_mv_ext_kq_min(void) { return g_mv_ext_kq_min; }
 
-static bool g_mv_ext_nx16 = false;
+static bool g_mv_ext_nx16    = false;
+static int  g_mmid_group     = 0;
+static int  g_iq2_fast       = 0;
+static int  g_kq_r1          = 0;
+static bool g_shortlist_lut  = false;
+
 bool ggml_metal_mv_ext_nx8(enum ggml_type type) {
     return !g_mv_ext_nx16 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
             type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
 }
+int  ggml_metal_mmid_group(void)    { return g_mmid_group; }
+int  ggml_metal_iq2_fast(void)      { return g_iq2_fast; }
+int  ggml_metal_kq_r1(void)         { return g_kq_r1; }
+bool ggml_metal_shortlist_lut(void) { return g_shortlist_lut; }
 
 void ggml_metal_kernel_choice_refresh(void) {
     // GGML_METAL_MV_EXT_NX16=1: the K-quants and q8_0 with 2 columns split a row over 16 threads, as upstream (2026-12-24, M1 Pro,
     //   9216x3072 with 2 columns, 16 -> 8 threads: q4_K 266 -> 185 us, q5_K 276 -> 200, q6_K 278 -> 196; one column 173-231)
     const char * nx = getenv("GGML_METAL_MV_EXT_NX16");
     g_mv_ext_nx16 = nx != nullptr && atoi(nx) != 0;
+
+    const char * mg = getenv("GGML_METAL_MMID_GROUP");
+    g_mmid_group = mg != nullptr ? atoi(mg) : 0;
+
+    const char * iq = getenv("GGML_METAL_IQ2_FAST");
+    g_iq2_fast = iq != nullptr ? atoi(iq) : 0;
+
+    const char * kr = getenv("GGML_METAL_KQ_R1");
+    g_kq_r1 = kr != nullptr ? atoi(kr) : 0;
+
+    const char * sl = getenv("GGML_METAL_SHORTLIST_LUT");
+    g_shortlist_lut = sl != nullptr && atoi(sl) != 0;
 
     // GGML_METAL_MV_EXT_KQ_MIN=N: smallest batch for which the K-quants use the small-batch kernel (default 4). With 2-3
     //   columns the plain mat-vec kernel reads the whole matrix once per column (speculative verification batches)

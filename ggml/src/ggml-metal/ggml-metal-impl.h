@@ -657,6 +657,19 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_id;
 
 typedef struct {
+    int32_t expert;
+    int32_t count;
+    int16_t idx[4];
+    int16_t tok[4];
+} ggml_metal_mv_id_group;
+
+typedef struct {
+    int32_t  nei0;
+    int32_t  nei1;
+    uint64_t nbi1;
+} ggml_metal_kargs_mul_mv_id_group_map;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     uint64_t nb01_s1;

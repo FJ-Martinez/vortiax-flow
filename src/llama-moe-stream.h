@@ -745,6 +745,9 @@ struct llama_moe_stream {
     //   LLAMA_MOE_STREAM_PROB=0 restores the top-n_prefetch policy.
     bool  prob_policy = true;
     float prob_tau    = 0.20f;
+    // VX_MTP_UNION_TAU (0 = off): minimum n-1 union probability threshold when verifying k>=2 tokens
+    //   (prefetch_prob_union_locked). Raises selectivity for k=2/k=3 batches without changing k=1 prob_tau.
+    float mtp_union_tau = 0.0f;
     // LLAMA_MOE_STREAM_AUTO without LLAMA_MOE_STREAM_PROB_TAU: the threshold follows the disk every 32 decode tokens. Up a step
     //   when the I/O threads are mostly busy or few prefetches get used, down a step when tokens wait on the disk while it
     //   has room. Exact: the threshold only decides what is prefetched
@@ -779,7 +782,7 @@ struct llama_moe_stream {
     static constexpr int32_t prob_candidates = 32;
     static constexpr int32_t prob_union_max  = 64;
     void push_prefetch_locked(const llama_moe_stream_work & w);
-    void prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p, int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max);
+    void prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p, int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override = -2.0f);
     void prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2 = false);
     void prefetch_prob_union_locked(llama_moe_stream_layer & sl, const float * base, size_t nb1, int64_t n_cols, int32_t row_off, bool ahead2 = false);
 

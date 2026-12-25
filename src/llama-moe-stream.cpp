@@ -400,6 +400,12 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     if (const char * tau = std::getenv("LLAMA_MOE_STREAM_PROB_TAU")) {
         prob_tau = (float) std::atof(tau);
     }
+    if (const char * ut = std::getenv("VX_MTP_UNION_TAU")) {
+        mtp_union_tau = std::max(0.0f, (float) std::atof(ut));
+        if (mtp_union_tau > 0.0f) {
+            LLAMA_LOG_INFO("%s: MTP union prefetch tau floor = %.2f (k>=2)\n", __func__, mtp_union_tau);
+        }
+    }
     // per-layer list parser: "layer:tau" or "layer:K:tau"
     auto parse_layers = [&](const char * src, std::vector<float> & taus, std::vector<int32_t> * ks, std::vector<uint8_t> * listed) {
         const char * p = src;
@@ -1972,9 +1978,9 @@ void llama_moe_stream::idle_promote_locked() {
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
 void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p,
-        int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max) {
+        int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override) {
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
-    const float tau = ahead2 ? ahead2_tau_for(sl.il) : prob_tau_for(sl.il);
+    const float tau = tau_override > -1.5f ? tau_override : (ahead2 ? ahead2_tau_for(sl.il) : prob_tau_for(sl.il));
     nc = std::min<int32_t>(nc, prob_union_max);
 
     if (!ahead2) { // the miss diagnostics follow the one-layer-ahead candidates
@@ -2219,7 +2225,14 @@ void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, c
 
     const int32_t max_issue = std::min<int32_t>(32, 16 * (int32_t) n_cols);
     const int32_t issue_max = ahead2 ? std::min<int32_t>(prob_union_max, ahead2_k_for(sl.il) * (int32_t) n_cols) : prob_union_max;
-    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, max_issue, issue_max);
+    float tau_ov = -2.0f;
+    if (!ahead2 && mtp_union_tau > 0.0f && n_cols >= 2) {
+        const float base_tau = prob_tau_for(sl.il);
+        if (base_tau >= 0.0f) {
+            tau_ov = std::max(base_tau, mtp_union_tau);
+        }
+    }
+    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, max_issue, issue_max, tau_ov);
 }
 
 void llama_moe_stream::get_stats(llama_moe_stream_stats & out) const {
@@ -2898,11 +2911,17 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
             }
         }
         if (promote_on) {
+            bool any_promoted = false;
             for (auto & q : mgr->q_prefetch) {
                 if (q.sl == sl && q.low && q.gen == sl->slot_gen[q.slot] && wanted[q.expert]) {
                     q.low = false;
                     sl->lst.promoted++;
+                    any_promoted = true;
                 }
+            }
+            if (any_promoted) {
+                mgr->work_epoch.fetch_add(1);
+                mgr->cv_work.notify_all();
             }
         }
         if (drop_on) {
