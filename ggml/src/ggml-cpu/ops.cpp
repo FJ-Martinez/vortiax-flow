@@ -2378,7 +2378,79 @@ void ggml_compute_forward_rms_norm_cat(const ggml_compute_params * params, ggml_
 
 // ggml_compute_forward_short_conv_step
 
+// ggml_delta_conv_step: the channels are split between the threads
+static void ggml_compute_forward_delta_conv_step(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * hist = dst->src[3];
+    const ggml_tensor * w    = dst->src[4];
+    ggml_tensor       * st   = dst->src[5];
+    const ggml_tensor * cols = dst->src[6];
+    const int64_t d = ggml_get_op_params_i32(dst, 2), h = ggml_get_op_params_i32(dst, 3), r = ggml_get_op_params_i32(dst, 4);
+    const int64_t T = dst->src[0]->ne[1], nq = dst->src[0]->ne[0], nk = dst->src[1]->ne[0], nv = dst->src[2]->ne[0];
+    const int64_t C = nq + nk + nv, dv = nv/(h*r), n_dst = st->ne[1], sec = d*h*r*T;
+    float * out = (float *) dst->data;
+    for (int64_t c = params->ith; c < C; c += params->nth) {
+        const int     part = c < nq ? 0 : c < nq + nk ? 1 : 2;
+        const int64_t cc   = c - (part == 0 ? 0 : part == 1 ? nq : nq + nk);
+        const int64_t wd   = part == 2 ? dv : d;
+        const int64_t i = cc % wd, j = (cc/wd) % h, s = part == 0 ? r - 1 : cc/(wd*h);
+        const float * src = (const float *) dst->src[part]->data;
+        float x[7];
+        for (int64_t m = 0; m < 3; m++) {
+            const int64_t col = cols ? ((const int32_t *) cols->data)[m] : m;
+            x[m] = *(const float *) ((const char *) hist->data + c*hist->nb[0] + col*hist->nb[1]);
+        }
+        for (int64_t t = 0; t < T; t++) { x[3 + t] = src[t*dst->src[part]->ne[0] + cc]; }
+        const float * wr = (const float *) ((const char *) w->data + c*w->nb[1]);
+        for (int64_t t = 0; t < T; t++) {
+            float sum = 0.0f;
+            for (int m = 0; m < 4; m++) { sum += x[t + m]*wr[m]; }
+            float * o = out + part*sec + t*r*h*d + j*d + i;
+            o[s*h*d] = sum/(1.0f + expf(-sum));
+            if (part == 0) { for (int64_t z = 0; z < r - 1; z++) { o[z*h*d] = 0.0f; } }
+            if (part == 2) { for (int64_t z = i + dv; z < d; z += dv) { o[s*h*d + z - i] = 0.0f; } }
+        }
+        for (int64_t m = 0; m < n_dst; m++) {
+            *(float *) ((char *) st->data + c*st->nb[0] + m*st->nb[1]) = x[3 + T - n_dst + m];
+        }
+    }
+}
+
+// ggml_delta_conv_step_mixed
+static void ggml_compute_forward_delta_conv_step_mixed(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src  = dst->src[0];
+    const ggml_tensor * hist = dst->src[3];
+    const ggml_tensor * w    = dst->src[4];
+    ggml_tensor       * st   = dst->src[5];
+    const ggml_tensor * cols = dst->src[6];
+    const int64_t C = src->ne[0], T = src->ne[1], n_dst = st->ne[1];
+    for (int64_t c = params->ith; c < C; c += params->nth) {
+        float x[8];
+        for (int64_t m = 0; m < 3; m++) {
+            const int64_t col = cols ? ((const int32_t *) cols->data)[m] : m;
+            x[m] = *(const float *) ((const char *) hist->data + c*hist->nb[0] + col*hist->nb[1]);
+        }
+        for (int64_t t = 0; t < T; t++) { x[3 + t] = *(const float *) ((const char *) src->data + c*sizeof(float) + t*src->nb[1]); }
+        const float * wr = (const float *) ((const char *) w->data + c*w->nb[1]);
+        for (int64_t t = 0; t < T; t++) {
+            float sum = 0.0f;
+            for (int m = 0; m < 4; m++) { sum += x[t + m]*wr[m]; }
+            ((float *) dst->data)[t*C + c] = sum/(1.0f + expf(-sum));
+        }
+        for (int64_t m = 0; m < n_dst; m++) {
+            *(float *) ((char *) st->data + c*st->nb[0] + m*st->nb[1]) = x[3 + T - n_dst + m];
+        }
+    }
+}
+
 void ggml_compute_forward_short_conv_step(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) == 2) {
+        ggml_compute_forward_delta_conv_step_mixed(params, dst);
+        return;
+    }
+    if (ggml_get_op_params_i32(dst, 1) == 1) {
+        ggml_compute_forward_delta_conv_step(params, dst);
+        return;
+    }
     const ggml_tensor * cur   = dst->src[0];
     const ggml_tensor * past  = dst->src[1];
     const ggml_tensor * w     = dst->src[2];

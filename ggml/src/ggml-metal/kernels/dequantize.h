@@ -521,7 +521,7 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     q = q + (il/4) * 32 + 16 * (il&1);
     il = il & 3;
     const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
-    const float d   = il < 2 ? xb->d : xb->d / 16.h;
+    const float d   = il < 2 ? xb->d : xb->d / 16.f;
     const float min = xb->dmin;
     const float dl = d * sc[0];
     const float ml = min * sc[1];
@@ -601,6 +601,41 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg
         reg[i][2] = (typename value_type<type4x4>::type) (dl2 * ((float)(q & 0xFF0000))   - ml);
         reg[i][3] = (typename value_type<type4x4>::type) (dl3 * ((float)(q & 0xFF000000)) - ml);
     }
+}
+
+// Vortiax (2026-12-24): the K-quants of the few-column mat-vec kernels (kernel_mul_mv_ext), 16 weights at once: the four bytes of
+//   each uint are unpacked with word operations instead of one by one. Same values as dequantize_q*_K, bit for bit
+template <typename type4x4>
+void dequantize_q4_K_x16(device const block_q4_K * xb, short il, thread type4x4 & reg) {
+    const short sub = il & 3;
+    const uint4 q = (*(device const uint4 *) (xb->qs + 32*(il >> 2) + 16*(il & 1)) >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+    const uchar2 sc = get_scale_min_k4_just2((il >> 2)*2, sub >> 1, xb->scales);
+    const float dl = float(xb->d)    * sc[0];
+    const float ml = float(xb->dmin) * sc[1];
+    for (short i = 0; i < 4; ++i) { reg[i] = dl * float4(as_type<uchar4>(q[i])) - ml; }
+}
+template <typename type4x4>
+void dequantize_q5_K_x16(device const block_q5_K * xb, short il, thread type4x4 & reg) {
+    const short sub = il & 3;
+    const uint4 lo = (*(device const uint4 *) (xb->qs + 32*(il >> 2) + 16*(il & 1)) >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+    const uint4 hi = (*(device const uint4 *) (xb->qh + 16*(il & 1)) >> (il >> 1)) & 0x01010101u;
+    const uint4 q  = lo | (hi << 4);
+    const uchar2 sc = get_scale_min_k4_just2((il >> 2)*2, sub >> 1, xb->scales);
+    const float dl = float(xb->d)    * sc[0];
+    const float ml = float(xb->dmin) * sc[1];
+    for (short i = 0; i < 4; ++i) { reg[i] = dl * float4(as_type<uchar4>(q[i])) - ml; }
+}
+template <typename type4x4>
+void dequantize_q6_K_x16(device const block_q6_K * xb, short il, thread type4x4 & reg) {
+    device const packed_ushort4 * pl = (device const packed_ushort4 *) (xb->ql + 64*(il >> 3) + 32*((il >> 1) & 1) + 16*(il & 1));
+    device const packed_ushort4 * ph = (device const packed_ushort4 *) (xb->qh + 32*(il >> 3) + 16*(il & 1));
+    const short sub = (il >> 1) & 3;
+    const uint4 l = uint4(as_type<uint2>(ushort4(pl[0])), as_type<uint2>(ushort4(pl[1])));
+    const uint4 h = uint4(as_type<uint2>(ushort4(ph[0])), as_type<uint2>(ushort4(ph[1])));
+    const uint4 q = ((l >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu) | (((h >> (2*sub)) & 0x03030303u) << 4);
+    const float dl = float(xb->d) * float(xb->scales[il]);
+    const float ml = dl * 32.f;
+    for (short i = 0; i < 4; ++i) { reg[i] = dl * float4(as_type<uchar4>(q[i])) - ml; }
 }
 
 static inline void dequantize_q6_K_h4(device const block_q6_K *xb, short il, thread half4x4 & reg) {

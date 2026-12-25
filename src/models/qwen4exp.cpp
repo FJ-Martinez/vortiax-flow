@@ -788,15 +788,26 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il,
-            layer.hc_ffn_norm_s);
-    cur    = ffn_mix.cur;
-    cur    = build_layer_ffn(cur, il);
-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    // Vortiax (2026-12-24, as in nemochonk.cpp): with the nextn state masked to the output rows, the MoE part runs only for those. The
+    //   rest (the accepted tokens of the last pass, merged into the draft step, and the prompt) only feeds the KV cells and the indexer
+    //   keys of this layer, written before this point: same draft, without the reads and products of experts nobody uses
+    const bool crop = inp_out_ids != nullptr && cparams.embeddings_nextn_masked;
+    if (crop) {
+        res_hc = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens), inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, inp_out_ids->ne[0]);
+    }
+    const int64_t n_rows = res_hc->ne[2];
+    if (n_rows > 0) {
+        hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il,
+                layer.hc_ffn_norm_s);
+        cur    = ffn_mix.cur;
+        cur    = build_layer_ffn(cur, il);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    }
 
     // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_rows);
+    ggml_tensor * flat_out = inp_out_ids && !crop ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
@@ -1610,7 +1621,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const bool conv_direct = [] { const char * v = getenv("VX_CONV_DIRECT"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * conv_tail_t = nullptr;
     std::pair<ggml_tensor *, ggml_tensor *> conv_replay_store = { nullptr, nullptr };
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+    // VX_QWEN4_CONV_STEP (2026-12-24, default 1): up to 5 tokens (a draft of 4), the window, the conv with its silu and the new state in one op
+    //   (ggml_delta_conv_step_mixed), and q and k normalized together below: 6 kernels -> 2 per delta-net layer, same values
+    const bool conv_step_on = [] { const char * v = getenv("VX_QWEN4_CONV_STEP"); return v == nullptr || atoi(v) != 0; }();
+    ggml_tensor * conv_step = conv_step_on && inp && n_seqs == 1 && n_seq_tokens <= 5 && qkv_mixed->type == GGML_TYPE_F32
+        ? build_delta_conv_step_mixed(inp, conv_states_all, qkv_mixed, conv_kernel) : nullptr;
+    ggml_tensor * conv_input = conv_step ? nullptr : build_conv_state_at(inp, conv_states_all, qkv_mixed,
             conv_kernel_size - 1, conv_channels, il, llm_conv_view(),
             conv_direct ? &conv_tail_t : nullptr,
             conv_direct ? &conv_replay_store : nullptr);
@@ -1643,10 +1659,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-    cb(conv_output_proper, "conv_output_raw", il);
-
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+    ggml_tensor * conv_output_silu = conv_step;
+    if (conv_output_silu == nullptr) {
+        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        cb(conv_output_proper, "conv_output_raw", il);
+        conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+    }
     cb(conv_output_silu, "conv_output_silu", il);
 
     if (conv_tail_t != nullptr) {
@@ -1687,8 +1705,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    if (conv_step != nullptr) {
+        // the k heads come right after the q heads: one kernel over the rows of both
+        ggml_tensor * qk = build_gdn_l2_norm(ctx0, ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, 2*num_k_heads, n_seq_tokens, n_seqs,
+                q_conv->nb[1], q_conv->nb[2], q_conv->nb[3], 0), eps_norm);
+        q_conv = ggml_view_4d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, n_seqs, qk->nb[1], qk->nb[2], qk->nb[3], 0);
+        k_conv = ggml_view_4d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, n_seqs, qk->nb[1], qk->nb[2], qk->nb[3], num_k_heads*qk->nb[1]);
+    } else {
+        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    }
 
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);
@@ -1871,6 +1897,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const bool overlap = overlap_env == nullptr || atoi(overlap_env) != 0;
     mstream_overlap = overlap ? ffn_shexp : nullptr;
 
+    // Vortiax (2026-12-24): VX_MTP_DRAFT_K=m: the MTP layer routes to its m best experts instead of n_expert_used (only what is
+    //   proposed can change, the trunk verifies every token; same switch as NemoChonk's draft)
+    static const int draft_k_env = [] { const char * v = std::getenv("VX_MTP_DRAFT_K"); return v == nullptr ? 0 : atoi(v); }();
+    // VX_MTP_DRAFT_READ_K=m: it waits only for its m best experts (llama_moe_stream_layer::draft_read_k)
+    static const int read_k = [] { const char * v = std::getenv("VX_MTP_DRAFT_READ_K"); return v == nullptr ? 0 : atoi(v); }();
+    if (mstream && il >= (int) hparams.n_layer() && mstream->layer(il) != nullptr) {
+        mstream->layer(il)->draft_read_k = read_k > 0 && read_k < n_expert_used && cur->ne[1] == 1 ? (uint32_t) read_k : 0;
+    }
+    const int64_t n_used = draft_k_env > 0 && il >= (int) hparams.n_layer() ? std::min<int64_t>(draft_k_env, n_expert_used) : n_expert_used;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1878,7 +1914,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, n_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,

@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -105,6 +106,13 @@ struct llama_moe_stream_layer {
     // full layer with expert e in slot e and every expert resident (llama_moe_stream_fix_full_layers): in decode and small
     //   batches the expert GEMMs read the router ids directly and the GPU does not wait for the host op (2026-11-12)
     bool     static_ids = false;
+    // draft step of an MTP layer (VX_MTP_DRAFT_READ_K = m, 0 = off): only its m best experts are read and waited for; the others count
+    //   if they are already in the cache and read as -1 (zeros) if not, without taking a slot or the disk
+    uint32_t draft_read_k = 0;
+    // the exact list of the coming stop is known (llama_moe_stream_prefetch_exact ran, cleared at the stop): a guess for this layer that
+    //   comes later, from the pass thread (defer_passes), would only read what is not needed
+    bool     exact_known = false;
+    bool     nowait = false; // draft step of an MTP layer (VX_MTP_DRAFT_NOWAIT): the stop does not wait, missing experts read as -1 (zeros)
     bool     pf_borrowed = false; // its decode cache memory is lent to the whole-layer prefill staging (VX_PF_FULL)
 
     std::vector<llama_moe_stream_weight> weights; // 2 (fused gate_up + down) or 3 entries
@@ -618,6 +626,28 @@ struct llama_moe_stream {
     //   recency 0 and log1p 0, as tools/predictor/train_*_reuse.py and study_gemma_eviction.py count it when they fit or
     //   simulate these weights (the engine counted it as 1: -w1·ln 2 for every expert of the previous token). Off by default
     int32_t evict_rec_off = 0;
+    // the eviction rule counts steps as at the stop, once the layer's step has advanced. llama_moe_stream_prefetch_exact runs
+    //   before it: without this the "used by the previous token" term went to the experts of two tokens back (2026-12-23;
+    //   VX_EXACT_EVICT_STEP=0 restores it). Only read under mtx
+    bool    evict_before_stop = false;
+    // LLAMA_MOE_STREAM_PROB_W_HINT: P(used) weights of the next-token passes (hint_pass, set around them with the lock held)
+    float prob_w_hint[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    bool  prob_w_hint_set = false;
+    bool  hint_pass = false;
+    // next-token rows of l0_from held until the next block asks for its exact experts (VX_XTOK_HOLD), a column per batch token
+    std::vector<float> xt_hold;
+    int64_t            xt_hold_cols = 0;
+    bool    drop_late_pass = [] { const char * v = std::getenv("VX_DROP_LATE_PASS"); return v == nullptr || atoi(v) != 0; }();
+    int64_t n_late_pass = 0, n_late_hold = 0;   // guesses that came after the exact list (exact_known)
+    void hold_xtok(const ggml_tensor * x, int64_t n_cols) {
+        const size_t n = (size_t) x->ne[0];
+        xt_hold.resize(n * n_cols);
+        for (int64_t c = 0; c < n_cols; c++) {
+            const float * src = (const float *) ((const char *) x->data + c * x->nb[1]);
+            std::copy(src, src + n, xt_hold.begin() + c * n);
+        }
+        xt_hold_cols = n_cols;
+    }
     // prefill waves: the pairs of the other waves get id -1 (the expert GEMMs write zeros) instead of a parking slot and a
     //   0/1 mask multiplied afterwards: one host op and one MUL less per wave, same values. VX_WAVE_NEG=0 = the mask
     bool    wave_neg = true;

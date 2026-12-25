@@ -65,6 +65,34 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              conv_channels,
             int                  il);
 
+    // Vortiax: the short convolution of a DeltaProduct layer in one op (ggml_delta_conv_step), for one sequence of up to 4
+    //   tokens; it also writes the new conv state. nullptr: not possible here, build the separate ops
+    ggml_tensor * build_delta_conv_step(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        q,
+            ggml_tensor *        k,
+            ggml_tensor *        v,
+            ggml_tensor *        weight,
+            int64_t              d,
+            int64_t              h,
+            int64_t              r);
+
+    // the same with q, k and v in one row per token (x [C, T], ggml_delta_conv_step_mixed)
+    ggml_tensor * build_delta_conv_step_mixed(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        x,
+            ggml_tensor *        weight);
+
+    bool delta_conv_step_state(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        s,
+            const ggml_tensor *  weight,
+            ggml_tensor **       hist,
+            ggml_tensor **       cols,
+            ggml_tensor **       state);
+
     ggml_tensor * build_kda_conv1d(
             llm_graph_input_rs * inp,
             ggml_tensor *        conv_states_all,
@@ -1766,9 +1794,9 @@ struct llama_model_nemochonk : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
+        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * out_ids);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * logits_in = nullptr);
+        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * logits_in = nullptr, int64_t n_used = 0);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };

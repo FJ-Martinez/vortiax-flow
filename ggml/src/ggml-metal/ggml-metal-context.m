@@ -111,6 +111,8 @@ struct ggml_metal {
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
 
+    ggml_metal_kernel_choice_refresh();
+
     @autoreleasepool {
 #if TARGET_OS_OSX && !GGML_METAL_NDEBUG
         // Show all the Metal device instances in the system

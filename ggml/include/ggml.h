@@ -2802,6 +2802,36 @@ extern "C" {
             struct ggml_tensor  * state,
             float                 scale);
 
+    // up to 4 tokens of the short convolution of a DeltaProduct layer (NemoChonk), in one op (GGML_OP_SHORT_CONV_STEP with
+    //   op_params[1] = 1): window = [hist columns cols (or the first 3 when cols is NULL) | q,k,v], dst = silu(dot(window, w)),
+    //   and the last state->ne[1] columns of [3 window columns | tokens] written to state (side effect on src[5], which may
+    //   be the memory of hist); the expressions of CONCAT x3 + SSM_CONV + SILU.
+    //   q [d*h, T], k [d*h*r, T], v [dv*h*r, T] f32 contiguous; hist [C, n] and state [C, 3 or 3 + T] f32 with any strides,
+    //   C = h*(d + r*(d + dv)); cols i32 [3]; w [4, C] f32.
+    //   dst (1d): Q [d, h, r*T] (zeros but the last step of each token), K [d, h, r*T], V [d, h, r*T] (zeros after dv)
+    GGML_API struct ggml_tensor * ggml_delta_conv_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * hist,
+            struct ggml_tensor  * cols,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * state,
+            int                   d,
+            int                   h,
+            int                   r);
+
+    // the same step for a layer whose q, k and v come from one product (Qwen4), GGML_OP_SHORT_CONV_STEP with op_params[1] = 2:
+    //   x [C, T] f32, rows may be strided; dst [C, T] = silu(dot(window, w)), without padding; the other tensors as above
+    GGML_API struct ggml_tensor * ggml_delta_conv_step_mixed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * hist,
+            struct ggml_tensor  * cols,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * state);
+
     // situ activation of the MoE experts (Inkling) in one op: g = gate*s, u = up*s (s: optional per-row scale, [1, ne1, ne2]),
     //   dst = (beta*tanh(g/beta) * sigmoid(g)) * (lb*tanh(u/lb)) (no tanh on u if lb <= 0), with the expressions of the separate
     //   MUL + SCALE + TANH + SCALE + SIGMOID + MUL + SCALE + TANH + SCALE + MUL. gate and up f32 [n, ne1, ne2], rows may be strided

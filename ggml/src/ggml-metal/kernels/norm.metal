@@ -253,6 +253,71 @@ kernel void kernel_fused_add_rms_norm_mul_impl(
     }
 }
 
+// hyper-connection read of NemoChonk: MUL_MAT(weights [n], streams [n, N]) + RMS_NORM + MUL in one kernel. The products are
+//   the ones of kernel_mul_mv_t_t_short_impl; threads, loops and reductions as kernel_rms_norm_fuse_impl<float4, 2>
+static inline float4 hc_read4(device const float * w, device const float * s, int n, uint zero) {
+    float4 r;
+    for (int j = 0; j < 4; ++j) {
+        float res = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            res += w[i] * s[j*n + i];
+        }
+        r[j] = res;
+    }
+    return as_type<float4>(as_type<uint4>(r) ^ zero);
+}
+
+kernel void kernel_fused_hc_read_rms_norm_mul_f32_4(
+        constant ggml_metal_kargs_fused_hc_read & args,
+        device const float  * w,
+        device const float  * strm,
+        device const float4 * f0,
+        device       float4 * dst,
+        threadgroup  float  * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    device const float  * s = strm + (int64_t) tgpig.x*args.ne00*args.n;
+    device       float4 * y = dst  + (int64_t) tgpig.x*args.ne00_4;
+
+    float  sumf  = 0.0f;
+    float4 first = 0.0f;
+
+    for (int i00 = tpitg.x; i00 < args.ne00_4; i00 += ntg.x) {
+        const float4 x = hc_read4(w, s + 4*i00*args.n, args.n, args.zero);
+        if (i00 == tpitg.x) {
+            first = x;
+        }
+        sumf += dot(x, x);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.ne00;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    for (int i00 = tpitg.x; i00 < args.ne00_4; i00 += ntg.x) {
+        const float4 x = i00 == tpitg.x ? first : hc_read4(w, s + 4*i00*args.n, args.n, args.zero);
+        y[i00] = (x*scale)*f0[i00];
+    }
+}
+
 typedef decltype(kernel_fused_add_rms_norm_mul_impl<float4, 1>) kernel_fused_add_rms_norm_mul_t;
 
 template [[host_name("kernel_fused_add_rms_norm_mul_f32_4_a1")]] kernel kernel_fused_add_rms_norm_mul_t kernel_fused_add_rms_norm_mul_impl<float4, 1>;

@@ -43,6 +43,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_SIGMOID_ADD,   // SIGMOID + ADD (GGML_METAL_FUSED_SMALL bit 16, off by default)
     GGML_METAL_FUSION_UNARY_MUL,     // UNARY (sigmoid/silu/softplus) + MUL that reads it
     GGML_METAL_FUSION_ADD_UNARY_MUL, // ADD + UNARY + MUL (softplus(alpha + dt) * A of the delta net)
     GGML_METAL_FUSION_ADD_NORM,      // ADD (x1-2) + RMS_NORM + MUL, the sum is also an output (residual)
@@ -54,6 +55,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_HC_POST_NORM_F16, // DSV4_HC_POST (nocomb) + RMS_NORM + MUL + CPY(F16) (normed streams directly in F16)
     GGML_METAL_FUSION_HC_UP_PRE,        // MUL_MAT (q4_K hc_up) + RESHAPE(s) + DSV4_HC_PRE (gated)
     GGML_METAL_FUSION_CONCAT_SSM_CONV_SILU, // CONCAT(state, transpose(x)) + SSM_CONV + UNARY(SILU)
+    GGML_METAL_FUSION_RELU_CLAMP_SQR, // SCALE + TANH + SCALE + RELU + SQR (squared relu with a soft clamp)
+    GGML_METAL_FUSION_HC_MIX,        // MUL_MAT(mix, streams) + MUL_MAT(w, u) + ADD (NemoChonk hyper-connection write)
+    GGML_METAL_FUSION_HC_READ,       // MUL_MAT(weights, streams) + RESHAPE + RMS_NORM + MUL (NemoChonk hyper-connection read)
     GGML_METAL_FUSION_NORM_GATED,    // RMS_NORM + MUL(w) + [VIEW] + UNARY(SIGMOID) + MUL
 } ggml_metal_fusion_id;
 

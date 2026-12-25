@@ -4643,7 +4643,9 @@ static bool llama_moe_stream_hint_token_impl(llama_moe_stream * mgr, llama_token
         for (int32_t q = 0; q < k; q++) { ids[q] = idx[q]; pr[q] = expf(lj[idx[q]] - mx) / sum; }
         // a one-ahead-like pass (horizon 1): its threshold and cap, and it may cancel what the layer-l0_from pass queued
         mgr->note_pred_locked(*nl, llama_moe_stream::PK_T, ids, k);
+        mgr->hint_pass = true;
         mgr->prefetch_prob_locked(*nl, ids, pr, k, false);
+        mgr->hint_pass = false;
     }
     return true;
 }
@@ -4816,7 +4818,9 @@ bool llama_moe_stream_hint_tokens(const llama_model * model, const llama_token *
         auto * nl = mgr->layer(mgr->tok_targets[j]);
         if (nl == nullptr) { continue; }
         // one horizon-1 pass over the union of the tokens (as the n-1 of a verification batch)
+        mgr->hint_pass = true;
         mgr->prefetch_prob_union_locked(*nl, l.data(), row * sizeof(float), n, (int32_t) (j * ne), false);
+        mgr->hint_pass = false;
     }
     mgr->work_epoch.fetch_add(1);
     mgr->cv_work.notify_all();

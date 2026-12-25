@@ -3144,7 +3144,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     } else if (msl) {
         // streamed layer: the experts are read at the remapped ids (cache slots) from the expert tensor itself (never -1
         //   here: the remap writes -1 only for the two-batch stop)
-        mm_id_no_neg = true;
+        mm_id_no_neg = !msl->nowait && msl->draft_read_k == 0;   // the draft step without waits (VX_MTP_DRAFT_NOWAIT) also writes -1
         experts = build_experts(cur, selected_experts, ids_gemm, false);
         mm_id_no_neg = false;
     } else {
@@ -3195,7 +3195,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    // (never more than the caller routed to: the NemoChonk MTP draft step can use fewer, VX_MTP_DRAFT_K)
+    const uint32_t n_expert_used_il = (uint32_t) std::min<int64_t>(hparams.n_expert_used(il), n_expert_used);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 

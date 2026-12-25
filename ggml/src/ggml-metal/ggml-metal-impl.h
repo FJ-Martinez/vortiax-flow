@@ -744,6 +744,11 @@ typedef struct {
     int32_t C;
 } ggml_metal_kargs_snake;
 
+typedef struct {
+    int32_t  ne0;
+    uint32_t zero;    // always 0 (see kernel_fused_sigmoid_add_f32)
+} ggml_metal_kargs_fused_sigmoid_add;
+
 // dst = x * f(g [+ b]) (fused UNARY + MUL, optionally after an ADD); each source broadcasts like ggml_mul
 typedef struct {
     int32_t  ne0, ne1, ne2, ne3;
@@ -1379,6 +1384,35 @@ typedef struct {
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
+    int32_t  ne00_4;   // n_embd/4
+    int32_t  n_expert;
+    uint32_t zero;     // always 0 (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_moe_reduce_exact;
+
+typedef struct {
+    int32_t  n;        // float4 elements
+    float    scale0;
+    float    bias0;
+    float    scale1;
+    float    bias1;
+    uint32_t zero;     // always 0 (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_relu_clamp_sqr;
+
+typedef struct {
+    int32_t  n;        // streams (at most 4)
+    int32_t  n_col;    // n_embd*n_tokens
+    uint32_t zero;     // always 0 (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_hc_mix;
+
+typedef struct {
+    int32_t  n;        // streams
+    int32_t  ne00;     // n_embd
+    int32_t  ne00_4;
+    float    eps;
+    uint32_t zero;     // always 0 (see kernel_fused_unary_mul_f32)
+} ggml_metal_kargs_fused_hc_read;
+
+typedef struct {
     int32_t nrows;
 } ggml_metal_kargs_fwht;
 
@@ -1442,6 +1476,26 @@ typedef struct {
     uint64_t nb_past;   // bytes between channels of past
     uint64_t nb_w;      // bytes between channels of w
 } ggml_metal_kargs_short_conv_step;
+
+typedef struct {
+    int32_t  nq, nk, nv;    // channels of q, k and v
+    int32_t  d, dv, h, r;
+    int32_t  T;             // tokens
+    int32_t  n_dst;         // columns written to the state
+    int32_t  has_cols;
+    int32_t  cs_h, js_h;    // hist: floats between channels and between columns
+    int32_t  cs_s, js_s;    // state
+} ggml_metal_kargs_delta_conv_step;
+
+typedef struct {
+    int32_t  C;             // channels
+    int32_t  T;             // tokens
+    int32_t  js_x;          // x: floats between tokens
+    int32_t  n_dst;         // columns written to the state
+    int32_t  has_cols;
+    int32_t  cs_h, js_h;    // hist: floats between channels and between columns
+    int32_t  cs_s, js_s;    // state
+} ggml_metal_kargs_delta_conv_step_mixed;
 
 typedef struct {
     int32_t  ne0;

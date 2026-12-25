@@ -6612,6 +6612,80 @@ struct ggml_tensor * ggml_short_conv_step(
     return result;
 }
 
+// ggml_delta_conv_step
+
+struct ggml_tensor * ggml_delta_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * hist,
+        struct ggml_tensor  * cols,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * state,
+        int                   d,
+        int                   h,
+        int                   r) {
+    const int64_t T = q->ne[1];
+    const int64_t C = q->ne[0] + k->ne[0] + v->ne[0];
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v));
+    GGML_ASSERT(T >= 1 && T <= 4 && k->ne[1] == T && v->ne[1] == T);
+    GGML_ASSERT(ggml_nelements(q) == q->ne[0]*T && ggml_nelements(k) == k->ne[0]*T && ggml_nelements(v) == v->ne[0]*T);
+    GGML_ASSERT(q->ne[0] == (int64_t) d*h && k->ne[0] == (int64_t) d*h*r && v->ne[0] % (h*r) == 0 && v->ne[0] <= k->ne[0]);
+    GGML_ASSERT(hist->type == GGML_TYPE_F32 && hist->ne[0] == C && hist->ne[1] >= 3);
+    GGML_ASSERT(cols == NULL || (cols->type == GGML_TYPE_I32 && ggml_nelements(cols) == 3 && ggml_is_contiguous(cols)));
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == C && ggml_is_contiguous(w));
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && state->ne[0] == C && state->ne[1] <= 3 + T);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*T*d*h*r);
+
+    ggml_set_op_params_i32(result, 1, 1);
+    ggml_set_op_params_i32(result, 2, d);
+    ggml_set_op_params_i32(result, 3, h);
+    ggml_set_op_params_i32(result, 4, r);
+
+    result->op     = GGML_OP_SHORT_CONV_STEP;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = hist;
+    result->src[4] = w;
+    result->src[5] = state;
+    result->src[6] = cols;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_delta_conv_step_mixed(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * hist,
+        struct ggml_tensor  * cols,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * state) {
+    const int64_t C = x->ne[0];
+    const int64_t T = x->ne[1];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && ggml_nelements(x) == C*T && T >= 1 && T <= 5);
+    GGML_ASSERT(hist->type == GGML_TYPE_F32 && hist->ne[0] == C && hist->ne[1] >= 3);
+    GGML_ASSERT(cols == NULL || (cols->type == GGML_TYPE_I32 && ggml_nelements(cols) == 3 && ggml_is_contiguous(cols)));
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == C && ggml_is_contiguous(w));
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && state->ne[0] == C && state->ne[1] <= 3 + T);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+
+    ggml_set_op_params_i32(result, 1, 2);
+
+    result->op     = GGML_OP_SHORT_CONV_STEP;
+    result->src[0] = x;
+    result->src[3] = hist;
+    result->src[4] = w;
+    result->src[5] = state;
+    result->src[6] = cols;
+
+    return result;
+}
+
 // ggml_situ
 
 struct ggml_tensor * ggml_situ(

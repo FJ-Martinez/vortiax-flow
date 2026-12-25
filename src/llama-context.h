@@ -494,6 +494,22 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // VX_GRAPH_SLOTS=N: the batches of 1..N tokens with outputs keep a graph and a scheduler each (MTP verification alternates
+    //   k = 1/2/3 and the single previous graph was built and allocated again on every change of k). The schedulers are
+    //   children of the main one, in the same compute buffers, so an allocated graph stays valid until those are reallocated
+    //   (ggml_backend_sched_can_reuse) and changing k costs nothing. While a slot runs, `sched` is the one of the slot
+    struct graph_slot {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        bool                   valid = false;
+    };
+    static constexpr int GRAPH_SLOTS_MAX = 8;
+    std::array<graph_slot, GRAPH_SLOTS_MAX> graph_slots;
+    int32_t n_graph_slots     = 0;
+    int32_t graph_slot_active = -1; // the slot whose scheduler is in `sched` (the main one is then in the slot)
+    void graph_slot_enter(int32_t i); // -1: the main scheduler
+    void graph_slots_reset();         // back to the main scheduler and drop the slots
+
     // VX_GRAPH_TIMING=1: time spent building and allocating graphs (printed every 64 rebuilt graphs). Qwen4, MTP on the
     //   iPhone 18: the verification graph is rebuilt on every change of k, 0.46 ms build + 1.29 ms alloc (0.71 without
     //   the Metal graph optimizer)

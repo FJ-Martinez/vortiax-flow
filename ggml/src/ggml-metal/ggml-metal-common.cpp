@@ -132,11 +132,32 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 
 // GGML_METAL_MMA_MIN="q5_K:5,q4_K:4" (or ";" between items): per-type override of the fewest src1 rows for the few-row MMA kernels (below that the
 //   small-batch mat-vec kernels are used). On the A20 the q5_K MMA kernel costs 1.5x a single column with 3 columns
-static int64_t ggml_metal_mul_mv_mma_rows_min_env(enum ggml_type type) {
-    static const std::vector<std::pair<int, int64_t>> table = [] {
-        std::vector<std::pair<int, int64_t>> t;
-        const char * v = getenv("GGML_METAL_MMA_MIN");
-        if (v == nullptr) { return t; }
+//   read when a Metal context is created, so an app that loads one model after another can change it
+static int64_t g_mma_rows_min[GGML_TYPE_COUNT] = {};
+static int64_t g_mv_ext_kq_min = 4;
+
+int64_t ggml_metal_mv_ext_kq_min(void) { return g_mv_ext_kq_min; }
+
+static bool g_mv_ext_nx16 = false;
+bool ggml_metal_mv_ext_nx8(enum ggml_type type) {
+    return !g_mv_ext_nx16 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+            type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
+}
+
+void ggml_metal_kernel_choice_refresh(void) {
+    // GGML_METAL_MV_EXT_NX16=1: the K-quants and q8_0 with 2 columns split a row over 16 threads, as upstream (2026-12-24, M1 Pro,
+    //   9216x3072 with 2 columns, 16 -> 8 threads: q4_K 266 -> 185 us, q5_K 276 -> 200, q6_K 278 -> 196; one column 173-231)
+    const char * nx = getenv("GGML_METAL_MV_EXT_NX16");
+    g_mv_ext_nx16 = nx != nullptr && atoi(nx) != 0;
+
+    // GGML_METAL_MV_EXT_KQ_MIN=N: smallest batch for which the K-quants use the small-batch kernel (default 4). With 2-3
+    //   columns the plain mat-vec kernel reads the whole matrix once per column (speculative verification batches)
+    const char * ext = getenv("GGML_METAL_MV_EXT_KQ_MIN");
+    const int n = ext != nullptr ? atoi(ext) : 0;
+    g_mv_ext_kq_min = n >= 2 && n <= 8 ? n : 4;
+
+    int64_t next[GGML_TYPE_COUNT] = {};
+    if (const char * v = getenv("GGML_METAL_MMA_MIN")) {
         std::string str(v);
         size_t start = 0;
         while (start < str.size()) {
@@ -148,17 +169,17 @@ static int64_t ggml_metal_mul_mv_mma_rows_min_env(enum ggml_type type) {
                 const std::string name = item.substr(0, colon);
                 for (int k = 0; k < GGML_TYPE_COUNT; k++) {
                     const char * tn = ggml_type_name((enum ggml_type) k);
-                    if (tn && name == tn) { t.push_back({k, atoll(item.c_str() + colon + 1)}); }
+                    if (tn && name == tn) { next[k] = atoll(item.c_str() + colon + 1); }
                 }
             }
             start = end + 1;
         }
-        return t;
-    }();
-    for (const auto & e : table) {
-        if (e.first == (int) type) { return e.second; }
     }
-    return 0;
+    for (int k = 0; k < GGML_TYPE_COUNT; k++) { g_mma_rows_min[k] = next[k]; }
+}
+
+static int64_t ggml_metal_mul_mv_mma_rows_min_env(enum ggml_type type) {
+    return g_mma_rows_min[type];
 }
 
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)

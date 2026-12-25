@@ -529,6 +529,100 @@ kernel void kernel_rms_norm_cat_f32_4(
     }
 }
 
+// ggml_delta_conv_step: the short convolution of a DeltaProduct layer for 1-4 tokens, reading q, k and v and the history where
+//   they are, with the expressions of kernel_ssm_conv_f32_f32_strided_4 (sum = 0 + dot(x, w), silu), the zeros that the
+//   delta net kernel needs (see ggml.h) and the new history. One thread per channel; hist and state may be the same memory:
+//   a thread reads all of its columns before writing them
+kernel void kernel_delta_conv_step_f32(
+        constant ggml_metal_kargs_delta_conv_step & args,
+        device const float  * q,
+        device const float  * k,
+        device const float  * v,
+        device const float  * hist,
+        device const float4 * w,
+        device       float  * state,
+        device const int    * cols,
+        device       float  * dst,
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tpitg [[thread_position_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int c = tgpig*ntg + tpitg;
+    if (c >= args.nq + args.nk + args.nv) {
+        return;
+    }
+    const int  part = c < args.nq ? 0 : (c < args.nq + args.nk ? 1 : 2);
+    const int  cc   = part == 0 ? c : (part == 1 ? c - args.nq : c - args.nq - args.nk);
+    const int  n    = part == 0 ? args.nq : (part == 1 ? args.nk : args.nv);
+    const int  wd   = part == 2 ? args.dv : args.d;
+    const int  i    = cc % wd;
+    const int  j    = (cc / wd) % args.h;
+    const int  step = args.h*args.d;
+    const int  s    = part == 0 ? args.r - 1 : cc / (wd*args.h);
+    device const float * src = part == 0 ? q : (part == 1 ? k : v);
+
+    float x[7];
+    for (int m = 0; m < 3; ++m) {
+        x[m] = hist[c*args.cs_h + (args.has_cols ? cols[m] : m)*args.js_h];
+    }
+    for (int t = 0; t < args.T; ++t) {
+        x[3 + t] = src[t*n + cc];
+    }
+    const float4 wr = w[c];
+    for (int t = 0; t < args.T; ++t) {
+        float sumf = 0.0f;
+        sumf += dot(float4(x[t], x[t + 1], x[t + 2], x[t + 3]), wr);
+        device float * o = dst + (part*args.T + t)*args.r*step + j*args.d + i;
+        o[s*step] = sumf/(1.0f + exp(-sumf));
+        if (part == 0) {
+            for (int z = 0; z < args.r - 1; ++z) {
+                o[z*step] = 0.0f;
+            }
+        }
+        if (part == 2) {
+            for (int z = args.dv; i + z < args.d; z += args.dv) {
+                o[s*step + z] = 0.0f;
+            }
+        }
+    }
+    for (int m = 0; m < args.n_dst; ++m) {
+        state[c*args.cs_s + m*args.js_s] = x[3 + args.T - args.n_dst + m];
+    }
+}
+
+// ggml_delta_conv_step_mixed: as above for 1-5 tokens with q, k and v in one row per token, without padding
+kernel void kernel_delta_conv_step_mixed_f32(
+        constant ggml_metal_kargs_delta_conv_step_mixed & args,
+        device const float  * src,
+        device const float  * hist,
+        device const float4 * w,
+        device       float  * state,
+        device const int    * cols,
+        device       float  * dst,
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tpitg [[thread_position_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int c = tgpig*ntg + tpitg;
+    if (c >= args.C) {
+        return;
+    }
+    float x[8];
+    for (int m = 0; m < 3; ++m) {
+        x[m] = hist[c*args.cs_h + (args.has_cols ? cols[m] : m)*args.js_h];
+    }
+    for (int t = 0; t < args.T; ++t) {
+        x[3 + t] = src[t*args.js_x + c];
+    }
+    const float4 wr = w[c];
+    for (int t = 0; t < args.T; ++t) {
+        float sumf = 0.0f;
+        sumf += dot(float4(x[t], x[t + 1], x[t + 2], x[t + 3]), wr);
+        dst[t*args.C + c] = sumf/(1.0f + exp(-sumf));
+    }
+    for (int m = 0; m < args.n_dst; ++m) {
+        state[c*args.cs_s + m*args.js_s] = x[3 + args.T - args.n_dst + m];
+    }
+}
+
 // one token of the Inkling short convolution: the expressions of kernel_ssm_conv_f32_f32_4 (sum = 0 + dot(x, w)), the ADD
 //   (cur + sum) and the SCALE ((...)*scale), each result through an integer XOR with a runtime zero so fast math cannot fold
 //   them; and the new state (the last 3 inputs) written in the same pass. One thread per channel
@@ -889,6 +983,18 @@ kernel void kernel_snake(
     const float xi = float(x[idx]);
     const float si = sin(a[c] * xi);
     dst[idx] = T(xi + si * si * inv_b[c]);
+}
+
+// fused SIGMOID + ADD of one row of biases: the expressions of kernel_unary_impl and kernel_bin, with the XOR described below
+kernel void kernel_fused_sigmoid_add_f32(
+        constant ggml_metal_kargs_fused_sigmoid_add & args,
+        device const float * x,
+        device const float * b,
+        device       float * dst,
+        uint tpig [[thread_position_in_grid]]) {
+    float u = 1 / (1 + exp(-x[tpig]));
+    u = as_type<float>(as_type<uint>(u) ^ args.zero);
+    dst[tpig] = u + b[(int) tpig % args.ne0];
 }
 
 // fused UNARY + MUL (and ADD + UNARY + MUL). Same expressions as kernel_unary_impl and kernel_bin, in the same
@@ -1541,4 +1647,89 @@ kernel void kernel_round_nvfp4_f32(
     FOR_UNROLL (short j = 0; j < 16; ++j) {
         y[j] = round_nvfp4_e2m1(precise::divide(v[j], scale))*scale;
     }
+}
+
+// SCALE + TANH + SCALE + RELU + SQR (the squared relu with a soft clamp of NemoChonk) in one kernel. Same expressions as
+//   kernel_unary_impl, each result through an integer XOR with a runtime zero so fast math cannot merge the steps
+static inline float4 act_keep(float4 x, uint zero) {
+    return as_type<float4>(as_type<uint4>(x) ^ zero);
+}
+
+kernel void kernel_fused_relu_clamp_sqr_f32_4(
+        constant ggml_metal_kargs_fused_relu_clamp_sqr & args,
+        device const float4 * src,
+        device       float4 * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i0 = tgpig.x*ntg.x + tpitg.x;
+    if (i0 >= args.n) {
+        return;
+    }
+
+    const float4 x = src[i0];
+    float4 t = act_keep(args.scale0 * x + args.bias0, args.zero);
+    t = act_keep(precise::tanh(t), args.zero);
+    t = act_keep(args.scale1 * t + args.bias1, args.zero);
+    t = act_keep(fmax(0, t), args.zero);
+    dst[i0] = t * t;
+}
+
+// hyper-connection write of NemoChonk: MUL_MAT(mix [n, n], streams [n, N]) + MUL_MAT(w [1, n], u [1, N]) + ADD in one
+//   kernel, one thread per column. The products are the ones of kernel_mul_mv_t_t_short_impl, the sum the one of kernel_bin
+kernel void kernel_fused_hc_mix_f32(
+        constant ggml_metal_kargs_fused_hc_mix & args,
+        device const float * mix,
+        device const float * strm,
+        device const float * w,
+        device const float * u,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x*ntg.x + tpitg.x;
+    if (i1 >= args.n_col) {
+        return;
+    }
+
+    float s[4];
+    for (int i = 0; i < args.n; ++i) {
+        s[i] = strm[i1*args.n + i];
+    }
+    const float uv = u[i1];
+
+    for (int r = 0; r < args.n; ++r) {
+        float a = 0.0f;
+        for (int i = 0; i < args.n; ++i) {
+            a += mix[r*args.n + i] * s[i];
+        }
+        a = as_type<float>(as_type<uint>(a) ^ args.zero);
+        const float b = as_type<float>(as_type<uint>(w[r] * uv) ^ args.zero);
+        dst[i1*args.n + r] = a + b;
+    }
+}
+
+// MUL + ADD chain of the MoE output with the roundings of the separate kernels (kernel_moe_reduce_f32_4 uses fma)
+kernel void kernel_moe_reduce_exact_f32_4(
+        constant   ggml_metal_kargs_moe_reduce_exact & args,
+        device const float4 * experts,
+        device const float  * weights,
+        device       float4 * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int col = tgpig.y*ntg.x + tpitg.x;
+    if (col >= args.ne00_4) {
+        return;
+    }
+
+    device const float4 * e = experts + (int64_t) tgpig.x*args.n_expert*args.ne00_4 + col;
+    device const float  * w = weights + (int64_t) tgpig.x*args.n_expert;
+
+    float4 sum = act_keep(e[0]*w[0], args.zero);
+    for (int i = 1; i < args.n_expert; ++i) {
+        const float4 p = act_keep(e[i*args.ne00_4]*w[i], args.zero);
+        sum = act_keep(sum + p, args.zero);
+    }
+    dst[(int64_t) tgpig.x*args.ne00_4 + col] = sum;
 }

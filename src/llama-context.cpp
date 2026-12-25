@@ -527,6 +527,10 @@ llama_context::llama_context(
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
         graph_timing = getenv("VX_GRAPH_TIMING") != nullptr && atoi(getenv("VX_GRAPH_TIMING")) != 0;
+        // only the target context: the graph of a draft context sets per-batch state of the streaming when it is built
+        if (const char * gs = getenv("VX_GRAPH_SLOTS"); gs != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            n_graph_slots = std::max(0, std::min(atoi(gs), GRAPH_SLOTS_MAX));
+        }
     }
 
     if (!hparams.vocab_only) {
@@ -1074,6 +1078,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    graph_slots_reset();
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1361,6 +1366,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        graph_slots_reset();
         for (auto & res : gf_res_prev) {
             res->reset();
         }
@@ -2167,21 +2173,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    const int32_t slot = n_graph_slots > 0 && n_outputs > 0 && (int32_t) ubatch.n_tokens <= n_graph_slots && !cparams.pipeline_parallel
+        ? (int32_t) ubatch.n_tokens - 1 : -1;
+    graph_slot_enter(slot);
+
+    auto * res = slot >= 0 ? graph_slots[slot].res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
+    const bool res_active = slot >= 0 ? graph_slots[slot].valid : gf_res_prev_active == res;
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && res_active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
         n_graph_reuse++;
     } else {
-        gf_res_prev_active = nullptr;
+        if (slot >= 0) {
+            graph_slots[slot].valid = false;
+        } else {
+            gf_res_prev_active = nullptr;
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2222,7 +2237,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     t_graph_build_us / 1000.0 / n_graph_build, t_graph_alloc_us / 1000.0 / n_graph_build, n_graph_reuse);
         }
 
-        gf_res_prev_active = res;
+        if (slot >= 0) {
+            graph_slots[slot].valid = true;
+        } else {
+            gf_res_prev_active = res;
+        }
     }
 
     // dynamic cache: a graph that uses the compute-buffer chunks in the extra slots needs them empty before anything is
@@ -3378,6 +3397,38 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+void llama_context::graph_slot_enter(int32_t i) {
+    if (i == graph_slot_active) {
+        return;
+    }
+    if (graph_slot_active >= 0) {
+        std::swap(sched, graph_slots[graph_slot_active].sched);
+        graph_slot_active = -1;
+    }
+    if (i < 0) {
+        return;
+    }
+    auto & sl = graph_slots[i];
+    if (!sl.sched) {
+        // small: the scheduler grows to the graph it gets (ggml_backend_sched_fit_graph)
+        sl.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    GGML_DEFAULT_GRAPH_SIZE, false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(sl.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sl.sched.get(), sched_graph_realloc, this);
+        sl.res   = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+        sl.valid = false;
+    }
+    std::swap(sched, sl.sched);
+    graph_slot_active = i;
+}
+
+void llama_context::graph_slots_reset() {
+    graph_slot_enter(-1);
+    for (auto & sl : graph_slots) {
+        sl = {};
+    }
+}
+
 llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
@@ -3449,6 +3500,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    graph_slots_reset();
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -4778,6 +4830,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
+            graph_slots_reset();
             auto * res = get_gf_res_prev();
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));

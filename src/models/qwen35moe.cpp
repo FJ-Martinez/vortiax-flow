@@ -935,6 +935,20 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
 
+    // Vortiax (2026-12-24, as in nemochonk.cpp and qwen4exp.cpp): with the nextn state masked to the output rows, the MoE part runs only
+    //   for those. The rest (the accepted tokens of the last pass, merged into the draft step, and the prompt) only feeds the KV cells
+    //   of this layer, written before this point: same draft, without the reads and products of experts nobody uses
+    const bool crop = cparams.embeddings_nextn_masked && inp_out_ids != nullptr;
+    if (crop) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+    if (cur->ne[1] > 0) {
+    // VX_MTP_DRAFT_READ_K=m: the draft step waits only for its m best experts (llama_moe_stream_layer::draft_read_k)
+    static const int read_k = [] { const char * v = std::getenv("VX_MTP_DRAFT_READ_K"); return v == nullptr ? 0 : atoi(v); }();
+    if (mstream && mstream->layer(il) != nullptr) {
+        mstream->layer(il)->draft_read_k = read_k > 0 && read_k < n_expert_used && cur->ne[1] == 1 ? (uint32_t) read_k : 0;
+    }
+
     ggml_tensor * ffn_residual = cur;
     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_post_norm", il);
@@ -1055,6 +1069,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = ggml_add(ctx0, cur, ffn_residual);
     cb(cur, "mtp_post_ffn", il);
+    }
 
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
@@ -1065,7 +1080,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     // masked nextn rows are read as the first n_outputs rows of t_h_nextn: hand over the output rows, not the first
     //   tokens of the batch (a catch-up batch whose last token is the first draft step read the state of token 0)
     if (cparams.embeddings_nextn_masked) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        if (!crop) { cur = ggml_get_rows(ctx0, cur, inp_out_ids); }
         cb(cur, "h_nextn", -1);
         res->t_h_nextn = cur;
     } else {

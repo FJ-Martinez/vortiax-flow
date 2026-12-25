@@ -191,6 +191,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_tran
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake             (ggml_metal_library_t lib, enum ggml_type type);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_unary_mul     (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_plain         (ggml_metal_library_t lib, const char * name); // no function constants
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_add_norm       (ggml_metal_library_t lib, int n_add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_norm     (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_hc_post_norm_f16 (ggml_metal_library_t lib);

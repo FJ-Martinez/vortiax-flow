@@ -160,6 +160,75 @@ static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) 
     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
 }
 
+// the window and the destination of the conv state of one sequence for ggml_delta_conv_step*, false if the layout is another one
+bool llm_build_delta_net_base::delta_conv_step_state(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        s,
+        const ggml_tensor *  weight,
+        ggml_tensor **       hist,     // [C, columns]
+        ggml_tensor **       cols,
+        ggml_tensor **       state) {
+    const int64_t n_conv = weight->ne[0] - 1;
+    const int64_t C      = weight->ne[1];
+    const int64_t T      = ubatch.n_seq_tokens;
+    const int64_t head   = inp->mctx->get_head();
+    *cols = nullptr;
+    if (ubatch.n_seqs != 1 || T > 5 || n_conv != 3 || weight->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (cparams.rs_replay) {
+        // see build_conv_state_replay
+        const int64_t n_hist = n_conv + cparams.n_rs_seq + 1;
+        *cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
+        if (s->ne[0] != C*n_hist || *cols == nullptr || (*cols)->ne[0] != n_conv) {
+            return false;
+        }
+        *hist  = ggml_reshape_2d(ctx0, build_rs(inp, s, s->ne[0], 1, rs_replay_cells(inp)), C, n_hist);
+        *state = ggml_view_2d(ctx0, s, C, rs_replay_keep(cparams, T) ? n_conv + T : n_conv, C*sizeof(float), head*s->nb[1]);
+        return true;
+    }
+    if (cparams.n_rs_seq == 0 && s->ne[0] == C*n_conv) {
+        // see build_conv_state: the window columns of each channel are together
+        *hist  = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, build_rs(inp, s, s->ne[0], 1), n_conv, C));
+        *state = ggml_transpose(ctx0, ggml_view_2d(ctx0, s, n_conv, C, n_conv*sizeof(float), head*s->nb[1]));
+        return true;
+    }
+    return false;
+}
+
+ggml_tensor * llm_build_delta_net_base::build_delta_conv_step(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        weight,
+        int64_t              d,
+        int64_t              h,
+        int64_t              r) {
+    ggml_tensor * hist, * cols, * state;
+    if (!delta_conv_step_state(inp, conv_states_all, weight, &hist, &cols, &state)) {
+        return nullptr;
+    }
+    ggml_tensor * out = ggml_delta_conv_step(ctx0, q, k, v, hist, cols, weight, state, (int) d, (int) h, (int) r);
+    ggml_build_forward_expand(gf, out);
+    return out;
+}
+
+ggml_tensor * llm_build_delta_net_base::build_delta_conv_step_mixed(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        x,
+        ggml_tensor *        weight) {
+    ggml_tensor * hist, * cols, * state;
+    if (!delta_conv_step_state(inp, conv_states_all, weight, &hist, &cols, &state)) {
+        return nullptr;
+    }
+    ggml_tensor * out = ggml_delta_conv_step_mixed(ctx0, x, hist, cols, weight, state);
+    ggml_build_forward_expand(gf, out);
+    return out;
+}
+
 ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
@@ -305,9 +374,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
-    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+    // store the inputs of the new tokens as pending; only used when keep: otherwise (one token, or a longer ubatch) nothing can
+    //   be rolled back and the next ubatch replays none, so the copies have no rows and Metal skips them (same nodes, 2026-12-23;
+    //   4 copies per delta-net layer in every single-token pass). VX_RS_STORE_ALWAYS=1 writes them anyway, as before
+    static const bool store_always = [] { const char * v = getenv("VX_RS_STORE_ALWAYS"); return v != nullptr && atoi(v) != 0; }();
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_kern, n_pend);
+        const int64_t n_st = keep || store_always ? std::min(n_kern, n_pend) : 0;
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);

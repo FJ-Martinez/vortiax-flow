@@ -3205,6 +3205,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_add_norm(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_plain(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.smem = 32*sizeof(float);
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fused_unary_mul(ggml_metal_library_t lib) {
     const char * name = "kernel_fused_unary_mul_f32";
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -3516,7 +3525,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask(gg
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_short_conv_step(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_SHORT_CONV_STEP);
 
-    const char * name = "kernel_short_conv_step_f32";
+    const int mode = ggml_get_op_params_i32(op, 1);
+    const char * name = mode == 2 ? "kernel_delta_conv_step_mixed_f32" : mode == 1 ? "kernel_delta_conv_step_f32" : "kernel_short_conv_step_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
