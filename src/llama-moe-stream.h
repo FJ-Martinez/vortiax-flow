@@ -890,7 +890,7 @@ struct llama_moe_stream {
 
     // queue loads for the predicted experts of the next streamed layer (under mtx)
     // keep (optional, one byte per slot): slots that must not be the victims (the exact prefetch keeps its own list)
-    void prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep = nullptr);
+    void prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep = nullptr, bool to_demand = false);
 
     // wall-clock profile of the remap op: time inside it, and time between leaving one remap and
     //   entering the next (GPU work of one layer + the GPU<->CPU handshake)

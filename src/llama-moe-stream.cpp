@@ -1474,7 +1474,7 @@ static bool moe_cache_cpu_writable(const ggml_tensor * cache) {
 #endif
 }
 
-void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep) {
+void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_t * pred, int64_t n_pred, const uint8_t * keep, bool to_demand) {
     for (int64_t i = 0; i < n_pred; i++) {
         const int32_t e = pred[i];
         if (e < 0 || (uint32_t) e >= sl.n_expert || sl.expert_slot.count(e)) {
@@ -1488,7 +1488,11 @@ void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_
         reserve_slot_locked(sl, e, v);
         sl.slot_origin[v] = 1;
         sl.slot_prefetched[v] = 1;
-        q_prefetch.push_back({ &sl, e, v, sl.slot_gen[v] });
+        if (to_demand) {
+            q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
+        } else {
+            q_prefetch.push_back({ &sl, e, v, sl.slot_gen[v] });
+        }
         stats.n_prefetch++;
         sl.lst.prefetch++;
     }
@@ -2504,7 +2508,11 @@ static void llama_moe_stream_staircase_locked(llama_moe_stream * mgr, int32_t il
 // reads for the early layers of the next token from the rows of l0_from: one two-ahead-style pass per target layer that its policy
 //   enables ("layer:K:tau" in AHEAD2_LAYERS; K = 0 turns it off); a small verification batch (n_cols > 1) takes the union of its columns
 static void llama_moe_stream_xtok_issue_locked(llama_moe_stream * mgr, int32_t ne, const float * data, size_t nb1, int64_t a_ne1) {
-    if (a_ne1 > 1) {
+    // Vortiax (2026-12-26): VX_XTOK_LAST_ONLY=1 uses only the last column (a_ne1 - 1) of a small verification batch for
+    //   next-token early-layer prediction; earlier columns predict tokens that already ran in this same batch.
+    const char * xlo_env = std::getenv("VX_XTOK_LAST_ONLY");
+    const bool xtok_last_only = xlo_env != nullptr && atoi(xlo_env) != 0;
+    if (a_ne1 > 1 && !xtok_last_only) {
         for (size_t j = 0; j < mgr->xtok_targets.size(); j++) {
             const int32_t tgt = mgr->xtok_targets[j];
             auto * nl = mgr->layer(tgt);
@@ -2517,6 +2525,9 @@ static void llama_moe_stream_xtok_issue_locked(llama_moe_stream * mgr, int32_t n
             mgr->cold_guard = 0;
         }
         return;
+    }
+    if (a_ne1 > 1) {
+        data = (const float *) ((const char *) data + (a_ne1 - 1) * nb1);
     }
     {
         int32_t idx[1024];   // up to 1024 experts (Qwen3.8: 512)
@@ -2703,6 +2714,15 @@ static void llama_moe_stream_passes_locked(llama_moe_stream * mgr, llama_moe_str
                 mgr->prefetch_prob_locked(*next3, ids2, pr2, k2, true);
                 mgr->pass3 = false;
             }
+        }
+    } else if (pred2 != nullptr && pred2->type == GGML_TYPE_F32 && mgr->ahead2_k > 0 && mgr->prob_policy &&
+            a_ne1 > 1 && a_ne1 <= 8 && mgr->mtp_prefetch_union && pred2->ne[1] == a_ne1) {
+        GGML_ASSERT(ggml_is_contiguous(pred2));
+        const int32_t ne = (int32_t) sl->n_expert;
+        GGML_ASSERT(ne <= 1024 && pred2->ne[0] == ne);
+        const int32_t tgt2 = sl->il + 2 < (int32_t) mgr->layers.size() ? (int32_t) sl->il + 2 : 0;
+        if (auto * next2 = mgr->skip_gaps ? mgr->ahead((int32_t) sl->il, app_pos, 2) : mgr->layer(tgt2)) {
+            mgr->prefetch_prob_union_locked(*next2, (const float *) pred2->data, pred2->nb[1], a_ne1, 0, true);
         }
     }
 
@@ -2908,7 +2928,11 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
     //     disk from the experts this block and the next ones wait for. Its slot is free again for the missing ones
     static const bool promote_on = [] { const char * v = std::getenv("VX_EXACT_PROMOTE"); return v == nullptr || atoi(v) != 0; }();
     static const bool drop_on    = [] { const char * v = std::getenv("VX_EXACT_DROP");    return v == nullptr || atoi(v) != 0; }();
-    if (promote_on || drop_on) {
+    // Vortiax (2026-12-26): VX_EXACT_DEMAND=1 gives exact pre-attention router misses immediate q_demand priority
+    //   (jumping ahead of speculative q_prefetch parts and bypassing pf_active_max). Only read order changes.
+    const char * xd_env = std::getenv("VX_EXACT_DEMAND");
+    const bool exact_demand = xd_env != nullptr && atoi(xd_env) != 0;
+    if (promote_on || drop_on || exact_demand) {
         thread_local std::vector<uint8_t> wanted;
         wanted.assign(sl->n_expert, 0);
         for (int64_t t = 0; t < a->ne[1]; ++t) {
@@ -2917,7 +2941,29 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
                 if (ids[i] >= 0 && (uint32_t) ids[i] < sl->n_expert) { wanted[ids[i]] = 1; }
             }
         }
-        if (promote_on) {
+        if (exact_demand) {
+            bool any_moved = false;
+            for (auto it = mgr->q_prefetch.begin(); it != mgr->q_prefetch.end();) {
+                if (it->sl == sl && it->gen == sl->slot_gen[it->slot] && wanted[it->expert]) {
+                    auto item = *it;
+                    item.low = false;
+                    if (item.part >= 0) {
+                        mgr->q_demand.push_front(item);
+                    } else {
+                        mgr->q_demand.push_back(item);
+                    }
+                    it = mgr->q_prefetch.erase(it);
+                    sl->lst.promoted++;
+                    any_moved = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (any_moved) {
+                mgr->work_epoch.fetch_add(1);
+                mgr->cv_work.notify_all();
+            }
+        } else if (promote_on) {
             bool any_promoted = false;
             for (auto & q : mgr->q_prefetch) {
                 if (q.sl == sl && q.low && q.gen == sl->slot_gen[q.slot] && wanted[q.expert]) {
@@ -2953,7 +2999,7 @@ void llama_moe_stream_prefetch_exact(ggml_tensor * dst, const ggml_tensor * a, i
     for (int64_t t = 0; t < a->ne[1]; ++t) {
         // the list comes best first: a draft layer with draft_read_k only asks for its first ones
         const int64_t kr = sl->draft_read_k > 0 ? std::min<int64_t>(k, sl->draft_read_k) : k;
-        mgr->prefetch_locked(*sl, (const int32_t *) ((const char *) a->data + t * a->nb[1]), kr, keep_on ? keep.data() : nullptr);
+        mgr->prefetch_locked(*sl, (const int32_t *) ((const char *) a->data + t * a->nb[1]), kr, keep_on ? keep.data() : nullptr, exact_demand);
     }
     mgr->evict_before_stop = false;
     sl->exact_known = true;

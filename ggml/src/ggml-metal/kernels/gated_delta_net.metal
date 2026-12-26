@@ -4,6 +4,7 @@ constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 
 constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
 constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
+constant short FC_gated_delta_net_r    [[function_constant(FC_GATED_DELTA_NET + 4)]];
 
 #if 1
 template<short NSG>
@@ -27,6 +28,7 @@ kernel void kernel_gated_delta_net_impl(
 #define S_v FC_gated_delta_net_ne20
 #define G   FC_gated_delta_net_ne30
 #define K   FC_gated_delta_net_K
+#define R   FC_gated_delta_net_r
 
     const uint tx = tpitg.x;
     const uint ty = tpitg.y;
@@ -85,6 +87,7 @@ kernel void kernel_gated_delta_net_impl(
         device const char * pv_ptr  = pv  + i23*args.nb73 + i21*args.nb71;
         device const char * pgb_ptr = pgb + i23*args.nb83 + i21*args.nb81;
 
+        short r_rep = 0;
         for (int t = 0; t < n_r; t++) {
             device const float * k_t = (device const float *) (pk_ptr  + t*args.nb62);
             device const float * g_t = (device const float *) (pgb_ptr + t*args.nb82);
@@ -96,13 +99,20 @@ kernel void kernel_gated_delta_net_impl(
             float s_k = 0.0f;
 
             if (G == 1) {
-                const float g_exp = exp(g_t[0]);
+                if (R == 1 || r_rep == 0) {
+                    const float g_exp = exp(g_t[0]);
 
-                FOR_UNROLL (short j = 0; j < NSG; j++) {
-                    const short is = tx*NSG + j;
-                    ls[j] *= g_exp;
+                    FOR_UNROLL (short j = 0; j < NSG; j++) {
+                        const short is = tx*NSG + j;
+                        ls[j] *= g_exp;
 
-                    s_k += ls[j]*k_t[is];
+                        s_k += ls[j]*k_t[is];
+                    }
+                } else {
+                    FOR_UNROLL (short j = 0; j < NSG; j++) {
+                        const short is = tx*NSG + j;
+                        s_k += ls[j]*k_t[is];
+                    }
                 }
             } else {
                 // KDA
@@ -122,6 +132,9 @@ kernel void kernel_gated_delta_net_impl(
                 const short is = tx*NSG + j;
                 ls[j] += k_t[is]*d;
             }
+            if (R > 1) {
+                if (++r_rep == R) { r_rep = 0; }
+            }
         }
 
         if (args.keep) {
@@ -133,17 +146,25 @@ kernel void kernel_gated_delta_net_impl(
         }
     }
 
+    short r_cur = 0;
     for (short t = 0; t < args.ne22; t++) {
         float s_k = 0.0f;
 
         if (G == 1) {
-            const float g_exp = exp(g_ptr[0]);
+            if (R == 1 || r_cur == 0) {
+                const float g_exp = exp(g_ptr[0]);
 
-            FOR_UNROLL (short j = 0; j < NSG; j++) {
-                const short is = tx*NSG + j;
-                ls[j] *= g_exp;
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[j] *= g_exp;
 
-                s_k = fma(ls[j], k_ptr[is], s_k);   // explicit fma, the same in every iteration (exact batches)
+                    s_k = fma(ls[j], k_ptr[is], s_k);   // explicit fma, the same in every iteration (exact batches)
+                }
+            } else {
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    s_k = fma(ls[j], k_ptr[is], s_k);
+                }
             }
         } else {
             // KDA
@@ -159,19 +180,26 @@ kernel void kernel_gated_delta_net_impl(
 
         const float d = (v_ptr[i20] - s_k)*b_ptr[0];
 
-        float y = 0.0f;
+        if (R == 1 || r_cur == R - 1) {
+            float y = 0.0f;
 
-        FOR_UNROLL (short j = 0; j < NSG; j++) {
-            const short is = tx*NSG + j;
-            ls[j] = fma(k_ptr[is], d, ls[j]);
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                ls[j] = fma(k_ptr[is], d, ls[j]);
 
-            y = fma(ls[j], q_ptr[is], y);
-        }
+                y = fma(ls[j], q_ptr[is], y);
+            }
 
-        y = simd_sum(y);
+            y = simd_sum(y);
 
-        if (tx == 0) {
-            dst_attn[t*args.ne21*S_v] = y*scale;
+            if (tx == 0) {
+                dst_attn[t*args.ne21*S_v] = y*scale;
+            }
+        } else {
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                ls[j] = fma(k_ptr[is], d, ls[j]);
+            }
         }
 
         q_ptr += args.ns02;
@@ -180,6 +208,10 @@ kernel void kernel_gated_delta_net_impl(
 
         b_ptr += args.ne21;
         g_ptr += args.ne21*G;
+
+        if (R > 1) {
+            if (++r_cur == R) { r_cur = 0; }
+        }
 
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
@@ -205,6 +237,7 @@ kernel void kernel_gated_delta_net_impl(
 #undef S_v
 #undef G
 #undef K
+#undef R
 }
 
 typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;

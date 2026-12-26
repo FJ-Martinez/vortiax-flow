@@ -3065,6 +3065,10 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
     };
 
+    const int v_act_param = ggml_get_op_params_i32(op, 3);
+    // Only narrow the row grid when state writes are fused directly into the zero-initialized recurrent cache
+    const int v_active = (nb_out > 0 && v_act_param > 0 && v_act_param <= ne20 && (v_act_param % 32) == 0) ? v_act_param : ne20;
+
     if (ggml_metal_op_gdn_use_2pass(op)) {
         const int64_t K = ggml_get_op_params_i32(op, 0);
         const int64_t n_chunks = std::max<int64_t>(K > 1 ? ne22 - K : ne22, 0) / 16;
@@ -3108,7 +3112,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++);
                 ggml_metal_encoder_set_buffer  (enc, bid_ws,                               ida++);
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, p_rec.smem, 0);
-                ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) ne21, (uint32_t) (ne20 / 32), (uint32_t) ne23, 32, 4, 1);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) ne21, (uint32_t) (v_active / 32), (uint32_t) ne23, 32, 4, 1);
             }
             return n_fuse;
         }
@@ -3136,11 +3140,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     if (nsg == 0) {
         ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
-        ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[1], op->src[2]->ne[0]/32, op->src[2]->ne[3], 32, 4, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[1], v_active/32, op->src[2]->ne[3], 32, 4, 1);
         return n_fuse;
     }
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, v_active/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
     return n_fuse;
 }
@@ -3923,14 +3927,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     // Superblock-fused mul_mv_ext for q5_K, q4_K, and q6_K (k=2..4): loads d/dmin/scales/qh once per 256-weight
     // superblock and defers dl*acc - ml*sumy -> half header/ql/qh loads, fewer FMAs.
-    // GGML_METAL_KQ_R1=1: q4_K/q5_K k=2..3; =2: q4_K/q5_K k=2..4; =3: also q6_K k=2..4
+    // GGML_METAL_KQ_R1=1: q4_K/q5_K k=2..3; =2: q4_K/q5_K k=2..4; =3: also q6_K k=2..4; =4: q4_K/q5_K k=2 only (MMA for k>=3)
     if (const int kq_r1 = ggml_metal_kq_r1(); kq_r1 > 0 &&
             (op->src[0]->type == GGML_TYPE_Q5_K || op->src[0]->type == GGML_TYPE_Q4_K ||
-             (kq_r1 >= 3 && op->src[0]->type == GGML_TYPE_Q6_K)) &&
+             (kq_r1 == 3 && op->src[0]->type == GGML_TYPE_Q6_K)) &&
             op->src[1]->type == GGML_TYPE_F32 && !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
             ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
             op->src[0]->ne[0] >= 256 && (op->src[0]->ne[0] % 256) == 0 &&
-            op->src[1]->ne[1] >= 2 && op->src[1]->ne[1] <= (kq_r1 >= 2 ? 4 : 3) &&
+            op->src[1]->ne[1] >= 2 && op->src[1]->ne[1] <= (kq_r1 == 4 ? 2 : (kq_r1 >= 2 ? 4 : 3)) &&
             op->src[1]->nb[0] == sizeof(float) && (op->src[1]->nb[1] % 16) == 0 &&
             (op->src[1]->nb[2] % 16) == 0 && (op->src[1]->nb[3] % 16) == 0 &&
             (ggml_metal_get_buffer_id(op->src[1]).offs % 16) == 0) {
@@ -4567,9 +4571,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         const int grp_mode  = ggml_metal_mmid_group();
         const int fast_mode = ggml_metal_iq2_fast();
 
-        const bool grp_type_ok = (grp_mode >= 3) ||
-            (grp_mode == 2 && (is_split8 || t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S)) ||
-            (grp_mode == 1 && is_split8);
+        const bool grp_type_ok = (grp_mode >= 1) && is_split8;
         if (iq_vec_ok && grp_type_ok && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128) {
             ggml_metal_buffer_id bid_grp = bid_dst;
             bid_grp.offs += GGML_PAD(ggml_nbytes(op), 16);

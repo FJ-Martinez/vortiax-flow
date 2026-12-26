@@ -840,6 +840,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
                          op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0 &&
                          op->src[1]->nb[1] % 16 == 0 && op->src[1]->nb[2] % 16 == 0 && op->src[1]->nb[3] % 16 == 0;
 
+    // DeltaProduct Householder rank (op_params[4]): >1 skips zero-g and zero-q substeps for scalar gate
+    const int r_param = ggml_get_op_params_i32(op, 4);
+    const int R       = (!chunked && r_param > 1 && ne30 == 1) ? r_param : 1;
+
     // GGML_METAL_GDN_CHUNK_C: tokens per step of the chunked kernel, 16 (default) or 32; 1 = the previous 16-token layout
     static const int chunk_v = [] { const char * e = getenv("GGML_METAL_GDN_CHUNK_C"); return e ? atoi(e) : 16; }();
     const bool chunk_v1 = chunk_v == 1;
@@ -853,7 +857,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     } else {
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
     }
-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+    if (R > 1) {
+        snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d_R=%d", base, ne20, ne30, K, replay ? 1 : 0, R);
+    } else {
+        snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -863,6 +871,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         ggml_metal_cv_set_int16(cv, ne30,   FC_GATED_DELTA_NET + 1);
         ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
         ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
+        ggml_metal_cv_set_int16(cv, R,      FC_GATED_DELTA_NET + 4);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2228,8 +2237,20 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     const int nb32        = (int) (ne00 / 32);
     const bool split8     = (nb32 < 32 && (nb32 % 8) == 0);
     const int nsg         = split8 ? 4 : 2;
-    const int nr0         = split8 ? 16 : 4; // split8: 4x4 rows/SG (sh_y); full: 4 rows/SG zero-smem (reg-yl for NC=1, L1-stream for NC>=2)
+    const int nr0         = split8 ? 16 : 4; // split8: 4x4=16 rows/SG (64/TG); fast full: 4 rows/SG (8/TG, max occupancy with 8 KiB LUT)
     const int max_c       = grouped ? (int) std::min<int64_t>(4, std::max<int64_t>(2, ne21)) : 1;
+
+    size_t grid_bytes = 0;
+    switch (tsrc0) {
+        case GGML_TYPE_IQ2_XXS: grid_bytes = 256u  * 8u; break;
+        case GGML_TYPE_IQ2_XS:  grid_bytes = 512u  * 8u; break;
+        case GGML_TYPE_IQ2_S:   grid_bytes = 1024u * 8u; break;
+        case GGML_TYPE_IQ1_S:   grid_bytes = 2048u * 4u; break;
+        default: break;
+    }
+    const size_t sh_y_bytes = split8 ? (size_t) nb32 * 9u * (size_t) max_c * 4u * sizeof(float) : 0u;
+    // Only stage the LUT in threadgroup memory when total smem stays <= 16 KiB (keeps >= 2 TGs/core occupancy)
+    const bool tg_lut = (grid_bytes > 0 && grid_bytes + sh_y_bytes <= 16384u);
 
     char base[256];
     char name[256];
@@ -2238,25 +2259,21 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     } else {
         snprintf(base, sizeof(base), "kernel_mul_mv_id_fast_%s_f32", ggml_type_name(tsrc0));
     }
-    snprintf(name, sizeof(name), "%s_nsg=%d_split8=%d", base, nsg, (int) split8);
+    snprintf(name, sizeof(name), "%s_nsg=%d_split8=%d_lut=%d", base, nsg, (int) split8, (int) tg_lut);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
         ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
         ggml_metal_cv_set_bool (cv, split8, FC_MUL_MV + 5);
+        ggml_metal_cv_set_bool (cv, tg_lut, FC_MUL_MV + 12);
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }
     res.nr0  = nr0;
     res.nr1  = 1;
     res.nsg  = nsg;
-    // Pad each 8-float4 sub-block to 9 float4s to avoid 32-way TG bank conflicts (128B stride); full-width uses zero smem
-    if (!split8) {
-        res.smem = 0;
-    } else {
-        res.smem = (size_t) nb32 * 9u * (size_t) max_c * 4u * sizeof(float);
-    }
+    res.smem = (tg_lut ? grid_bytes : 0u) + sh_y_bytes;
     return res;
 }
 

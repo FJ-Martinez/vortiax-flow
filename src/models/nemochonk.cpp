@@ -347,8 +347,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                             //   index = target block; the target must be listed in LLAMA_MOE_STREAM_AHEAD2_LAYERS, the loader skips
                             //   recurrent layers otherwise). Same score as the n-1; the stop sends it to the second streamed layer
                             //   (skip_gaps). Off by default (Mac: -27 % late reads but only +1 % tok/s); VX_NEMOCHONK_N2=1 turns it on
-                            static const bool n2_on = [] { const char * v = std::getenv("VX_NEMOCHONK_N2"); return v != nullptr && atoi(v) != 0; }();
-                            if (n2_on && n_tokens == 1 && mstream->ahead2_k > 0 && mstream->skip_gaps) {
+                            //   for decode (n_tokens == 1), =2 also for small MTP verification batches (n_tokens <= pred_batch_max)
+                            const char * n2_env = std::getenv("VX_NEMOCHONK_N2");
+                            const int n2_mode = n2_env != nullptr ? atoi(n2_env) : 0;
+                            if (n2_mode > 0 && (n_tokens == 1 || (n2_mode >= 2 && n_tokens <= pred_batch_max)) &&
+                                    mstream->ahead2_k > 0 && mstream->skip_gaps) {
                                 int t2 = t + 1;
                                 while (t2 < n_layer && (mstream->layer(t2) == nullptr || model.layers[t2].hc_moe_read == nullptr)) {
                                     t2++;
@@ -653,6 +656,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    // Vortiax (2026-12-26): VX_NEMOCHONK_GDN_FAST=1 passes active value dim v (64 of 128) and Householder rank r (3)
+    //   to Metal GATED_DELTA_NET: skips the 50% identically-zero state rows and the 2/3 zero-g / zero-q Householder steps
+    //   (bit-identical output, half the TGs and state traffic).
+    const char * gdn_fast_env = std::getenv("VX_NEMOCHONK_GDN_FAST");
+    if (gdn_fast_env != nullptr && atoi(gdn_fast_env) != 0 &&
+            out->view_src != nullptr && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+        out->view_src->op_params[3] = (int32_t) v;
+        out->view_src->op_params[4] = (int32_t) r;
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     if ((csm & 4) && n_tokens <= 4) {
         // the same products by heads: no copy of the output, and the norm with its weights in one kernel
