@@ -1733,3 +1733,50 @@ kernel void kernel_moe_reduce_exact_f32_4(
     }
     dst[(int64_t) tgpig.x*args.ne00_4 + col] = sum;
 }
+
+// Fused exact MoE reduction + RMS_NORM + MUL(ffn_routed_norm) in one TG per token (bit-exact with separate kernels)
+kernel void kernel_moe_reduce_exact_norm_f32_4(
+        constant   ggml_metal_kargs_moe_reduce_exact_norm & args,
+        device const float4 * experts,
+        device const float  * weights,
+        device const float4 * norm_w,
+        device       float4 * dst,
+        threadgroup  float  * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int col = (int) tpitg.x;
+    float4 sum  = float4(0.0f);
+    float  sumf = 0.0f;
+    if (col < args.ne00_4) {
+        device const float4 * e = experts + (int64_t) tgpig.x*args.n_expert*args.ne00_4 + col;
+        device const float  * w = weights + (int64_t) tgpig.x*args.n_expert;
+
+        sum = act_keep(e[0]*w[0], args.zero);
+        for (int i = 1; i < args.n_expert; ++i) {
+            const float4 p = act_keep(e[i*args.ne00_4]*w[i], args.zero);
+            sum = act_keep(sum + p, args.zero);
+        }
+        sumf = dot(sum, sum);
+    }
+
+    sumf = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf / float(args.ne00_4 * 4);
+    const float scale = 1.0f / sqrt(mean + args.eps);
+    if (col < args.ne00_4) {
+        dst[(int64_t) tgpig.x*args.ne00_4 + col] = (sum * scale) * norm_w[col];
+    }
+}

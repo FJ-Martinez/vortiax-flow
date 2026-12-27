@@ -271,18 +271,24 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         // NemoChonk shortcut: router input is ready BEFORE attention, so we can compute exact router logits and
         //   trigger 100%-accurate expert prefetch to overlap with the entire Gated DeltaProduct / MQA attention block.
         ggml_tensor * early_logits = nullptr;
+        ggml_tensor * early_probs  = nullptr;
+        ggml_tensor * early_ids    = nullptr;
         static const bool early_pf = [] { const char * v = std::getenv("VX_NEMOCHONK_EARLY_PF"); return v == nullptr || atoi(v) != 0; }();
         if (early_pf && shortcut != nullptr && mstream != nullptr && mstream->layer(il) != nullptr && n_tokens <= 8) {
             ggml_tensor * r16 = n_tokens == 1 ? mstream->router_f16_for(il) : nullptr;
             ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
             early_logits = build_lora_mm(gi, shortcut);
             cb(early_logits, "ffn_moe_logits", il);
+            early_probs = ggml_sigmoid(ctx0, early_logits);
+            cb(early_probs, "ffn_moe_probs", il);
             ggml_tensor * scores = hparams.router_bias_on_logits
                 ? ggml_add(ctx0, early_logits, l.ffn_exp_probs_b)
-                : ggml_add(ctx0, ggml_sigmoid(ctx0, early_logits), l.ffn_exp_probs_b);
-            ggml_tensor * top_ids = ggml_argsort_top_k(ctx0, scores, hparams.n_expert_used(il));
-            ggml_set_output(top_ids);
-            ggml_tensor * pf = ggml_map_custom1(ctx0, top_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
+                : ggml_add(ctx0, early_probs, l.ffn_exp_probs_b);
+            cb(scores, "ffn_moe_probs_biased", il);
+            early_ids = ggml_argsort_top_k(ctx0, scores, hparams.n_expert_used(il));
+            cb(early_ids->src[0], "ffn_moe_argsort", il);
+            ggml_set_output(early_ids);
+            ggml_tensor * pf = ggml_map_custom1(ctx0, early_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
             ggml_set_output(pf);
             cb(pf, "ffn_moe_prefetch_exact", il);
             ggml_build_forward_expand(gf, pf);
@@ -403,7 +409,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         }
                     }
                 }
-                cur = build_moe(cur, shortcut, il, early_logits);
+                cur = build_moe(cur, shortcut, il, early_logits, 0, early_probs, early_ids);
                 mstream_pred = nullptr;
                 mstream_pred2 = nullptr;
                 mstream_xtok_logits = nullptr;
@@ -448,6 +454,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     static const bool mtp_early_pf = [] { const char * v = std::getenv("VX_NEMOCHONK_MTP_EARLY_PF"); return v == nullptr || atoi(v) != 0; }();
     ggml_tensor * routed = nullptr;
     ggml_tensor * early_logits = nullptr;
+    ggml_tensor * early_probs  = nullptr;
+    ggml_tensor * early_ids    = nullptr;
     // Vortiax (2026-12-23): with the nextn state masked to the output rows (out_ids), the MoE part runs only for those. The rest
     //   (the accepted tokens of the last pass, merged into the draft step, and the whole prompt) only feeds the KV cells and the
     //   indexer keys of this layer, which come from x: same draft, without the reads and products of experts nobody uses
@@ -480,12 +488,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
         ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
         early_logits = build_lora_mm(gi, routed);
         cb(early_logits, "ffn_moe_logits", il);
+        early_probs = ggml_sigmoid(ctx0, early_logits);
+        cb(early_probs, "ffn_moe_probs", il);
         ggml_tensor * scores = hparams.router_bias_on_logits
             ? ggml_add(ctx0, early_logits, l.ffn_exp_probs_b)
-            : ggml_add(ctx0, ggml_sigmoid(ctx0, early_logits), l.ffn_exp_probs_b);
-        ggml_tensor * top_ids = ggml_argsort_top_k(ctx0, scores, draft_k);
-        ggml_set_output(top_ids);
-        ggml_tensor * pf = ggml_map_custom1(ctx0, top_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
+            : ggml_add(ctx0, early_probs, l.ffn_exp_probs_b);
+        cb(scores, "ffn_moe_probs_biased", il);
+        early_ids = ggml_argsort_top_k(ctx0, scores, draft_k);
+        cb(early_ids->src[0], "ffn_moe_argsort", il);
+        ggml_set_output(early_ids);
+        ggml_tensor * pf = ggml_map_custom1(ctx0, early_ids, llama_moe_stream_prefetch_exact, 1, mstream->layer(il));
         ggml_set_output(pf);
         cb(pf, "ffn_moe_prefetch_exact", il);
         ggml_build_forward_expand(gf, pf);
@@ -500,7 +512,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     if (routed == nullptr) {
         routed = l.ffn_pre_exp_norm ? build_norm(xr, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
     }
-    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il, early_logits, draft_k));
+    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il, early_logits, draft_k, early_probs, early_ids));
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
@@ -513,7 +525,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * logits_in, int64_t n_used) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * logits_in, int64_t n_used, ggml_tensor * probs_in, ggml_tensor * top_ids_in) {
     const auto & l = model.layers[il];
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr,
@@ -524,7 +536,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     cb(shared, "ffn_shexp", il);
 
     ggml_tensor * logits = logits_in;
-    if (logits == nullptr) {
+    if (logits == nullptr && probs_in == nullptr) {
         ggml_tensor * r16 = (mstream != nullptr && n_tokens == 1) ? mstream->router_f16_for(il) : nullptr;
         ggml_tensor * gi  = (r16 != nullptr && r16->ne[1] == hparams.n_expert) ? r16 : l.ffn_gate_inp;
         logits = build_lora_mm(gi, routed);
@@ -536,6 +548,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     if (mstream != nullptr && mstream->layer(il) != nullptr && (overlap_env == nullptr || atoi(overlap_env) != 0)) {
         mstream_overlap = shared;
     }
+    const bool reuse_early = (probs_in != nullptr && top_ids_in != nullptr);
     latent = build_moe_ffn(latent,
             nullptr,
             l.ffn_up_exps,
@@ -545,8 +558,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.n_expert, n_used > 0 ? n_used : hparams.n_expert_used(il),
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
-            (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            reuse_early ? LLAMA_EXPERT_GATING_FUNC_TYPE_NONE : (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, reuse_early ? probs_in : logits, nullptr, top_ids_in);
     mstream_overlap = nullptr;
     cb(latent, "ffn_moe_out", il);
 

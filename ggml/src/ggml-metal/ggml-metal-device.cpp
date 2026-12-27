@@ -2258,16 +2258,18 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     const int max_c       = grouped ? (int) std::min<int64_t>(4, std::max<int64_t>(2, ne21)) : 1;
     const bool act_rcs    = split8 && relu_clamp_sqr;
 
+    const bool f16y = ggml_metal_mmid_f16y();
     size_t grid_bytes = 0;
     switch (tsrc0) {
-        case GGML_TYPE_IQ2_XXS: grid_bytes = 256u  * 8u; break;
-        case GGML_TYPE_IQ2_XS:  grid_bytes = 512u  * 8u; break;
+        case GGML_TYPE_IQ2_XXS: grid_bytes = f16y ? 256u  * 16u : 256u  * 8u; break;
+        case GGML_TYPE_IQ2_XS:  grid_bytes = f16y ? 512u  * 16u : 512u  * 8u; break;
         case GGML_TYPE_IQ2_S:   grid_bytes = 1024u * 8u; break;
         case GGML_TYPE_IQ1_S:   grid_bytes = 2048u * 4u; break;
         default: break;
     }
-    const bool f16y = ggml_metal_mmid_f16y();
-    const size_t sh_y_bytes = split8 ? (size_t) nb32 * 9u * (size_t) max_c * 4u * (f16y ? sizeof(uint16_t) : sizeof(float)) : 0u;
+    const size_t sh_y_bytes = (split8 && (!f16y || max_c >= 2))
+        ? (size_t) nb32 * 9u * (size_t) max_c * 4u * (f16y ? sizeof(uint16_t) : sizeof(float))
+        : 0u;
     // Only stage the LUT in threadgroup memory when total smem stays <= 16 KiB (keeps >= 2 TGs/core occupancy)
     const bool tg_lut = (grid_bytes > 0 && grid_bytes + sh_y_bytes <= 16384u);
 

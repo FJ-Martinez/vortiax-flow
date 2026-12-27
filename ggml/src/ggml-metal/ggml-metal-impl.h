@@ -1405,6 +1405,13 @@ typedef struct {
 } ggml_metal_kargs_moe_reduce_exact;
 
 typedef struct {
+    int32_t  ne00_4;   // n_embd/4 (<= 256: fits 1 TG per token with zero DRAM spill)
+    int32_t  n_expert;
+    float    eps;
+    uint32_t zero;
+} ggml_metal_kargs_moe_reduce_exact_norm;
+
+typedef struct {
     int32_t  n;        // float4 elements
     float    scale0;
     float    bias0;

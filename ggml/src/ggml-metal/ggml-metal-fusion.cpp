@@ -1102,6 +1102,14 @@ static const std::vector<ggml_op> ops_moe_reduce_10 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_moe_reduce_10_norm = {
+    GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD,
+    GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+
 // GGML_METAL_FUSED_SMALL: bit mask of the fusions of small ops below, off by default: 1 = squared relu with clamp, 2 = hyper-connection
 //   write, 4 = hyper-connection read, 8 = reduction of 10 experts, 16 = sigmoid + bias. Made and measured for NemoChonk, which sets 31;
 //   4 also matches in Inkling. Same bits with any mask in both. Read on every check for A/B
@@ -1147,6 +1155,68 @@ static bool ggml_metal_fusion_check_moe_reduce_exact(
               ggml_metal_fusion_mode    mode) {
     return ggml_metal_fusion_small_enabled(8) && nodes[0]->ne[0] % 4 == 0 &&
         ggml_metal_fusion_check_moe_reduce(fusion, nodes, gf, node_idxs, idx, mode);
+}
+
+static bool ggml_metal_fusion_check_moe_reduce_exact_norm(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(nodes);
+    if (!ggml_metal_fusion_small_enabled(8)) {
+        return false;
+    }
+    const int raw_start = node_idxs[idx];
+    const int raw_count = (int) fusion->ops_all.size();
+    if (raw_start + raw_count > gf->n_nodes) {
+        return false;
+    }
+    ggml_metal_moe_reduce_match match;
+    if (!ggml_metal_fusion_match_moe_reduce(gf, raw_start, ops_moe_reduce_10, &match)) {
+        return false;
+    }
+    if (match.experts->ne[0] % 4 != 0 || match.experts->ne[0] / 4 > 256) {
+        return false;
+    }
+    const ggml_tensor * norm  = gf->nodes[raw_start + match.node_count];
+    const ggml_tensor * mul_w = gf->nodes[raw_start + match.node_count + 1];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != match.dst || norm->type != GGML_TYPE_F32 ||
+        !ggml_are_same_layout(norm, match.dst)) {
+        return false;
+    }
+    if (mul_w->op != GGML_OP_MUL || mul_w->src[0] != norm || mul_w->type != GGML_TYPE_F32 ||
+        mul_w->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul_w->src[1]) ||
+        mul_w->src[1]->ne[0] != norm->ne[0] || ggml_nelements(mul_w->src[1]) != norm->ne[0] ||
+        !ggml_are_same_layout(mul_w, norm)) {
+        return false;
+    }
+    if (node_idxs[idx + (int) fusion->ops.size() - 1] != raw_start + raw_count - 1) {
+        return false;
+    }
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != fusion->ops_all[i]) {
+            return false;
+        }
+    }
+    const int outputs[1] = { raw_start + raw_count - 1 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!match.experts->data || !match.weights->data || !mul_w->src[1]->data || !mul_w->data) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(mul_w, match.experts) ||
+            ggml_metal_fusion_overlap(mul_w, match.weights) ||
+            ggml_metal_fusion_overlap(mul_w, mul_w->src[1])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static const std::vector<ggml_op> ops_relu_clamp_sqr = {
@@ -2101,6 +2171,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
 
+    { GGML_METAL_FUSION_MOE_REDUCE_NORM, ops_moe_reduce_10_norm, {}, true, ggml_metal_fusion_check_moe_reduce_exact_norm },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_10, {}, true, ggml_metal_fusion_check_moe_reduce_exact },
     { GGML_METAL_FUSION_RELU_CLAMP_SQR, ops_relu_clamp_sqr, {}, true, ggml_metal_fusion_check_relu_clamp_sqr },
     { GGML_METAL_FUSION_HC_MIX,         ops_hc_mix,         {}, true, ggml_metal_fusion_check_hc_mix },
@@ -2151,7 +2222,8 @@ static bool ggml_metal_fusion_match_raw_pattern(
 //   that is, whose inputs are then not kept alive and may be overwritten, so it runs as separate kernels. The small patterns
 //   of GGML_METAL_FUSED_SMALL must pass their own structural check here; the others keep the raw match
 static bool ggml_metal_fusion_claims_nodes(const ggml_metal_fusion * fusion, const ggml_cgraph * gf, int node_idx) {
-    if (fusion->check != ggml_metal_fusion_check_moe_reduce_exact && fusion->id != GGML_METAL_FUSION_RELU_CLAMP_SQR &&
+    if (fusion->check != ggml_metal_fusion_check_moe_reduce_exact && fusion->id != GGML_METAL_FUSION_MOE_REDUCE_NORM &&
+        fusion->id != GGML_METAL_FUSION_RELU_CLAMP_SQR &&
         fusion->id != GGML_METAL_FUSION_MMID_RELU_CLAMP_SQR &&
         fusion->id != GGML_METAL_FUSION_HC_MIX && fusion->id != GGML_METAL_FUSION_HC_READ && fusion->id != GGML_METAL_FUSION_SIGMOID_ADD) {
         return true;

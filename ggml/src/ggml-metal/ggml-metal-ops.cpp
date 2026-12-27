@@ -6056,8 +6056,9 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             return ggml_metal_op_snake_fused(ctx, idx);
         }
 
-        // MoE output reduction: experts * weights -> weighted sum
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
+        // MoE output reduction: experts * weights -> weighted sum (+ optional fused RMS_NORM + MUL)
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE_NORM)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
         }
@@ -8409,7 +8410,8 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
     const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
-    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_REDUCE) {
+    const ggml_metal_fusion_id fid = fusion ? ggml_metal_fusion_get_id(fusion) : GGML_METAL_FUSION_NONE;
+    if (fid != GGML_METAL_FUSION_MOE_REDUCE && fid != GGML_METAL_FUSION_MOE_REDUCE_NORM) {
         return 1;
     }
 
@@ -8426,6 +8428,31 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_buffer_id bid_exp = ggml_metal_get_buffer_id(experts);
     const ggml_metal_buffer_id bid_w   = ggml_metal_get_buffer_id(weights);
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
+
+    if (fid == GGML_METAL_FUSION_MOE_REDUCE_NORM) {
+        ggml_tensor * norm   = ctx->node(idx + n_fuse - 2);
+        ggml_tensor * norm_w = dst->src[1];
+        float eps = 0.0f;
+        memcpy(&eps, norm->op_params, sizeof(float));
+        ggml_metal_kargs_moe_reduce_exact_norm eargs = {
+            (int32_t) experts->ne[0] / 4,
+            (int32_t) experts->ne[1],
+            eps,
+            0u,
+        };
+        ggml_metal_op_fused_check(ctx, idx, n_fuse);
+        auto pipeline = ggml_metal_library_get_pipeline_fused_plain(lib, "kernel_moe_reduce_exact_norm_f32_4");
+        const int nth = ((eargs.ne00_4 + 31) / 32) * 32;
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_exp, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_w,   2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(norm_w), 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 4);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32 * sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) experts->ne[2], 1, 1, nth, 1, 1);
+        return n_fuse;
+    }
 
     if (experts->ne[1] > 8) { // checked by ggml_metal_fusion_check_moe_reduce_exact: rows of 4k floats
         ggml_metal_kargs_moe_reduce_exact eargs = { (int32_t) experts->ne[0]/4, (int32_t) experts->ne[1], 0u };
