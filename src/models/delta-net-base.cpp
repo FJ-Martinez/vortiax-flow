@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <cstring>
 #include "models.h"
 
 #include "llama-impl.h"
@@ -174,6 +175,12 @@ bool llm_build_delta_net_base::delta_conv_step_state(
     const int64_t T      = ubatch.n_seq_tokens;
     const int64_t head   = inp->mctx->get_head();
     *cols = nullptr;
+    // the op writes the new state as a side effect on its source: a backend without it would run it on the CPU over a copy of
+    //   the state and lose the write, so only where the op exists (Metal) or where the state is in host memory
+    if (s->buffer == nullptr || (!ggml_backend_buffer_is_host(s->buffer) &&
+            strncmp(ggml_backend_buffer_name(s->buffer), "MTL", 3) != 0)) {
+        return false;
+    }
     if (ubatch.n_seqs != 1 || T > 5 || n_conv != 3 || weight->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32) {
         return false;
     }

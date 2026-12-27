@@ -1760,7 +1760,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return false;
                 }
                 const int64_t S_v = op->src[2]->ne[0];
-                return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
+                // the kernel takes a square state (a DeltaProduct state may have fewer rows: see ggml_gated_delta_net_impl)
+                return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[5]->ne[1] == op->src[5]->ne[0];
             }
         case GGML_OP_CONCAT:
             {

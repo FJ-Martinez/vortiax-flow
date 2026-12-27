@@ -19055,7 +19055,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                 }
-                return op->type == GGML_TYPE_F32;
+                // the kernel takes a square state (a DeltaProduct state may have fewer rows: see ggml_gated_delta_net_impl)
+                return op->type == GGML_TYPE_F32 && op->src[5]->ne[1] == op->src[5]->ne[0];
             }
         case GGML_OP_SSM_SCAN:
             {

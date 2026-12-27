@@ -5525,7 +5525,9 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                               src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                               op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
                               s_v <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup &&
-                              ggml_are_same_stride(src0, src1);
+                              ggml_are_same_stride(src0, src1) &&
+                              // square state only
+                              op->src[5]->ne[1] == op->src[5]->ne[0];
             }
             break;
         case GGML_OP_CLAMP:

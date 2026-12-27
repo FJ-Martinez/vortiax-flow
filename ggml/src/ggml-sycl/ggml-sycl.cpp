@@ -8112,7 +8112,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_GATED_DELTA_NET:
             // replay of pending tokens (src[6..9]) always has a single state slot
-            return op->src[0]->type == GGML_TYPE_F32 && (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1);
+            // the kernel takes a square state (a DeltaProduct state may have fewer rows: see ggml_gated_delta_net_impl)
+            return op->src[0]->type == GGML_TYPE_F32 && (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1) &&
+                   op->src[5]->ne[1] == op->src[5]->ne[0];
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&

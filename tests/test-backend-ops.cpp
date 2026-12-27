@@ -6337,6 +6337,14 @@ struct test_rwkv_wkv6 : public test_case {
     }
 };
 
+// the parts of a gated delta net result that are defined when the state has fewer rows than columns: the first state_rows
+//   values of each head (the rest of the row is unspecified) and the whole state
+static ggml_tensor * gated_delta_net_defined(ggml_context * ctx, ggml_tensor * out, int64_t S, int64_t state_rows, int64_t H, int64_t n_tokens) {
+    ggml_tensor * attn  = ggml_cont_1d(ctx, ggml_view_3d(ctx, out, state_rows, H, n_tokens, S*sizeof(float), S*H*sizeof(float), 0), state_rows*H*n_tokens);
+    ggml_tensor * state = ggml_cont(ctx, ggml_view_1d(ctx, out, S*state_rows*H, S*H*n_tokens*sizeof(float)));
+    return ggml_concat(ctx, attn, state, 0);
+}
+
 // GGML_OP_GATED_DELTA_NET
 struct test_gated_delta_net : public test_case {
     const ggml_type type;
@@ -6356,6 +6364,7 @@ struct test_gated_delta_net : public test_case {
     const float   g_min;
 
     const ggml_type type_qkv; // type of q, k and v
+    const int64_t   state_rows; // 0: square state, else fewer rows than head_size (DeltaProduct)
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
@@ -6365,8 +6374,15 @@ struct test_gated_delta_net : public test_case {
         if (type_qkv != type) {
             s += "," + VAR_TO_STR(type_qkv);
         }
+        if (state_rows != 0) {
+            s += "," + VAR_TO_STR(state_rows);
+        }
         return s;
     }
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "GATED_DELTA_NET"; }
+
+    bool run_whole_graph() override { return state_rows != 0; }
 
     double max_nmse_err(ggml_backend_t backend) override {
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
@@ -6378,10 +6394,10 @@ struct test_gated_delta_net : public test_case {
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
             int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f,
-            ggml_type type_qkv = GGML_TYPE_F32)
+            ggml_type type_qkv = GGML_TYPE_F32, int64_t state_rows = 0)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min),
-          type_qkv(type_qkv) {}
+          type_qkv(type_qkv), state_rows(state_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -6414,7 +6430,7 @@ struct test_gated_delta_net : public test_case {
         const int64_t g_ne0 = kda ? head_size : 1;
         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
-        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, state_rows ? state_rows : head_size, head_count * v_repeat, n_seqs);
         ggml_set_name(g,     "g");
         ggml_set_name(beta,  "beta");
         ggml_set_name(state, "state");
@@ -6437,7 +6453,7 @@ struct test_gated_delta_net : public test_case {
             k = ggml_cpy(ctx, k, k_permuted);
         }
         ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
-        return out;
+        return state_rows == 0 ? out : gated_delta_net_defined(ctx, out, head_size, state_rows, head_count * v_repeat, n_seq_tokens);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -6476,14 +6492,22 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    keep;
 
     const ggml_type type_qkv; // type of q, k and v, the other inputs are F32
+    const int64_t   state_rows; // 0: square state
 
     std::string vars() override {
         std::string s = VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
         if (type_qkv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_qkv);
         }
+        if (state_rows != 0) {
+            s += "," + VAR_TO_STR(state_rows);
+        }
         return s;
     }
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "GATED_DELTA_NET"; }
+
+    bool run_whole_graph() override { return state_rows != 0; }
 
     double max_nmse_err(ggml_backend_t backend) override {
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
@@ -6493,9 +6517,9 @@ struct test_gated_delta_net_replay : public test_case {
     }
 
     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
-            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, ggml_type type_qkv = GGML_TYPE_F32)
+            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, ggml_type type_qkv = GGML_TYPE_F32, int64_t state_rows = 0)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep), type_qkv(type_qkv) {}
+          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep), type_qkv(type_qkv), state_rows(state_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S   = head_size;
@@ -6508,7 +6532,7 @@ struct test_gated_delta_net_replay : public test_case {
         ggml_tensor * v     = ggml_new_tensor_4d(ctx, type_qkv, S, H,   n_seq_tokens, n_seqs);
         ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H,  n_seq_tokens, n_seqs);
         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H,   n_seq_tokens, n_seqs);
-        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, state_rows ? state_rows : S, H, n_seqs);
         // one spare token per seq in pend_k, so that its seq stride is not the dense one
         ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H_k, n_pend + 1, n_seqs);
         ggml_tensor * pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H,   n_pend,     n_seqs);
@@ -6531,7 +6555,8 @@ struct test_gated_delta_net_replay : public test_case {
 
         ggml_tensor * pk_tok = ggml_view_4d(ctx, pk, S, H_k, n_pend, n_seqs, pk->nb[1], pk->nb[2], pk->nb[3], 0);
 
-        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
+        return state_rows == 0 ? out : gated_delta_net_defined(ctx, out, S, state_rows, H, n_seq_tokens);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -17370,6 +17395,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
+    // DeltaProduct state with fewer rows than columns (NemoChonk: 128 x 64)
+    for (int64_t n_tok : { 1, 3, 6, 12, 48, 300 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tok, 1, 1, false, false, false, false, false, false, -20.0f, GGML_TYPE_F32, 64));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tok, 1, 1, false, false, false, false, false, false, -0.05f, GGML_TYPE_F32, 64));
+        test_cases.emplace_back(new test_gated_delta_net_replay(4, 128, n_tok, 1, 1, false, 12, n_tok <= 12, GGML_TYPE_F32, 64));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));

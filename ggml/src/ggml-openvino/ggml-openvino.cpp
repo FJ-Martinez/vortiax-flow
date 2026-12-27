@@ -2978,6 +2978,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (reason == nullptr && is_offset_view_of_plain_leaf(op->src[5])) {
             reason = "GATED_DELTA_NET with a state view at an offset into a plain tensor is not supported";
         }
+        if (reason == nullptr && op->src[5]->ne[1] != op->src[5]->ne[0]) {
+            reason = "GATED_DELTA_NET with a state that is not square is not supported";
+        }
         if (reason == nullptr && op->src[0]->type == GGML_TYPE_BF16) {
             reason = "GATED_DELTA_NET with BF16 q, k, v is not supported";
         }
