@@ -639,44 +639,48 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
         // but before we do that, look forward for some other nodes that can be added to the concurrent set mrs0
         //
         // note: we can always add empty nodes to the concurrent set as they don't read nor write anything
+        // note: never pull subsequent nodes ahead of a non-reorderable op (e.g. host custom ops like MoE
+        //   prefetch/wait stops), or the host flush is delayed behind unrelated GPU work and disk overlap breaks
         if (!node0.is_empty() && !h_check(mrs0, node0)) {
-            // this will hold the set of memory ranges from the nodes that haven't been processed yet
-            // if a node is not concurrent with this set, we cannot reorder it
-            ggml_mem_ranges_reset(mrs1);
+            if (h_safe(node0.op())) {
+                // this will hold the set of memory ranges from the nodes that haven't been processed yet
+                // if a node is not concurrent with this set, we cannot reorder it
+                ggml_mem_ranges_reset(mrs1);
 
-            // initialize it with the current node
-            h_add(mrs1, node0);
+                // initialize it with the current node
+                h_add(mrs1, node0);
 
-            // that many nodes forward to search for a concurrent node
-            constexpr int N_FORWARD = 64;
+                // that many nodes forward to search for a concurrent node
+                constexpr int N_FORWARD = 64;
 
-            for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
-                if (used[i1]) {
-                    continue;
-                }
+                for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
+                    if (used[i1]) {
+                        continue;
+                    }
 
-                const auto & node1 = nodes[i1];
+                    const auto & node1 = nodes[i1];
 
-                // disallow reordering of certain ops
-                if (!h_safe(node1.op())) {
-                    break;
-                }
+                    // disallow reordering of certain ops
+                    if (!h_safe(node1.op())) {
+                        break;
+                    }
 
-                const bool is_empty = node1.is_empty();
+                    const bool is_empty = node1.is_empty();
 
-                // to reorder a node and add it to the concurrent set, it has to be:
-                //   + empty or concurrent with all nodes in the existing concurrent set (mrs0)
-                //   + concurrent with all nodes prior to it that haven't been processed yet (mrs1)
-                if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1)) {
-                    // add the node to the existing concurrent set (i.e. reorder it for early execution)
-                    h_add(mrs0, node1);
-                    res.push_back(i1);
+                    // to reorder a node and add it to the concurrent set, it has to be:
+                    //   + empty or concurrent with all nodes in the existing concurrent set (mrs0)
+                    //   + concurrent with all nodes prior to it that haven't been processed yet (mrs1)
+                    if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1)) {
+                        // add the node to the existing concurrent set (i.e. reorder it for early execution)
+                        h_add(mrs0, node1);
+                        res.push_back(i1);
 
-                    // mark as used, so we skip re-processing it later
-                    used[i1] = true;
-                } else {
-                    // expand the set of nodes that haven't been processed yet
-                    h_add(mrs1, node1);
+                        // mark as used, so we skip re-processing it later
+                        used[i1] = true;
+                    } else {
+                        // expand the set of nodes that haven't been processed yet
+                        h_add(mrs1, node1);
+                    }
                 }
             }
 
