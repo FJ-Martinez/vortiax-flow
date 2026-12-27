@@ -4571,7 +4571,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         const int grp_mode  = ggml_metal_mmid_group();
         const int fast_mode = ggml_metal_iq2_fast();
 
-        const bool grp_type_ok = (grp_mode >= 1) && is_split8;
+        // grp_mode=1: split8 only (ffn_moe_up); =2: + iq1_s/iq2_s full-width (ffn_moe_down); =3: all IQ2/IQ1 full-width
+        const bool grp_type_ok = (grp_mode >= 1 && is_split8) ||
+                                 (grp_mode == 2 && !is_split8 && (t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S)) ||
+                                 (grp_mode >= 3 && !is_split8);
         if (iq_vec_ok && grp_type_ok && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128) {
             ggml_metal_buffer_id bid_grp = bid_dst;
             bid_grp.offs += GGML_PAD(ggml_nbytes(op), 16);

@@ -68,10 +68,16 @@ bool ggml_metal_mv_ext_nx8(enum ggml_type type);
 int ggml_metal_mmid_group(void);
 // vectorized IQ2/IQ1 MUL_MAT_ID (GGML_METAL_IQ2_FAST=1: split8 + iq1_s/iq2_s; =2: all)
 int ggml_metal_iq2_fast(void);
+// FP16 activations (half4 sh_y + half4 weight unpack) in vectorized IQ2/IQ1 MUL_MAT_ID (GGML_METAL_MMID_F16Y=1)
+bool ggml_metal_mmid_f16y(void);
 // superblock-fused nxpsg=8 multi-column K-quant mat-vec (=1: q4_K/q5_K k=2..3; =2: k=2..4; =3: +q6_K k=2..4)
 int ggml_metal_kq_r1(void);
 // 4-bit LUT Stage-1 Q1_0 shortlist kernel for T=1..4 (GGML_METAL_SHORTLIST_LUT=1)
 bool ggml_metal_shortlist_lut(void);
+// FP16 B-operand (half x half -> float) in few-row MMA kernels (GGML_METAL_MMA_F16B=1)
+bool ggml_metal_mma_f16b(void);
+// optional NT cap for few-row MMA kernels (GGML_METAL_MMA_NT_MAX=1|2|4, 0 = default)
+int  ggml_metal_mma_nt_max(void);
 
 // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
 enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };

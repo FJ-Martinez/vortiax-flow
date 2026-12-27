@@ -66,7 +66,10 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+    if (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K) {
+        return GGML_METAL_MMA_KIND_Q5_K;
+    }
+    return GGML_METAL_MMA_KIND_GEN;
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
@@ -141,8 +144,11 @@ int64_t ggml_metal_mv_ext_kq_min(void) { return g_mv_ext_kq_min; }
 static bool g_mv_ext_nx16    = false;
 static int  g_mmid_group     = 0;
 static int  g_iq2_fast       = 0;
+static bool g_mmid_f16y      = false;
 static int  g_kq_r1          = 0;
 static bool g_shortlist_lut  = false;
+static bool g_mma_f16b       = false;
+static int  g_mma_nt_max     = 0;
 
 bool ggml_metal_mv_ext_nx8(enum ggml_type type) {
     return !g_mv_ext_nx16 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
@@ -150,8 +156,11 @@ bool ggml_metal_mv_ext_nx8(enum ggml_type type) {
 }
 int  ggml_metal_mmid_group(void)    { return g_mmid_group; }
 int  ggml_metal_iq2_fast(void)      { return g_iq2_fast; }
+bool ggml_metal_mmid_f16y(void)     { return g_mmid_f16y; }
 int  ggml_metal_kq_r1(void)         { return g_kq_r1; }
 bool ggml_metal_shortlist_lut(void) { return g_shortlist_lut; }
+bool ggml_metal_mma_f16b(void)      { return g_mma_f16b; }
+int  ggml_metal_mma_nt_max(void)    { return g_mma_nt_max; }
 
 void ggml_metal_kernel_choice_refresh(void) {
     // GGML_METAL_MV_EXT_NX16=1: the K-quants and q8_0 with 2 columns split a row over 16 threads, as upstream (2026-12-24, M1 Pro,
@@ -165,11 +174,21 @@ void ggml_metal_kernel_choice_refresh(void) {
     const char * iq = getenv("GGML_METAL_IQ2_FAST");
     g_iq2_fast = iq != nullptr ? atoi(iq) : 0;
 
+    const char * fy = getenv("GGML_METAL_MMID_F16Y");
+    g_mmid_f16y = fy != nullptr && atoi(fy) != 0;
+
     const char * kr = getenv("GGML_METAL_KQ_R1");
     g_kq_r1 = kr != nullptr ? atoi(kr) : 0;
 
     const char * sl = getenv("GGML_METAL_SHORTLIST_LUT");
     g_shortlist_lut = sl != nullptr && atoi(sl) != 0;
+
+    const char * fb = getenv("GGML_METAL_MMA_F16B");
+    g_mma_f16b = fb != nullptr && atoi(fb) != 0;
+
+    const char * nm = getenv("GGML_METAL_MMA_NT_MAX");
+    const int nmi = nm != nullptr ? atoi(nm) : 0;
+    g_mma_nt_max = (nmi == 1 || nmi == 2 || nmi == 4) ? nmi : 0;
 
     // GGML_METAL_MV_EXT_KQ_MIN=N: smallest batch for which the K-quants use the small-batch kernel (default 4). With 2-3
     //   columns the plain mat-vec kernel reads the whole matrix once per column (speculative verification batches)
