@@ -2223,11 +2223,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_group_map(ggml_metal_library_t lib) {
-    const char * name = "kernel_mul_mv_id_group_map";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_group_map(ggml_metal_library_t lib, int max_c) {
+    const char * base = "kernel_mul_mv_id_group_map";
+    char name[128];
+    snprintf(name, sizeof(name), "%s_c=%d", base, max_c);
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, (int16_t) max_c, FC_MUL_MV + 14);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
     }
     res.nsg = 1;
     return res;
@@ -2241,7 +2246,7 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
     const int nb32        = (int) (ne00 / 32);
     const bool split8     = (nb32 < 32 && (nb32 % 8) == 0);
     const int nsg         = split8 ? 4 : 2;
-    const int nr0         = split8 ? 16 : 4; // split8: 4x4=16 rows/SG (64/TG); fast full: 4 rows/SG (8/TG, max occupancy with 8 KiB LUT)
+    const int nr0         = split8 ? 16 : 4; // split8: 4x4=16 rows/SG (64/TG); full-width: 4 rows/SG (8/TG, max LUT/y4 reuse)
     const int max_c       = grouped ? (int) std::min<int64_t>(4, std::max<int64_t>(2, ne21)) : 1;
 
     size_t grid_bytes = 0;

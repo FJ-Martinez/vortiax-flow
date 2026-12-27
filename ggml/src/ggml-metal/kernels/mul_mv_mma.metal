@@ -798,6 +798,134 @@ kernel void kernel_mul_mv_mma_gen(
     mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
 }
 
+// Vortiax: K-quant MMA_GEN with native half4x4 dequantize, 4x-MLP row loads, and s-outer MMA interleaving when FC_mul_mv_mma_f16b=true.
+template<short NT, short RT, typename block_q, short nl,
+         void (*dequantize_func)(device const block_q *, short, thread float4x4 &),
+         void (*dequantize_h4_func)(device const block_q *, short, thread half4x4 &)>
+kernel void kernel_mul_mv_mma_gen_k(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+
+    device const block_q * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        x[t] = (device const block_q *) mul_mv_mma_src0_row(tile, args, src0, t);
+    }
+
+    device const float4 * y[RT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            y[rt][e] = (device const float4 *) mul_mv_mma_src1_row(tile, args, src1, rt, e) + 4*(tile.fm/2) + 2*(tile.fm%2);
+        }
+    }
+
+    simdgroup_float8x8 mc[RT][NT];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    const int nch = args.ne00/64;
+
+    if (FC_mul_mv_mma_f16b) {
+        for (int g = sgitg; g < nch; g += NSG) {
+            simdgroup_half8x8 mb[RT][8];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                const half4 a0 = half4(y[rt][0][16*g + 0]);
+                const half4 a1 = half4(y[rt][0][16*g + 1]);
+                const half4 b0 = half4(y[rt][1][16*g + 0]);
+                const half4 b1 = half4(y[rt][1][16*g + 1]);
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    mb[rt][s    ].thread_elements()[0] = a0[s];
+                    mb[rt][s    ].thread_elements()[1] = b0[s];
+                    mb[rt][s + 4].thread_elements()[0] = a1[s];
+                    mb[rt][s + 4].thread_elements()[1] = b1[s];
+                }
+            }
+
+            const int ci = 4*g + tile.fn/2;
+            const int ib = ci / nl;
+            const short il = ci % nl;
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                half4x4 w;
+                dequantize_h4_func(x[t] + ib, il, w);
+
+                FOR_UNROLL (short s = 0; s < 8; ++s) {
+                    simdgroup_half8x8 ma;
+                    ma.thread_elements()[0] = w[s/4    ][s%4];
+                    ma.thread_elements()[1] = w[s/4 + 2][s%4];
+
+                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                        simdgroup_multiply_accumulate(mc[rt][t], ma, mb[rt][s], mc[rt][t]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int g = sgitg; g < nch; g += NSG) {
+            simdgroup_float8x8 mb[RT][8];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                const float4 a0 = y[rt][0][16*g + 0];
+                const float4 a1 = y[rt][0][16*g + 1];
+                const float4 b0 = y[rt][1][16*g + 0];
+                const float4 b1 = y[rt][1][16*g + 1];
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    mb[rt][s    ].thread_elements()[0] = a0[s];
+                    mb[rt][s    ].thread_elements()[1] = b0[s];
+                    mb[rt][s + 4].thread_elements()[0] = a1[s];
+                    mb[rt][s + 4].thread_elements()[1] = b1[s];
+                }
+            }
+
+            const int ci = 4*g + tile.fn/2;
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float4x4 w;
+                dequantize_func(x[t] + ci/nl, ci%nl, w);
+
+                FOR_UNROLL (short s = 0; s < 8; ++s) {
+                    simdgroup_float8x8 ma;
+                    ma.thread_elements()[0] = w[s/4    ][s%4];
+                    ma.thread_elements()[1] = w[s/4 + 2][s%4];
+
+                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                        simdgroup_multiply_accumulate(mc[rt][t], ma, mb[rt][s], mc[rt][t]);
+                    }
+                }
+            }
+        }
+    }
+
+    float acc[RT][NT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            acc[rt][t][0] = mc[rt][t].thread_elements()[0];
+            acc[rt][t][1] = mc[rt][t].thread_elements()[1];
+        }
+    }
+
+    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+}
+
+#define MUL_MV_MMA_GEN_K(tname, bq, nl, deq, deq_h4) \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<1, 1, bq, nl, deq, deq_h4>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<2, 1, bq, nl, deq, deq_h4>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<4, 1, bq, nl, deq, deq_h4>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<1, 2, bq, nl, deq, deq_h4>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<2, 2, bq, nl, deq, deq_h4>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen_k<4, 2, bq, nl, deq, deq_h4>;
+
 #define MUL_MV_MMA_GEN(tname, bq, nl, deq) \
 template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, bq, nl, deq>; \
 template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, bq, nl, deq>; \
@@ -816,9 +944,9 @@ MUL_MV_MMA_GEN("f16",  half4x4,    1,     dequantize_f16)
 MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
 MUL_MV_MMA_GEN("q5_0",     block_q5_0, 2,     dequantize_q5_0)
 MUL_MV_MMA_GEN("q5_1",     block_q5_1, 2,     dequantize_q5_1)
-MUL_MV_MMA_GEN("q4_K",     block_q4_K, QK_NL, dequantize_q4_K_x16)
-MUL_MV_MMA_GEN("q5_K_gen", block_q5_K, QK_NL, dequantize_q5_K_x16)
-MUL_MV_MMA_GEN("q6_K",     block_q6_K, QK_NL, dequantize_q6_K_x16)
+MUL_MV_MMA_GEN_K("q4_K",     block_q4_K, QK_NL, dequantize_q4_K_x16, dequantize_q4_K_x16_h4)
+MUL_MV_MMA_GEN_K("q5_K_gen", block_q5_K, QK_NL, dequantize_q5_K_x16, dequantize_q5_K_x16_h4)
+MUL_MV_MMA_GEN_K("q6_K",     block_q6_K, QK_NL, dequantize_q6_K_x16, dequantize_q6_K_x16_h4)
 
 #if defined(GGML_METAL_HAS_BF16)
 MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
@@ -841,3 +969,4 @@ MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
 MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
 
 #undef MUL_MV_MMA_GEN
+#undef MUL_MV_MMA_GEN_K

@@ -4581,7 +4581,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             // 1. Group active (slot, tok) pairs by expert id (max 4 pairs per group)
             {
-                auto p_map = ggml_metal_library_get_pipeline_mul_mv_id_group_map(lib);
+                auto p_map = ggml_metal_library_get_pipeline_mul_mv_id_group_map(lib, 4);
                 ggml_metal_kargs_mul_mv_id_group_map margs = {
                     /*.nei0 =*/ ne20,
                     /*.nei1 =*/ ne21,

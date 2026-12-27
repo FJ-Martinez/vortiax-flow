@@ -638,6 +638,38 @@ void dequantize_q6_K_x16(device const block_q6_K * xb, short il, thread type4x4 
     for (short i = 0; i < 4; ++i) { reg[i] = dl * float4(as_type<uchar4>(q[i])) - ml; }
 }
 
+// Vortiax: native half4x4 x16 K-quant dequantizers for FP16-MMA (8 regs, FP16 FMA, zero float->half casts)
+void dequantize_q4_K_x16_h4(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+    const short sub = il & 3;
+    const uint4 q = (*(device const uint4 *) (xb->qs + 32*(il >> 2) + 16*(il & 1)) >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+    const uchar2 sc = get_scale_min_k4_just2((il >> 2)*2, sub >> 1, xb->scales);
+    const half hdl  = (half) (float(xb->d)    * sc[0]);
+    const half hnml = (half) (-float(xb->dmin) * sc[1]);
+    FOR_UNROLL (short i = 0; i < 4; ++i) { reg[i] = fma(hdl, half4(as_type<uchar4>(q[i])), hnml); }
+}
+void dequantize_q5_K_x16_h4(device const block_q5_K * xb, short il, thread half4x4 & reg) {
+    const short sub = il & 3;
+    const uint4 lo = (*(device const uint4 *) (xb->qs + 32*(il >> 2) + 16*(il & 1)) >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+    const uint4 hi = (*(device const uint4 *) (xb->qh + 16*(il & 1)) >> (il >> 1)) & 0x01010101u;
+    const uint4 q  = lo | (hi << 4);
+    const uchar2 sc = get_scale_min_k4_just2((il >> 2)*2, sub >> 1, xb->scales);
+    const half hdl  = (half) (float(xb->d)    * sc[0]);
+    const half hnml = (half) (-float(xb->dmin) * sc[1]);
+    FOR_UNROLL (short i = 0; i < 4; ++i) { reg[i] = fma(hdl, half4(as_type<uchar4>(q[i])), hnml); }
+}
+void dequantize_q6_K_x16_h4(device const block_q6_K * xb, short il, thread half4x4 & reg) {
+    device const packed_ushort4 * pl = (device const packed_ushort4 *) (xb->ql + 64*(il >> 3) + 32*((il >> 1) & 1) + 16*(il & 1));
+    device const packed_ushort4 * ph = (device const packed_ushort4 *) (xb->qh + 32*(il >> 3) + 16*(il & 1));
+    const short sub = (il >> 1) & 3;
+    const uint4 l = uint4(as_type<uint2>(ushort4(pl[0])), as_type<uint2>(ushort4(pl[1])));
+    const uint4 h = uint4(as_type<uint2>(ushort4(ph[0])), as_type<uint2>(ushort4(ph[1])));
+    const uint4 q = ((l >> (sub >= 2 ? 4 : 0)) & 0x0F0F0F0Fu) | (((h >> (2*sub)) & 0x03030303u) << 4);
+    const float dl = float(xb->d) * float(xb->scales[il]);
+    const half hdl  = (half) dl;
+    const half hnml = (half) (-dl * 32.f);
+    FOR_UNROLL (short i = 0; i < 4; ++i) { reg[i] = fma(hdl, half4(as_type<uchar4>(q[i])), hnml); }
+}
+
 static inline void dequantize_q6_K_h4(device const block_q6_K *xb, short il, thread half4x4 & reg) {
     const float dl = float(xb->d) * float(xb->scales[(il & 1) + 2 * (il >> 1)]);
     const half hdl  = (half) dl;
