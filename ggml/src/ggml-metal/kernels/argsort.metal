@@ -19,6 +19,15 @@ typedef void (argsort_t)(
         ushort3   ntg[[threads_per_threadgroup]]);
 
 template<ggml_sort_order order>
+static inline bool argsort_should_swap(int32_t idx_lo, float val_lo, int32_t idx_hi, float val_hi, int32_t ne00, bool dir_asc) {
+    if (dir_asc) {
+        return idx_lo >= ne00 || (idx_hi < ne00 && (order == GGML_SORT_ORDER_ASC ? val_lo > val_hi : val_lo < val_hi));
+    } else {
+        return idx_hi >= ne00 || (idx_lo < ne00 && (order == GGML_SORT_ORDER_ASC ? val_lo < val_hi : val_lo > val_hi));
+    }
+}
+
+template<ggml_sort_order order>
 kernel void kernel_argsort_f32_i32(
         constant   ggml_metal_kargs_argsort & args,
         device   const char * src0,
@@ -38,34 +47,71 @@ kernel void kernel_argsort_f32_i32(
 
     device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
 
-    // initialize indices
-    shmem_i32[col] = i00 + col;
+    threadgroup int32_t * shmem_idx = shmem_i32;
+    threadgroup float   * shmem_val = (threadgroup float *) (shmem_i32 + ntg.x);
 
+    // Vortiax: cache values alongside indices in threadgroup memory (eliminates indirect device loads)
+    // and execute j <= 16 stages in registers via simd_shuffle_xor (45 -> 10 barriers for 512 elements).
+    int32_t my_idx = i00 + col;
+    float   my_val = (my_idx < args.ne00) ? src0_row[my_idx] : 0.0f;
+
+    if (ntg.x >= 32) {
+        for (int k = 2; k <= ntg.x; k *= 2) {
+            const bool dir_asc = (col & k) == 0;
+            for (int j = k / 2; j >= 32; j /= 2) {
+                shmem_idx[col] = my_idx;
+                shmem_val[col] = my_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int ixj = col ^ j;
+                const int32_t o_idx = shmem_idx[ixj];
+                const float   o_val = shmem_val[ixj];
+                if (ixj > col) {
+                    if (argsort_should_swap<order>(my_idx, my_val, o_idx, o_val, args.ne00, dir_asc)) {
+                        my_idx = o_idx; my_val = o_val;
+                    }
+                } else {
+                    if (argsort_should_swap<order>(o_idx, o_val, my_idx, my_val, args.ne00, dir_asc)) {
+                        my_idx = o_idx; my_val = o_val;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int j = min(k / 2, 16); j > 0; j /= 2) {
+                const int ixj = col ^ j;
+                const int32_t o_idx = simd_shuffle_xor(my_idx, (ushort) j);
+                const float   o_val = simd_shuffle_xor(my_val, (ushort) j);
+                if (ixj > col) {
+                    if (argsort_should_swap<order>(my_idx, my_val, o_idx, o_val, args.ne00, dir_asc)) {
+                        my_idx = o_idx; my_val = o_val;
+                    }
+                } else {
+                    if (argsort_should_swap<order>(o_idx, o_val, my_idx, my_val, args.ne00, dir_asc)) {
+                        my_idx = o_idx; my_val = o_val;
+                    }
+                }
+            }
+        }
+        const int64_t i0 = ib*args.top_k;
+        if (i0 + col < args.ne0 && col < args.top_k) {
+            dst += i0 + args.ne0*i01 + args.ne0*args.ne1*i02 + args.ne0*args.ne1*args.ne2*i03;
+            dst[col] = my_idx;
+        }
+        return;
+    }
+
+    shmem_idx[col] = my_idx;
+    shmem_val[col] = my_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int k = 2; k <= ntg.x; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
-            int ixj = col ^ j;
+            const int ixj = col ^ j;
             if (ixj > col) {
-                if ((col & k) == 0) {
-                    if (shmem_i32[col] >= args.ne00 ||
-                       (shmem_i32[ixj] <  args.ne00 && (order == GGML_SORT_ORDER_ASC ?
-                            src0_row[shmem_i32[col]] > src0_row[shmem_i32[ixj]] :
-                            src0_row[shmem_i32[col]] < src0_row[shmem_i32[ixj]]))
-                    ) {
-                        SWAP(shmem_i32[col], shmem_i32[ixj]);
-                    }
-                } else {
-                    if (shmem_i32[ixj] >= args.ne00 ||
-                       (shmem_i32[col] <  args.ne00 && (order == GGML_SORT_ORDER_ASC ?
-                            src0_row[shmem_i32[col]] < src0_row[shmem_i32[ixj]] :
-                            src0_row[shmem_i32[col]] > src0_row[shmem_i32[ixj]]))
-                    ) {
-                        SWAP(shmem_i32[col], shmem_i32[ixj]);
-                    }
+                if (argsort_should_swap<order>(shmem_idx[col], shmem_val[col], shmem_idx[ixj], shmem_val[ixj], args.ne00, (col & k) == 0)) {
+                    SWAP(shmem_idx[col], shmem_idx[ixj]);
+                    SWAP(shmem_val[col], shmem_val[ixj]);
                 }
             }
-
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -76,7 +122,7 @@ kernel void kernel_argsort_f32_i32(
     if (i0 + col < args.ne0 && col < args.top_k) {
         dst += i0 + args.ne0*i01 + args.ne0*args.ne1*i02 + args.ne0*args.ne1*args.ne2*i03;
 
-        dst[col] = shmem_i32[col];
+        dst[col] = shmem_idx[col];
     }
 }
 

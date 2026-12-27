@@ -7946,7 +7946,8 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
 
     // Metal kernels require the buffer size to be multiple of 16 bytes
     // https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/1443142-setthreadgroupmemorylength
-    const size_t smem = GGML_PAD(nth*sizeof(int32_t), 16);
+    // Vortiax: cache both indices (int32) and values (float) in threadgroup memory to eliminate indirect device reads
+    const size_t smem = GGML_PAD(nth*(sizeof(int32_t) + sizeof(float)), 16);
 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
