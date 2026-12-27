@@ -8082,7 +8082,8 @@ static void ggml_metal_op_top_k_bitonic(ggml_metal_op_t ctx, int idx) {
     // blocks per row
     const int npr = (ne00 + nth - 1)/nth;
 
-    const size_t smem = GGML_PAD(nth*sizeof(int32_t), 16);
+    // indices (int32) and values (float), as in ggml_metal_op_argsort: the same kernel
+    const size_t smem = GGML_PAD(nth*(sizeof(int32_t) + sizeof(float)), 16);
 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
