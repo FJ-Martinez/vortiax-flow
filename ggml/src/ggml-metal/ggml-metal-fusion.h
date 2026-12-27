@@ -51,6 +51,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_AMAX_DIV,      // ABS + POOL_1D max + SCALE/LOG/CEIL/CLAMP/EXP + DIV (max-abs rescale of the expert down input)
     GGML_METAL_FUSION_MMID_SWIGLU,   // MUL_MAT_ID (merged gate+up) + VIEW + VIEW + GLU (SWIGLU)
     GGML_METAL_FUSION_MMID_REDUCE,   // MUL_MAT_ID (down) + MUL(probs) + VIEWx8 + ADDx7 (atomic weighted reduction)
+    GGML_METAL_FUSION_MMID_RELU_CLAMP_SQR, // MUL_MAT_ID (IQ2/IQ1 split8 up) + SCALE + TANH + SCALE + RELU + SQR
     GGML_METAL_FUSION_HC_POST_NORM,     // DSV4_HC_POST (nocomb) + RMS_NORM + MUL (updates residual & produces normed streams)
     GGML_METAL_FUSION_HC_POST_NORM_F16, // DSV4_HC_POST (nocomb) + RMS_NORM + MUL + CPY(F16) (normed streams directly in F16)
     GGML_METAL_FUSION_HC_UP_PRE,        // MUL_MAT (q4_K hc_up) + RESHAPE(s) + DSV4_HC_PRE (gated)

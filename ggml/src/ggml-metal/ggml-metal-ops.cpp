@@ -3065,9 +3065,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
     };
 
+    const int S_v_st = (int) op->src[5]->ne[1];
     const int v_act_param = ggml_get_op_params_i32(op, 3);
-    // Only narrow the row grid when state writes are fused directly into the zero-initialized recurrent cache
-    const int v_active = (nb_out > 0 && v_act_param > 0 && v_act_param <= ne20 && (v_act_param % 32) == 0) ? v_act_param : ne20;
+    // When state is rectangular (S_v_st < ne20), only S_v_st rows exist in state (both fused and unfused).
+    const int v_active = (S_v_st < ne20 && (S_v_st % 32) == 0) ? S_v_st
+        : (nb_out > 0 && v_act_param > 0 && v_act_param <= ne20 && (v_act_param % 32) == 0) ? v_act_param : ne20;
 
     if (ggml_metal_op_gdn_use_2pass(op)) {
         const int64_t K = ggml_get_op_params_i32(op, 0);
@@ -4575,7 +4577,26 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         const bool grp_type_ok = (grp_mode >= 1 && is_split8) ||
                                  (grp_mode == 2 && !is_split8 && (t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S)) ||
                                  (grp_mode >= 3 && !is_split8);
-        if (iq_vec_ok && grp_type_ok && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128) {
+        const bool use_grp  = iq_vec_ok && grp_type_ok && ne21 >= 2 && ne21 <= 8 && ne20 * ne21 <= 128;
+        const bool fast_type_ok = is_split8 || t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S;
+        const bool use_fast = !use_grp && iq_vec_ok && (fast_mode >= 2 || (fast_mode == 1 && fast_type_ok));
+
+        int   n_fuse_rcs = 1;
+        float act_scale0 = 0.0f;
+        float act_scale1 = 0.0f;
+        ggml_metal_buffer_id bid_out = bid_dst;
+        if ((use_grp || use_fast) && is_split8 && ctx->use_fusion()) {
+            const int n = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MMID_RELU_CLAMP_SQR);
+            if (n == 6) {
+                ggml_metal_op_fused_check(ctx, idx, 6);
+                n_fuse_rcs = 6;
+                act_scale0 = ggml_get_op_params_f32(ctx->node(idx + 1), 0);
+                act_scale1 = ggml_get_op_params_f32(ctx->node(idx + 3), 0);
+                bid_out    = ggml_metal_get_buffer_id(ctx->node(idx + 5));
+            }
+        }
+
+        if (use_grp) {
             ggml_metal_buffer_id bid_grp = bid_dst;
             bid_grp.offs += GGML_PAD(ggml_nbytes(op), 16);
 
@@ -4598,7 +4619,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             // 2. Vectorized grouped IQ2/IQ1 mat-vec reading & dequantizing each shared expert once
             {
-                auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_grouped(lib, op);
+                auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_grouped(lib, op, n_fuse_rcs == 6);
                 const int nr0 = pipeline.nr0;
                 const int nsg = pipeline.nsg;
 
@@ -4623,23 +4644,24 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     /*.ne1  =*/ ne1,
                     /*.nb1  =*/ nb1,
                     /*.nr0  =*/ nr0,
+                    /*.act_scale0 =*/ act_scale0,
+                    /*.act_scale1 =*/ act_scale1,
                 };
 
                 ggml_metal_encoder_set_pipeline(enc, pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
                 ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
                 ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
-                ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+                ggml_metal_encoder_set_buffer  (enc, bid_out,  3);
                 ggml_metal_encoder_set_buffer  (enc, bid_grp,  4);
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
                 ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 * nsg - 1) / (nr0 * nsg), 1, ne20 * ne21, 32, nsg, 1);
             }
-            return 1;
+            return n_fuse_rcs;
         }
 
-        const bool fast_type_ok = is_split8 || t0 == GGML_TYPE_IQ1_S || t0 == GGML_TYPE_IQ2_S;
-        if (iq_vec_ok && (fast_mode >= 2 || (fast_mode == 1 && fast_type_ok))) {
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_fast(lib, op);
+        if (use_fast) {
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_fast(lib, op, n_fuse_rcs == 6);
             const int nr0 = pipeline.nr0;
             const int nsg = pipeline.nsg;
 
@@ -4664,17 +4686,19 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 /*.ne1  =*/ ne1,
                 /*.nb1  =*/ nb1,
                 /*.nr0  =*/ nr0,
+                /*.act_scale0 =*/ act_scale0,
+                /*.act_scale1 =*/ act_scale1,
             };
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
-            ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+            ggml_metal_encoder_set_buffer  (enc, bid_out,  3);
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 4);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 * nsg - 1) / (nr0 * nsg), 1, ne20 * ne21, 32, nsg, 1);
-            return 1;
+            return n_fuse_rcs;
         }
 
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
@@ -4706,6 +4730,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.nb1  =*/ nb1,
             /*.nr0  =*/ nr0,
+            /*.act_scale0 =*/ 0.0f,
+            /*.act_scale1 =*/ 0.0f,
         };
 
         if (ggml_is_quantized(op->src[0]->type)) {

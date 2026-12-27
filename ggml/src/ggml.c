@@ -6902,13 +6902,15 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
     GGML_ASSERT(beta->ne[0] == 1);
 
-    // state holds the initial state s0 only: [S_v, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
+    // state holds the initial state s0 only: [S_k, S_v_st, H, n_seqs] where S_k = S_v and S_v_st <= S_v (rectangular
+    // DeltaProduct state when active value dim < key dim). K (snapshot slot count) is an op param.
+    const int64_t S_v_st = state->ne[1];
     GGML_ASSERT(state->ne[0] == S_v);
-    GGML_ASSERT(state->ne[1] == S_v);
+    GGML_ASSERT(S_v_st > 0 && S_v_st <= S_v);
     GGML_ASSERT(state->ne[2] == H);
     GGML_ASSERT(state->ne[3] == n_seqs);
     GGML_ASSERT(K >= 1);
-    const int64_t state_rows = K * S_v * n_seqs;
+    const int64_t state_rows = K * S_v_st * n_seqs;
     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 

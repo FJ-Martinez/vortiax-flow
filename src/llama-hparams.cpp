@@ -274,7 +274,8 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        // Rectangular DeltaProduct state [S_k=ssm_d_state, S_v=ssm_d_inner/ssm_n_group, H=ssm_n_group]
+        return ssm_d_state * ssm_d_inner;
     }
 
     // corresponds to Mamba's ssm_states size

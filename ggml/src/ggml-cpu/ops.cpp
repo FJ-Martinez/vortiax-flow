@@ -11573,6 +11573,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     ggml_tensor * src_state = dst->src[5];
 
     const int64_t S_v      = src_v->ne[0];
+    const int64_t S_v_st   = src_state->ne[1];
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
@@ -11625,10 +11626,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     float * qkv_rows    = convert_qkv ? (delta + S_v + (state_work ? S_v * S_v : 0)) : nullptr;
 
     // output layout: [attn_scores | new_states]
-    // attn_scores: S_v * H * n_tokens * n_seqs    floats
-    // new_states:  S_v * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
+    // attn_scores: S_v * H * n_tokens * n_seqs       floats
+    // new_states:  S_v * S_v_st * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
-    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
+    const int64_t state_size_per_snap = S_v * S_v_st * H * n_seqs;
     float * attn_out_base  = (float *)dst->data;
     float * state_out_base = (float *)dst->data + attn_score_elems;
 
@@ -11658,12 +11659,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // For K>1, work in scratch and copy out per-token when the slot is in range.
         float * s_out = (K > 1 || keep)
             ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+            : state_out_base + (iv3 * H + iv1) * S_v * S_v_st;
 
         // copy input state into the working buffer and operate in-place
-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        // state layout [S_v, S_v_st, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
+        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v_st;
+        memcpy(s_out, s_in, S_v * S_v_st * sizeof(float));
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
@@ -11683,27 +11684,27 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     for (int64_t i = 0; i < S_v; ++i) {
                         delta[i] = expf(g_d[i]);
                     }
-                    for (int64_t j = 0; j < S_v; ++j) {
+                    for (int64_t j = 0; j < S_v_st; ++j) {
                         ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
                     }
                 } else {
-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+                    ggml_vec_scale_f32(S_v * S_v_st, s_out, expf(g_d[0]));
                 }
 
-                for (int64_t j = 0; j < S_v; ++j) {
+                for (int64_t j = 0; j < S_v_st; ++j) {
                     float sum = 0.0f;
                     ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
                     delta[j] = (v_d[j] - sum) * beta_val;
                 }
 
-                for (int64_t j = 0; j < S_v; ++j) {
+                for (int64_t j = 0; j < S_v_st; ++j) {
                     ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
                 }
             }
 
             // the committed state, the new tokens go on in the scratch
             if (keep) {
-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v_st, s_out, S_v * S_v_st * sizeof(float));
             }
         }
 
@@ -11745,30 +11746,33 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     delta[i] = expf(g_d[i]);
                 }
                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
-                for (int64_t j = 0; j < S_v; ++j) {
+                for (int64_t j = 0; j < S_v_st; ++j) {
                     ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
                 }
             } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+                ggml_vec_scale_f32(S_v * S_v_st, s_out, expf(g_d[0]));
             }
 
             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = 0; j < S_v_st; ++j) {
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
                 delta[j] = (v_d[j] - sum) * beta_val;
             }
 
             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = 0; j < S_v_st; ++j) {
                 ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
             }
 
             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = 0; j < S_v_st; ++j) {
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                 attn_data[j] = sum * scale;
+            }
+            if (S_v_st < S_v) {
+                memset(attn_data + S_v_st, 0, (S_v - S_v_st) * sizeof(float));
             }
 
             attn_data += S_v * H; // advance to next token
@@ -11777,8 +11781,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 const int64_t target_slot = n_tokens - 1 - t;
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
-                                     (iv3 * H + iv1) * S_v * S_v;
-                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
+                                     (iv3 * H + iv1) * S_v * S_v_st;
+                    memcpy(curr_state_o, s_out, S_v * S_v_st * sizeof(float));
                 }
             }
         }

@@ -229,6 +229,7 @@ constant short FC_shortlist_nc_raw  [[function_constant(FC_MUL_MV + 11)]];
 constant bool  FC_mul_mv_tg_lut_raw [[function_constant(FC_MUL_MV + 12)]];
 constant bool  FC_mul_mv_f16y_raw   [[function_constant(FC_MUL_MV + 13)]];
 constant short FC_mul_mv_group_max_c [[function_constant(FC_MUL_MV + 14)]];
+constant bool  FC_mul_mv_relu_clamp_sqr [[function_constant(FC_MUL_MV + 15)]];
 constant short FC_shortlist_nc  = is_function_constant_defined(FC_shortlist_nc_raw)  ? FC_shortlist_nc_raw  : 1;
 
 template<typename block_q_type, short NR0, typename args_t>
@@ -5774,8 +5775,17 @@ inline void mul_mv_id_vec_run_split8(
                 tot += simd_shuffle_down(tot, 2);
                 tot += simd_shuffle_down(tot, 1);
                 if (ix == 0 && cur_row < args.ne01) {
+                    float val = tot * Traits::final_scale;
+                    if (FC_mul_mv_relu_clamp_sqr) {
+                        if (val <= 0.0f) {
+                            val = 0.0f;
+                        } else {
+                            float t = args.act_scale1 * precise::tanh(args.act_scale0 * val);
+                            val = t * t;
+                        }
+                    }
                     const uint64_t dst_off = ((uint64_t) slot_arr[c] * args.ne0 + (uint64_t) tok_arr[c] * args.ne1 * args.ne0) * sizeof(float);
-                    ((device float *) (dst + dst_off))[cur_row] = tot * Traits::final_scale;
+                    ((device float *) (dst + dst_off))[cur_row] = val;
                 }
             }
         }
@@ -5819,8 +5829,17 @@ inline void mul_mv_id_vec_run_split8(
                 tot += simd_shuffle_down(tot, 2);
                 tot += simd_shuffle_down(tot, 1);
                 if (ix == 0 && cur_row < args.ne01) {
+                    float val = tot * Traits::final_scale;
+                    if (FC_mul_mv_relu_clamp_sqr) {
+                        if (val <= 0.0f) {
+                            val = 0.0f;
+                        } else {
+                            float t = args.act_scale1 * precise::tanh(args.act_scale0 * val);
+                            val = t * t;
+                        }
+                    }
                     const uint64_t dst_off = ((uint64_t) slot_arr[c] * args.ne0 + (uint64_t) tok_arr[c] * args.ne1 * args.ne0) * sizeof(float);
-                    ((device float *) (dst + dst_off))[cur_row] = tot * Traits::final_scale;
+                    ((device float *) (dst + dst_off))[cur_row] = val;
                 }
             }
         }

@@ -5,6 +5,7 @@ constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
 constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
 constant short FC_gated_delta_net_r    [[function_constant(FC_GATED_DELTA_NET + 4)]];
+constant short FC_gated_delta_net_svst [[function_constant(FC_GATED_DELTA_NET + 5)]];
 
 #if 1
 template<short NSG>
@@ -25,26 +26,27 @@ kernel void kernel_gated_delta_net_impl(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
-#define S_v FC_gated_delta_net_ne20
-#define G   FC_gated_delta_net_ne30
-#define K   FC_gated_delta_net_K
-#define R   FC_gated_delta_net_r
+#define S_v   FC_gated_delta_net_ne20
+#define S_vst FC_gated_delta_net_svst
+#define G     FC_gated_delta_net_ne30
+#define K     FC_gated_delta_net_K
+#define R     FC_gated_delta_net_r
 
     const uint tx = tpitg.x;
     const uint ty = tpitg.y;
 
     const uint i23 = tgpig.z; // B (n_seqs)
     const uint i21 = tgpig.y; // H (head)
-    const uint i20 = tgpig.x*NSG + ty; // row within S_v
+    const uint i20 = tgpig.x*NSG + ty; // row within S_vst
 
     const uint i01 = i21 % args.ne01;
     const uint i11 = i21 % args.ne11;
 
     const float scale = 1.0f / sqrt((float)S_v);
 
-    // input state layout [S_v, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
+    // input state layout [S_v, S_vst, H, n_seqs] (s0 only): per-seq stride is H*S_v*S_vst.
     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
-    const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+    const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_vst + i20*S_v;
     device const float * s_ptr = (device const float *) (s) + state_in_base;
 
     float ls[NSG];
@@ -68,10 +70,10 @@ kernel void kernel_gated_delta_net_impl(
 
     // output state base offset: after attention scores
     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
-    // output state per-slot size: S_v * S_v * H * n_seqs
-    const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
+    // output state per-slot size: S_v * S_vst * H * n_seqs
+    const uint state_size_per_snap = S_v * S_vst * args.ne21 * args.ne23;
     // per-(seq,head) offset within a slot
-    const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+    const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_vst + i20*S_v;
 
     // when fused with the cache cpy, write the snapshots straight into the cache buffer using
     // the slot stride; otherwise append them after the attn scores (nb_out == 0)
@@ -235,6 +237,7 @@ kernel void kernel_gated_delta_net_impl(
     }
 
 #undef S_v
+#undef S_vst
 #undef G
 #undef K
 #undef R
@@ -348,6 +351,7 @@ kernel void kernel_gated_delta_net_impl(
     }
 
 #undef S_v
+#undef S_vst
 #undef G
 }
 
@@ -420,11 +424,11 @@ kernel void kernel_gated_delta_net_chunk_impl(
     device float * dst_attn = (device float *) (dst) + (i23*T*H + h)*SV;
 
     const uint attn_size           = T*H*SV*args.ne23;
-    const uint state_size_per_snap = SV*SV*H*args.ne23;
+    const uint state_size_per_snap = SV*FC_gated_delta_net_svst*H*args.ne23;
     const bool fused               = args.nb_out > 0;
     device float * state_out       = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
     const uint slot_stride         = fused ? (uint) args.nb_out : state_size_per_snap;
-    const uint state_base          = (i23*H + h)*SV*SV;   // + v*SV + k
+    const uint state_base          = (i23*H + h)*SV*FC_gated_delta_net_svst;   // + v*SV + k
     device float * scratch         = state_out + state_base;   // slot 0 slice of this threadgroup: rows v0 .. v0+32
 
     const uint k_off = (uint) tiisg*4;
@@ -725,11 +729,11 @@ kernel void kernel_gated_delta_net_chunk16v1_f32(
     device float * dst_attn = (device float *) (dst) + (i23*T*H + h)*SV;
 
     const uint attn_size           = T*H*SV*args.ne23;
-    const uint state_size_per_snap = SV*SV*H*args.ne23;
+    const uint state_size_per_snap = SV*FC_gated_delta_net_svst*H*args.ne23;
     const bool fused               = args.nb_out > 0;
     device float * state_out       = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
     const uint slot_stride         = fused ? (uint) args.nb_out : state_size_per_snap;
-    const uint state_base          = (i23*H + h)*SV*SV;   // + v*SV + k
+    const uint state_base          = (i23*H + h)*SV*FC_gated_delta_net_svst;   // + v*SV + k
     device float * scratch         = state_out + state_base;   // slot 0 slice of this threadgroup: rows v0 .. v0+32
 
     const uint k_off = (uint) tiisg*4;
@@ -1133,11 +1137,11 @@ kernel void kernel_gated_delta_net_chunk16_recur_f32(
     device float * dst_attn = (device float *) (dst) + (i23 * T * H + h) * SV;
 
     const uint attn_size           = T * H * SV * args.ne23;
-    const uint state_size_per_snap = SV * SV * H * args.ne23;
+    const uint state_size_per_snap = SV * FC_gated_delta_net_svst * H * args.ne23;
     const bool fused               = args.nb_out > 0;
     device float * state_out       = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
     const uint slot_stride         = fused ? (uint) args.nb_out : state_size_per_snap;
-    const uint state_base          = (i23 * H + h) * SV * SV;
+    const uint state_base          = (i23 * H + h) * SV * FC_gated_delta_net_svst;
     device float * scratch         = state_out + state_base;
 
     const uint k_off    = (uint) tiisg * 4;

@@ -2888,7 +2888,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // routers of the two-layers-ahead prediction (LLAMA_MOE_STREAM_AHEAD2): only the full-attention layers, fitted
     //   offline on the state two layers earlier (same file format as LLAMA_MOE_PRED_ROUTER_FILE, layer index = TARGET
     //   layer, from LLAMA_MOE_PRED_ROUTER2_FILE); without data a layer keeps a plain f16 copy of its router
-    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 && !pimpl->moe_stream->pred_cpu) {
+    const bool nemochonk_n2_off = arch == LLM_ARCH_NEMOCHONK &&
+        ([] { const char * v = getenv("VX_NEMOCHONK_N2"); return v == nullptr || atoi(v) == 0; }());
+    if (pimpl->moe_stream && !ml.no_alloc && pimpl->moe_stream->ahead2_k > 0 && !pimpl->moe_stream->pred_cpu && !nemochonk_n2_off) {
         // same format as the one-layer-ahead copy (LLAMA_MOE_PRED_ROUTER: f16 by default)
         const char * env2 = getenv("LLAMA_MOE_PRED_ROUTER");
         const std::string fmt2 = env2 ? env2 : "f16";
@@ -3387,7 +3389,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (pimpl->moe_stream && !ml.no_alloc) {
         if (const char * path = getenv("LLAMA_MOE_PRED_REUSE_FILE")) {
             const char * envr = getenv("LLAMA_MOE_PRED_ROUTER");
-            const ggml_type typer = envr && std::string(envr) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const ggml_type typer = llama_moe_pred_type("REUSE", envr && std::string(envr) == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
             FILE * f = ml.pred_fopen(path, "reuse");
             int32_t hdr[4] = {0, 0, 0, 0};
             // n_embd + 1 columns: the last one is a bias (kept on the host, see llama_moe_stream::pred_reuse_bias)
@@ -3450,7 +3452,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 pimpl->moe_stream->pred_reuse_ctx.reset(rctx);
                 pimpl->moe_stream->pred_reuse_buf.reset(rbuf);
-                pimpl->moe_stream->pred_reuse_src = std::move(rows);   // for stacking in the fused prediction (f16, not requantized)
+                if (pimpl->moe_stream->fused_pred) {
+                    pimpl->moe_stream->pred_reuse_src = std::move(rows);   // for stacking in the fused prediction (f16, not requantized)
+                }
                 LLAMA_LOG_INFO("%s: MoE reuse prediction for the eviction: %d layers in %s, %.1f MiB\n", __func__, n_loaded,
                         ggml_type_name(typer), ggml_backend_buffer_get_size(rbuf) / 1048576.0);
             }

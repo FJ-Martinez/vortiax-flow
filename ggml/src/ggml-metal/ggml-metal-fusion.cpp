@@ -272,13 +272,14 @@ static bool ggml_metal_fusion_check_gdn_cache(
     }
 
     const int64_t S_v      = gdn->src[2]->ne[0];
+    const int64_t S_v_st   = gdn->src[5]->ne[1];
     const int64_t H        = gdn->src[2]->ne[1];
     const int64_t n_tokens = gdn->src[2]->ne[2];
     const int64_t n_seqs   = gdn->src[2]->ne[3];
     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
 
-    const int64_t D         = S_v * S_v * H;
+    const int64_t D         = S_v * S_v_st * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
@@ -1151,6 +1152,91 @@ static bool ggml_metal_fusion_check_moe_reduce_exact(
 static const std::vector<ggml_op> ops_relu_clamp_sqr = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR
 };
+
+static const std::vector<ggml_op> ops_mmid_relu_clamp_sqr = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR
+};
+
+static bool ggml_metal_fusion_check_mmid_relu_clamp_sqr(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (!ggml_metal_fusion_small_enabled(1)) {
+        return false;
+    }
+    const ggml_tensor * mmid = nodes[0];
+    if (mmid->op != GGML_OP_MUL_MAT_ID || ggml_get_src_scale(mmid, 0) != nullptr || mmid->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_type t0 = mmid->src[0]->type;
+    if (t0 != GGML_TYPE_IQ2_XXS && t0 != GGML_TYPE_IQ2_XS && t0 != GGML_TYPE_IQ2_S && t0 != GGML_TYPE_IQ1_S) {
+        return false;
+    }
+    if (mmid->src[1]->type != GGML_TYPE_F32 || mmid->src[2]->type != GGML_TYPE_I32 ||
+        ggml_is_transposed(mmid->src[0]) || ggml_is_transposed(mmid->src[1]) ||
+        !ggml_is_contiguous_rows(mmid->src[0]) || !ggml_is_contiguous(mmid)) {
+        return false;
+    }
+    const int64_t ne00 = mmid->src[0]->ne[0];
+    const int64_t ne20 = mmid->src[2]->ne[0];
+    const int64_t ne21 = mmid->src[2]->ne[1];
+    const int nb32 = (int) (ne00 / 32);
+    if ((ne00 % 256) != 0 || !(nb32 < 32 && (nb32 % 8) == 0) ||
+        mmid->src[1]->nb[0] != sizeof(float) || (mmid->src[1]->nb[1] % 16) != 0 || (mmid->src[1]->nb[2] % 16) != 0 ||
+        ne21 < 1 || ne21 > 8 || ne20 * ne21 > 128) {
+        return false;
+    }
+    if (ggml_metal_op_mul_mat_id_use_mm(mmid, true)) {
+        return false;
+    }
+    const bool path_ok = (ne21 >= 2 && ggml_metal_mmid_group() >= 1) || (ggml_metal_iq2_fast() >= 1);
+    if (!path_ok) {
+        return false;
+    }
+    if (ggml_get_unary_op(nodes[2]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nodes[4]) != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+    for (int i = 1; i < 6; ++i) {
+        if (nodes[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(nodes[i]) || !ggml_are_same_shape(nodes[i], mmid) ||
+            nodes[i]->src[0] != nodes[i - 1]) {
+            return false;
+        }
+    }
+    const float s0 = ggml_get_op_params_f32(nodes[1], 0);
+    const float b0 = ggml_get_op_params_f32(nodes[1], 1);
+    const float s1 = ggml_get_op_params_f32(nodes[3], 0);
+    const float b1 = ggml_get_op_params_f32(nodes[3], 1);
+    if (b0 != 0.0f || b1 != 0.0f || !(s0 > 0.0f) || !(s1 > 0.0f)) {
+        return false;
+    }
+    const int outputs[1] = { node_idxs[idx + 5] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 6, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_tensor * dst = nodes[5];
+        if (!mmid->data || !dst->data || !mmid->buffer || !dst->buffer || !mmid->src[1]->data) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(dst, mmid->src[1]) || ggml_metal_fusion_overlap(dst, mmid->src[2])) {
+            return false;
+        }
+        // dst may alias mmid in-place, but must not overlap mmid's extra grouping scratch tail
+        if (mmid->buffer == dst->buffer) {
+            const int64_t tail_start = (int64_t) mmid->data + (int64_t) GGML_PAD(ggml_nbytes(mmid), 16);
+            const int64_t m_end      = (int64_t) mmid->data + (int64_t) ggml_backend_buft_get_alloc_size(mmid->buffer->buft, mmid);
+            const int64_t d_start    = (int64_t) dst->data;
+            const int64_t d_end      = d_start + (int64_t) ggml_nbytes(dst);
+            if (tail_start < m_end && d_start < m_end && tail_start < d_end) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 static bool ggml_metal_fusion_check_relu_clamp_sqr(
         const ggml_metal_fusion       * fusion,
@@ -2033,6 +2119,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_NORM,      ops_fused_add_norm_2,    {1},    true,  ggml_metal_fusion_check_fused_add_norm },
     { GGML_METAL_FUSION_MMID_SWIGLU,      ops_mmid_swiglu,          {},     true,  ggml_metal_fusion_check_mmid_swiglu },
     { GGML_METAL_FUSION_MMID_REDUCE,      ops_mmid_reduce_8,        {},     true,  ggml_metal_fusion_check_mmid_reduce },
+    { GGML_METAL_FUSION_MMID_RELU_CLAMP_SQR, ops_mmid_relu_clamp_sqr, {},   true,  ggml_metal_fusion_check_mmid_relu_clamp_sqr },
     { GGML_METAL_FUSION_HC_POST_NORM,     ops_hc_post_norm,         {0},    true,  ggml_metal_fusion_check_hc_post_norm },
     { GGML_METAL_FUSION_HC_POST_NORM_F16, ops_hc_post_norm_f16,     {0},    true,  ggml_metal_fusion_check_hc_post_norm },
     { GGML_METAL_FUSION_HC_UP_PRE,        ops_hc_up_pre_1,          {},     true,  ggml_metal_fusion_check_hc_up_pre },
@@ -2065,6 +2152,7 @@ static bool ggml_metal_fusion_match_raw_pattern(
 //   of GGML_METAL_FUSED_SMALL must pass their own structural check here; the others keep the raw match
 static bool ggml_metal_fusion_claims_nodes(const ggml_metal_fusion * fusion, const ggml_cgraph * gf, int node_idx) {
     if (fusion->check != ggml_metal_fusion_check_moe_reduce_exact && fusion->id != GGML_METAL_FUSION_RELU_CLAMP_SQR &&
+        fusion->id != GGML_METAL_FUSION_MMID_RELU_CLAMP_SQR &&
         fusion->id != GGML_METAL_FUSION_HC_MIX && fusion->id != GGML_METAL_FUSION_HC_READ && fusion->id != GGML_METAL_FUSION_SIGMOID_ADD) {
         return true;
     }

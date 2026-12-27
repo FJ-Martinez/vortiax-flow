@@ -654,6 +654,8 @@ typedef struct {
     int32_t  ne1;
     uint64_t nb1;
     int32_t  nr0;
+    float    act_scale0;
+    float    act_scale1;
 } ggml_metal_kargs_mul_mv_id;
 
 typedef struct {
