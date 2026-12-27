@@ -78,6 +78,8 @@ bool ggml_metal_shortlist_lut(void);
 bool ggml_metal_mma_f16b(void);
 // optional NT cap for few-row MMA kernels (GGML_METAL_MMA_NT_MAX=1|2|4, 0 = default)
 int  ggml_metal_mma_nt_max(void);
+// use generic x16 MMA kernel for q5_K (GGML_METAL_MMA_Q5K_GEN=1)
+bool ggml_metal_mma_q5k_gen(void);
 
 // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
 enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };

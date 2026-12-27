@@ -62,11 +62,13 @@ static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 // weights per K step of the q5_K and generic few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
 
+static bool g_mma_q5k_gen    = false;
+
 enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    if (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K) {
+    if (type == GGML_TYPE_Q5_K && !g_mma_q5k_gen) {
         return GGML_METAL_MMA_KIND_Q5_K;
     }
     return GGML_METAL_MMA_KIND_GEN;
@@ -161,6 +163,7 @@ int  ggml_metal_kq_r1(void)         { return g_kq_r1; }
 bool ggml_metal_shortlist_lut(void) { return g_shortlist_lut; }
 bool ggml_metal_mma_f16b(void)      { return g_mma_f16b; }
 int  ggml_metal_mma_nt_max(void)    { return g_mma_nt_max; }
+bool ggml_metal_mma_q5k_gen(void)   { return g_mma_q5k_gen; }
 
 void ggml_metal_kernel_choice_refresh(void) {
     // GGML_METAL_MV_EXT_NX16=1: the K-quants and q8_0 with 2 columns split a row over 16 threads, as upstream (2026-12-24, M1 Pro,
@@ -189,6 +192,9 @@ void ggml_metal_kernel_choice_refresh(void) {
     const char * nm = getenv("GGML_METAL_MMA_NT_MAX");
     const int nmi = nm != nullptr ? atoi(nm) : 0;
     g_mma_nt_max = (nmi == 1 || nmi == 2 || nmi == 4) ? nmi : 0;
+
+    const char * qg = getenv("GGML_METAL_MMA_Q5K_GEN");
+    g_mma_q5k_gen = qg != nullptr && atoi(qg) != 0;
 
     // GGML_METAL_MV_EXT_KQ_MIN=N: smallest batch for which the K-quants use the small-batch kernel (default 4). With 2-3
     //   columns the plain mat-vec kernel reads the whole matrix once per column (speculative verification batches)
