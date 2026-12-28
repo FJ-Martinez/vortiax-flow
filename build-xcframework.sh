@@ -59,8 +59,10 @@ for b in "${BUILDS[@]}"; do
     fi
 done
 
-COMMON_C_FLAGS="-Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument -g"
-COMMON_CXX_FLAGS="-Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument -g"
+# keep the build folder out of the binaries (asserts embed __FILE__)
+PREFIX_MAP="-ffile-prefix-map=$(pwd)/="
+COMMON_C_FLAGS="-Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument -g ${PREFIX_MAP}"
+COMMON_CXX_FLAGS="-Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument -g ${PREFIX_MAP}"
 
 # Common options for all builds
 COMMON_CMAKE_ARGS=(
