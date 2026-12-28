@@ -1222,21 +1222,16 @@ void llama_moe_stream::worker_loop() {
     GGML_ASSERT(staging != nullptr);
 
     std::unique_lock<std::mutex> lk(mtx);
-    while (true) {
-        auto demand_ok = [&]{ return !q_demand.empty(); };
-        auto has_work = [&]{
-            return shutting_down || demand_ok() || prefetch_pick_locked() != q_prefetch.end() || idle_ready_locked();
-        };
-        cv_work.wait(lk, has_work);
-        if (shutting_down) {
-            break;
-        }
-        // one pick per wake-up (it scans the whole queue; nothing changes under the lock between the two uses)
-        const bool from_demand = demand_ok();
-        const auto pf = from_demand ? q_prefetch.end() : prefetch_pick_locked();
+    while (!shutting_down) {
+        const bool from_demand = !q_demand.empty();
+        const auto pf = from_demand ? q_prefetch.end() : prefetch_pick_locked(); // one scan: nothing changes under the lock
         if (!from_demand && pf == q_prefetch.end()) {
-            idle_promote_locked();   // the disk is free: one item of the idle queue takes a slot (or is discarded)
-            continue;
+            if (idle_ready_locked()) {
+                idle_promote_locked(); // the disk is free: one item of the idle queue takes a slot (or is discarded)
+            } else {
+                cv_work.wait(lk);
+            }
+            continue; // recheck shutdown and all queues after any wake-up
         }
 
         // demand loads stall the GPU right now; prefetches only when none is waiting
@@ -1533,7 +1528,8 @@ std::deque<llama_moe_stream_work>::iterator llama_moe_stream::prefetch_pick_lock
                 const bool was_best = best != q_prefetch.end();
                 const auto ib = was_best ? best - q_prefetch.begin() : 0;
                 it = q_prefetch.erase(it);
-                if (was_best) { best = q_prefetch.begin() + ib; }
+                // erase invalidates every iterator of the deque, end() included, so rebuild it even without a winner
+                best = was_best ? q_prefetch.begin() + ib : q_prefetch.end();
                 continue;
             }
         }
