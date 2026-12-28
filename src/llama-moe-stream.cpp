@@ -1478,7 +1478,7 @@ void llama_moe_stream::prefetch_locked(llama_moe_stream_layer & sl, const int32_
         // the victim must not be one this same prediction just reserved (those are loading) nor one in keep
         const int32_t v = pick_victim_locked(sl, keep);
         if (v < 0) {
-            return;
+            break; // the reads already queued still need the wake-up below
         }
         reserve_slot_locked(sl, e, v);
         sl.slot_origin[v] = 1;
