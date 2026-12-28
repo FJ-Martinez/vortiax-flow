@@ -4201,6 +4201,8 @@ kernel void kernel_mul_mv_id(
     device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
 
     if (FC_mul_mv_id_neg && i02 == -1) {
+        // every x group targets this same row: one of them clears it whole
+        if (tgpig.x != 0) { return; }
         device float * dst_f32 = (device float *) dst_cur;
         const ushort nth = ntg.x*ntg.y*ntg.z;
         for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
