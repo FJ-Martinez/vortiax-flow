@@ -5,8 +5,9 @@ the SSD.** It was built for the iPhone, where iOS gives an app about 6 GB, and i
 tools (`llama-cli`, `llama-server`, `llama-bench`).
 
 Qwen4 35B-A3B (23.7 GB of files) reads the prompt at **~860 tokens per second** and generates **~45 tokens per second in a
-chat, ~54 writing code,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
-NemoChonk Nano 95B-A7B, a 26.8 GB file, runs at 17 tokens per second on the same phone with 12 GB of RAM.
+chat, up to 59 writing code,** on an iPhone 18 Pro Max with its multi-token prediction layer (MTP), ~31 without it, fully offline.
+NemoChonk Nano 95B-A7B, a 28.3 GB file, runs at **~26 tokens per second in prose and up to 31 writing code** on the same phone
+with 12 GB of RAM.
 
 [Website](https://vortiax.es) · [Models on Hugging Face](https://huggingface.co/FJ-Martinez) · [LinkedIn](https://www.linkedin.com/in/fj-martinez) · [X](https://x.com/vortiax)
 
@@ -23,22 +24,28 @@ the engine's default settings for each model. Every file is larger than what iOS
 | Nemotron 3.5 Lightning 30B-A3B (ternary) | 9.8 GB | 37 tok/s | **502 tok/s** | – |
 | MedGemma 2 26B-A4B | 10.2 GB | 32 tok/s | **745 tok/s** | – |
 | Kolibri 1.1 (75B) | 18.9 GB | 32 tok/s | **573 tok/s** | 251 tok/s |
-| MiniCPM5 15B-A2.5B (Q4_K_M) — *new in v0.5* | 9.2 GB | 39.5 tok/s | **861 tok/s** | – |
-| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~45 with MTP in chat, ~54 in code**) | **864 tok/s** | ~860 tok/s |
+| MiniCPM5 15B-A2.5B (Q4_K_M) | 9.2 GB | 39.5 tok/s | **861 tok/s** | – |
+| Qwen4 35B-A3B (UD-IQ2_XXS) | 12.2 + 11.5 GB | 31 tok/s (**~45 with MTP in chat, up to 59 in code**) | **864 tok/s** | ~860 tok/s |
 | Flint 40B-A2.5B | 11.9 GB | 31 tok/s | **825 tok/s** | 292 tok/s |
 | Inkling 2 Mini | 9.1 GB | 19 tok/s | **291 tok/s** | 124 tok/s |
-| NemoChonk Nano 95B-A7B Preview (UD-IQ2_XXS) — *new in v0.5* | 26.8 GB | 17.3 tok/s | **223 tok/s** | – |
+| NemoChonk Nano 95B-A7B Preview (UD-IQ2_XXS) — *MTP new in v0.6* | 28.3 GB | 22.7 tok/s (**~26 with MTP in prose, up to 31 in code**) | **249 tok/s** | – |
 | Qwen3.8 Flash Next (~125B) | 66 GB | 14.6 tok/s | **137 tok/s** | 69 tok/s |
 
 Generation: tokens 10-149 of the answer with the phone cold (Qwen4 and Qwen3.8 on 2026-12-13, MedGemma and Nemotron on
-2026-12-15, MiniCPM5 on 2026-12-22, the others on 2026-12-10; NemoChonk: tokens 10-299 on 2026-12-22).
-Prefill: a prompt of 2,400-3,200 tokens, best of two runs on 2026-12-15 (one run for MiniCPM5 and NemoChonk, on
-2026-12-22), with whole-layer prefill (batches of 4,096 tokens; 2,048 for Inkling and Qwen3.8, and Inkling with
+2026-12-15, MiniCPM5 on 2026-12-22, the others on 2026-12-10; NemoChonk: mean of 3 chat answers on 2026-12-25).
+Prefill: a prompt of 2,400-3,200 tokens, best of two runs on 2026-12-15 (one run for MiniCPM5, on
+2026-12-22, and for NemoChonk, on 2026-12-28), with whole-layer prefill (batches of 4,096 tokens; 2,048 for Inkling and Qwen3.8, and Inkling with
 `VX_PF_KEEP`). Prefill v0.1: 2,000-2,400 tokens in batches of 512.
 
-With MTP (Qwen4 and Qwen3.6, which ship an MTP layer), Qwen4 with the MTP layer of v0.5 and a draft of up to 4 tokens
-gives 45.2 tok/s in chat (chat sampling, mean of 3 long answers), 53.6 tok/s writing an HTML+CSS page of 3,000-4,000
-tokens and 46.1 tok/s with thinking on (2026-12-21, phone cold). Qwen3.6 gives ~44 tok/s in chat.
+With MTP (Qwen4, NemoChonk and Qwen3.6, whose files carry an MTP layer):
+
+- Qwen4, draft of up to 4 tokens: 45.2 tok/s in chat (chat sampling, mean of 3 long answers) and 46.1 tok/s with thinking on
+  (2026-12-21). Writing an HTML+CSS page, 59.3 tok/s with v0.6 (greedy, 1,387 tokens, best result, 2026-12-28); v0.5 gave
+  53.6 on longer pages of 3,000-4,000 tokens.
+- NemoChonk, draft of up to 3 tokens: 26.0 tok/s in Spanish prose (greedy, mean of 3 chat answers) and up to 31 writing an
+  HTML+CSS page of 441 tokens (greedy, best result).
+- Qwen3.6: ~44 tok/s in chat.
+
 A phone that has been generating for several minutes heats up and slows down: long conversations drop to 20-30 tok/s.
 The iPhone figures use the draft loop of our iOS app (a confidence threshold per draft position, a cut on the cumulative
 probability of the chain, catch-up of the MTP layer merged with the draft), which is not part of this repository yet; the
@@ -77,13 +84,37 @@ computed, and this is checked with a fingerprint of the greedy text. Some option
 can differ from the plain path; they are off by default:
 
 - the Metal 4 tensor API (faster prefill on the A20) and batched MTP verification;
+- the half-precision A20 kernels that NemoChonk uses for batches of 2-5 tokens (`GGML_METAL_IQ2_FAST`, `GGML_METAL_KQ_R1`);
 - the Qwen4 prefill kernels that take it from ~345 to ~865 tok/s. Their KL divergence against the Q8_0 model is the same as
   without them. One of them (`GGML_METAL_FUSED_MMID_REDUCE`) adds in a non-fixed order, so prompts of 64 tokens or more may
   not give bit-identical text from run to run; leave it at `0` for reproducible output.
 
-The exact settings behind the Qwen4 figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env).
+The exact settings behind the figures are in [docs/iphone-18-qwen4.env](docs/iphone-18-qwen4.env) and
+[docs/iphone-18-nemochonk.env](docs/iphone-18-nemochonk.env).
 
-## What is new in v0.5
+## What is new in v0.6
+
+**NemoChonk Nano 95B-A7B with MTP: from 17 to ~26 tok/s in prose and up to 31 writing code** on the iPhone 18 Pro Max. Based on
+llama.cpp v1.2.0, as v0.5.
+
+- **MTP layer fine-tuned on the 2-bit model.** The dense part of the layer (77M parameters) was trained on the hidden states of
+  the UD-IQ2_XXS model, with 10,226 conversations answered by the model itself. The
+  [new GGUF](https://huggingface.co/FJ-Martinez/NemoChonk-Nano-95B-A7B-Preview-VortiaxFlow-GGUF) (28.3 GB) carries the layer, a
+  pruned copy of the output head and 4 learned predictors; the 40 blocks of the model are untouched.
+- **Cheaper verification of drafts (batches of 2-5 tokens).** Half-precision IQ1/IQ2 expert kernels, Q4_K/Q5_K/Q6_K kernels for
+  several columns and fused small operations. The ones that round differently are off by default.
+- **Exact demand reads.** The exact list of experts of each NemoChonk block goes to the urgent read queue
+  (`VX_EXACT_DEMAND`), and a draft can wait only for its best experts (`VX_MTP_DRAFT_READ_K`). Both off by default.
+- **Qwen4: prefetches chosen by evidence** in batches of 2-5 tokens (`VX_QWEN_PREFETCH=1`): a small learned model decides which
+  absent experts are worth a read. Writing an HTML+CSS page, 58.4 → 59.3 tok/s on the same day, same length; prose ties. It costs
+  about twice the CPU time.
+- **Fixes.** A Q4_K dequantization in Metal lost accuracy by dividing in half precision, so greedy texts of models with Q4_K
+  tensors can change. Fused reductions no longer depend on where the tensors are in memory. The Metal graph optimizer no longer moves
+  operations ahead of an expert stop. Readers are woken up when a prefetch list fills the cache.
+- The macOS tools of the release run on macOS 14 or later (v0.5 needed macOS 27).
+- Not in this release: Unsloth's new Dynamic v3.5 quant of Qwen4 (2026-12-28). The MTP layer has to be fine-tuned again for it.
+
+## What was new in v0.5
 
 **Two new models and a new MTP layer for Qwen4.** Based on llama.cpp v1.2.0, as v0.4.
 
