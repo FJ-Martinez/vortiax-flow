@@ -2685,6 +2685,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //   gets xn/hc from the norm and drops the 1/hc SCALE after the down+inject matmul and in the stream mean (80 nodes per
     //   token). hc is a power of two, so every value keeps its bits (checked: same text); hc not a power of two = off
     if (arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc) {
+        if (pimpl->moe_stream && hparams.n_layer() == 40 && hparams.n_expert == 256 && hparams.n_expert_used_max() == 8) {
+            pimpl->moe_stream->configure_qwen_prefetch();
+        }
         static const bool prescale = [] { const char * v = getenv("VX_HC_PRESCALE"); return v == nullptr || atoi(v) != 0; }();
         const int64_t hc = hparams.dsv4_hc_mult;
         if (prescale && hc > 1 && (hc & (hc - 1)) == 0) {

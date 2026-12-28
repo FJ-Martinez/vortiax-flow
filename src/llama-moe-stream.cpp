@@ -1988,8 +1988,33 @@ void llama_moe_stream::idle_promote_locked() {
 
 static inline int moe_p_class(float p) { return p >= 0.5f ? 0 : (p >= 0.15f ? 1 : 2); }
 
+void llama_moe_stream::configure_qwen_prefetch() {
+    const char * on = std::getenv("VX_QWEN_PREFETCH");
+    if (!on || std::strcmp(on, "1") != 0) { return; }
+    const char * names[] = { "VX_QWEN_PF_N1", "VX_QWEN_PF_N2", "VX_QWEN_PF_N3", "VX_QWEN_PF_XTOK" };
+    auto params = std::make_unique<qwen_prefetch>();
+    for (int h = 0; h < 4; ++h) {
+        const char * s = std::getenv(names[h]);
+        float * row = params->rows[h];
+        for (int i = 0; i < 19; ++i) {
+            char * end = nullptr;
+            const float v = s ? std::strtof(s, &end) : 0.0f;
+            if (!s || end == s || *end != (i < 18 ? ',' : '\0') || !(v >= -100.0f && v <= 100.0f) ||
+                    (i == 0 && !(v > 0.0f && v < 1.0f))) {
+                LLAMA_LOG_WARN("%s: invalid %s, keeping default prefetch policy\n", __func__, names[h]);
+                return;
+            }
+            row[i] = v;
+            s = end + 1;
+        }
+        row[0] = logf(row[0]) - logf(1.0f - row[0]);
+    }
+    qwen_pf = std::move(params);
+    LLAMA_LOG_INFO("%s: Qwen4 batch admission enabled\n", __func__);
+}
+
 void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p,
-        int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override) {
+        int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override, const bool * admit) {
     const int32_t horizon = pass3 ? 3 : (ahead2 ? 2 : 1);
     const float tau = tau_override > -1.5f ? tau_override : (ahead2 ? ahead2_tau_for(sl.il) : prob_tau_for(sl.il));
     nc = std::min<int32_t>(nc, prob_union_max);
@@ -2067,7 +2092,8 @@ void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, c
     const size_t ev_q = q_prefetch.size();
     const int32_t ev_busy = n_busy;
     for (int32_t i = 0; i < nc && i < issue_max && issued < max_issue; i++) {
-        if (cand_p[i] < tau) {
+        // Admission decisions need not be monotone in the original union score.
+        if (!admit && cand_p[i] < tau) {
             for (int32_t j = i; j < nc; j++) { disp[j] = 'T'; }
             if (idle_p > 0.0f && tau >= 0.0f) {
                 bool any = false;
@@ -2083,6 +2109,7 @@ void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, c
         }
         const int32_t e = cand_e[i];
         if (auto es = sl.expert_slot.find(e); es != sl.expert_slot.end()) {
+            if (admit && cand_p[i] < tau) { disp[i] = 'T'; continue; }
             disp[i] = 'R';
             // deadline queue - a doubtful load still queued (e.g. from the two-ahead pass) that this pass finds
             //   sure becomes sure: it is no longer held back by prio_low_max and goes with the sure ones (never the reverse)
@@ -2102,6 +2129,7 @@ void llama_moe_stream::prefetch_prob_issue_locked(llama_moe_stream_layer & sl, c
             }
             continue; // already resident or loading
         }
+        if (admit && !admit[i]) { disp[i] = 'T'; continue; }
         disp[i] = 'I';
         int32_t v = -1;
         for (uint32_t s = 0; s < sl.n_slots; s++) {
@@ -2192,6 +2220,17 @@ void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, c
     const int32_t k = std::min<int32_t>(prob_candidates, ne);
     const float * pw = hint_pass && prob_w_hint_set ? prob_w_hint : k_prob_w;
 
+    // The fitted rows cover only the Qwen4 trunk, k=2..5 and the reference thresholds.
+    qwen_prefetch * qp = qwen_pf.get();
+    if (qp && (ne != 256 || (uint32_t) sl.il >= n_layer_trunk || n_cols < 2 || n_cols > 5 || n_cols > mtp_batch_max ||
+            step_tokens || idle_p > 0.0f || (hint_pass && (!ahead2 || prob_w_hint_set)) ||
+            (ahead2 ? ahead2_tau_for(sl.il) != 0.5f : prob_tau_for(sl.il) != 0.5f || mtp_union_tau > 0.5f))) {
+        qp = nullptr;
+    }
+    if (qp) {
+        std::fill_n(qp->by_id, 256, qwen_prefetch::evidence{});
+    }
+
     float p_union[1024];
     int32_t idx[1024];
     for (int32_t e = 0; e < ne; e++) { p_union[e] = 0.0f; }
@@ -2209,11 +2248,24 @@ void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, c
             const float pr   = expf(l[e] - mx) / sum;
             const float rec  = (float) std::min<int64_t>(512, sl.step - sl.last_use_step[e]);
             const float prev = sl.last_use_step[e] == sl.step - 1 ? 1.0f : 0.0f;
-            const float z = pw[0]*logf(std::max(pr, 1e-6f)) + pw[1]*(float) i
-                          + pw[2]*log1pf((float) sl.route_hotness[e]) + pw[3]*log1pf(rec)
-                          + pw[4]*prev + pw[5];
+            const float lp = logf(std::max(pr, 1e-6f));
+            const float lh = log1pf((float) sl.route_hotness[e]);
+            const float lr = log1pf(rec);
+            const float z = pw[0]*lp + pw[1]*(float) i + pw[2]*lh + pw[3]*lr + pw[4]*prev + pw[5];
             const float pc = sigmoidf_(z);
             p_union[e] = 1.0f - (1.0f - p_union[e]) * (1.0f - pc);
+            if (qp) {
+                auto & a = qp->by_id[e];
+                const float gap = l[e] - l[idx[7]];
+                a.lp   = a.count ? std::max(a.lp, lp) : lp;
+                a.gap  = a.count ? std::max(a.gap, gap) : gap;
+                a.peak = std::max(a.peak, pc);
+                a.rank = a.count ? std::min(a.rank, (uint8_t) i) : (uint8_t) i;
+                a.loghot = lh;
+                a.logrec = lr;
+                a.count++;
+                a.votes += i < 8;
+            }
         }
     }
 
@@ -2226,10 +2278,28 @@ void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, c
 
     int32_t cand_e[prob_union_max];
     float   cand_p[prob_union_max];
+    bool    admit[prob_union_max];
+    const int h = hint_pass ? 3 : (pass3 ? 2 : (ahead2 ? 1 : 0));
     for (int32_t i = 0; i < nc; i++) {
         const int32_t e = idx[i];
         cand_e[i] = e;
         cand_p[i] = p_union[e];
+        if (qp) {
+            // Only admit experts absent at the start of this pass. Keep the union
+            // for resident protection, purge, priority and the next pass's prior.
+            admit[i] = false;
+            if (!sl.expert_slot.count(e)) {
+                const auto & a = qp->by_id[e];
+                const float * w = &qp->rows[h][1];
+                const float u = (float) sl.il / 39.0f;
+                const float prior = sl.pass_step[e] == sl.step ? sl.pass_p[e] : 0.0f;
+                const float z = w[n_cols-2] + w[4]*(a.lp + 5.0f) + w[5]*a.gap + w[6]*a.rank
+                    + w[7]*a.count + w[8]*a.votes + w[9]*a.loghot + w[10]*a.logrec
+                    + w[11]*(sl.last_use_step[e] == sl.step - 1) + w[12]*(sl.step - sl.evict_step[e] <= 4)
+                    + w[13]*u + w[14]*u*u + w[15]*p_union[e] + w[16]*a.peak + w[17]*prior;
+                admit[i] = z >= qp->rows[h][0];
+            }
+        }
         sl.pass_p[e] = cand_p[i];
         sl.pass_step[e] = sl.step;
     }
@@ -2243,7 +2313,7 @@ void llama_moe_stream::prefetch_prob_union_locked(llama_moe_stream_layer & sl, c
             tau_ov = std::max(base_tau, mtp_union_tau);
         }
     }
-    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, max_issue, issue_max, tau_ov);
+    prefetch_prob_issue_locked(sl, cand_e, cand_p, nc, ahead2, max_issue, issue_max, tau_ov, qp ? admit : nullptr);
 }
 
 void llama_moe_stream::get_stats(llama_moe_stream_stats & out) const {

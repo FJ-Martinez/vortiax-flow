@@ -784,8 +784,22 @@ struct llama_moe_stream {
     void    learn_step_locked();
     static constexpr int32_t prob_candidates = 32;
     static constexpr int32_t prob_union_max  = 64;
+
+    // VX_QWEN_PREFETCH=1: admission for absent experts in small verification batches.
+    // One workspace per manager, accessed only under mtx after model load.
+    struct qwen_prefetch {
+        struct evidence {
+            float lp, gap, peak, loghot, logrec;
+            uint8_t rank, count, votes;
+        };
+        evidence by_id[256];
+        float rows[4][19]; // logit threshold, four intercepts (k=2..5), fourteen slopes
+    };
+    std::unique_ptr<qwen_prefetch> qwen_pf;
+    void configure_qwen_prefetch();
+
     void push_prefetch_locked(const llama_moe_stream_work & w);
-    void prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p, int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override = -2.0f);
+    void prefetch_prob_issue_locked(llama_moe_stream_layer & sl, const int32_t * cand_e, const float * cand_p, int32_t nc, bool ahead2, int32_t max_issue, int32_t issue_max, float tau_override = -2.0f, const bool * admit = nullptr);
     void prefetch_prob_locked(llama_moe_stream_layer & sl, const int32_t * ids, const float * probs, int64_t n, bool ahead2 = false);
     void prefetch_prob_union_locked(llama_moe_stream_layer & sl, const float * base, size_t nb1, int64_t n_cols, int32_t row_off, bool ahead2 = false);
 
